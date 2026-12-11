@@ -513,4 +513,11 @@ void output_aov(KernelGlobals & /* kg */,
 {
 }
 
+/* Scene depth. */
+
+float scene_depth_get(KernelGlobals & /*kg*/, const ShadingData & /*sd*/)
+{
+  return 0.0f;
+}
+
 /* Matrices. */

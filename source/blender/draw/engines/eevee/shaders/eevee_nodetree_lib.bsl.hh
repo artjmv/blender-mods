@@ -23,6 +23,7 @@
 #include "eevee_pipeline.bsl.hh"
 #include "eevee_ray_trace_screen_lib.bsl.hh"
 #include "eevee_renderpass.bsl.hh"
+#include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_shadow.bsl.hh"
 #include "eevee_uniform.bsl.hh"
@@ -224,6 +225,19 @@ struct KernelGlobals {
     return {};
   }
 };
+
+float scene_depth_get(KernelGlobals &kg, const ShadingData &sd)
+{
+  if (kg.pipe.use_raycast) [[static_branch]] {
+    /* Read the opaque prepass depth from the same buffer used by screen-space raycasts. */
+    const eevee::Raycast &raycast = kg.raycast;
+    const ViewMatrices view = kg.view_matrices_get(sd);
+    const float2 uv = sd.frag_co.xy * kg.uniforms.uniform_buf.volumes.main_view_extent_inv;
+    const float depth = reverse_z::read(textureLod(raycast.raycast_depth_tx, uv, 0.0f).r);
+    return -view.depth_screen_to_view(depth);
+  }
+  return 0.0f;
+}
 
 void closure_weights_reset(KernelGlobals &kg, ShadingData &sd, float closure_rand)
 {
