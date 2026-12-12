@@ -8,11 +8,17 @@
 
 #include "DNA_lightprobe_types.h"
 
+#include "BLI_bounds.hh"
 #include "BLI_kdtree_new.hh"
 #include "BLI_task.hh"
 
+#include "BKE_bvhutils.hh"
 #include "BKE_global.hh"
 #include "BKE_lightprobe.h"
+#include "BKE_mesh.hh"
+#include "BKE_object.hh"
+
+#include "DEG_depsgraph_query.hh"
 
 #include "GPU_capabilities.hh"
 
@@ -1257,6 +1263,93 @@ void IrradianceBake::capture_scene_surfels(const float4x4 &capture_transform,
   GPU_debug_group_end();
 }
 
+/** Only filter incident light between mutually visible receivers. Normal and plane tests alone
+ * cannot distinguish two points on the same floor separated by an intersecting wall. */
+class ShadowBakeVisibility {
+  struct Triangle {
+    float3 a, b, c;
+  };
+  Vector<Triangle> triangles_;
+  std::unique_ptr<BVHTree, BVHTreeDeleter> tree_;
+
+  static void intersect(void *data, int index, const BVHTreeRay *ray, BVHTreeRayHit *hit)
+  {
+    const Triangle &tri = static_cast<const Triangle *>(data)[index];
+    const float t = bke::bvhtree_ray_tri_intersection(ray, hit->dist, tri.a, tri.b, tri.c);
+    if (t > 0.0f && t < hit->dist) {
+      hit->index = index;
+      hit->dist = t;
+    }
+  }
+
+ public:
+  void build(Depsgraph *depsgraph, const Span<float3> positions, const float radius)
+  {
+    Bounds<float3> region = *bounds::min_max(positions);
+    region.pad(radius);
+    DEGObjectIterSettings settings = {};
+    settings.depsgraph = depsgraph;
+    settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS;
+    DEG_OBJECT_ITER_BEGIN (&settings, ob) {
+      if (ob->type != OB_MESH || (ob->visibility_flag & OB_HIDE_PROBE_VOLUME)) {
+        continue;
+      }
+      const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+      if (!mesh) {
+        continue;
+      }
+      const Span<float3> verts = mesh->vert_positions();
+      const Span<int> corners = mesh->corner_verts();
+      const auto world = [&](const int corner) {
+        return math::transform_point(ob->object_to_world(), verts[corners[corner]]);
+      };
+      for (const int3 tri : mesh->corner_tris()) {
+        const Triangle t{world(tri.x), world(tri.y), world(tri.z)};
+        const Bounds<float3> box(math::min(t.a, math::min(t.b, t.c)),
+                                 math::max(t.a, math::max(t.b, t.c)));
+        /* Include zero-thickness bounds of axis-aligned faces. */
+        if (math::reduce_min(box.max - region.min) >= 0.0f &&
+            math::reduce_min(region.max - box.min) >= 0.0f)
+        {
+          triangles_.append(t);
+        }
+      }
+    }
+    DEG_OBJECT_ITER_END;
+    if (triangles_.is_empty()) {
+      return;
+    }
+    tree_.reset(BLI_bvhtree_new(triangles_.size(), 0.0f, 2, 6));
+    for (const int i : triangles_.index_range()) {
+      BLI_bvhtree_insert(tree_.get(), i, triangles_[i].a, 3);
+    }
+    BLI_bvhtree_balance(tree_.get());
+  }
+
+  bool blocked(const float3 start, const float3 end) const
+  {
+    if (!tree_) {
+      return false;
+    }
+    float distance;
+    const float3 direction = math::normalize_and_get_length(end - start, distance);
+    if (distance == 0.0f) {
+      return false;
+    }
+    BVHTreeRayHit hit{};
+    hit.index = -1;
+    hit.dist = distance;
+    BLI_bvhtree_ray_cast(tree_.get(),
+                         start,
+                         direction,
+                         0.0f,
+                         &hit,
+                         intersect,
+                         const_cast<Triangle *>(triangles_.data()));
+    return hit.index != -1;
+  }
+};
+
 bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
                                            const Span<float3> normals,
                                            const Span<int> indices,
@@ -1301,6 +1394,27 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   }
   const KDTree<float3> tree(points);
   const float radius = 1.8f / surfel_density_;
+  ShadowBakeVisibility visibility;
+  Array<float> confidence;
+  if (shadow_reference) {
+    visibility.build(inst_.depsgraph, positions, radius);
+    /* Ray lists cover a cell diagonal to prevent leaks. Samples closer than this to a wall
+     * can share a list with the wall even for escaping rays. Prefer unambiguous neighbors,
+     * keeping a non-zero weight for narrow gaps with no alternative samples. */
+    const float footprint = M_SQRT2 / surfel_density_;
+    confidence.reinitialize(points.size());
+    threading::parallel_for(points.index_range(), 512, [&](IndexRange range) {
+      for (const int i : range) {
+        float clearance = 1.0f;
+        tree.foreach_in_radius(points[i], footprint, [&](const int j, const float distance_sq) {
+          if (math::abs(math::dot(float3(surfels[i].normal), float3(surfels[j].normal))) < 0.8f) {
+            clearance = math::min(clearance, distance_sq / math::square(footprint));
+          }
+        });
+        confidence[i] = math::max(1e-3f, math::square(clearance));
+      }
+    });
+  }
   const int64_t stride = irradiance.size() / layers;
   threading::parallel_for(positions.index_range(), 512, [&](IndexRange range) {
     for (const int i : range) {
@@ -1314,7 +1428,15 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
         {
           return;
         }
-        const float weight = math::square(1.0f - distance_sq / math::square(radius));
+        /* Lift both endpoints off the receiver to avoid self-intersections. */
+        const float3 bias = normals[i] * (radius * 0.001f);
+        if (shadow_reference && visibility.blocked(positions[i] + bias, points[j] + bias)) {
+          return;
+        }
+        float weight = math::square(1.0f - distance_sq / math::square(radius));
+        if (shadow_reference) {
+          weight *= confidence[j];
+        }
         for (int c = 0; c < layers; c++) {
           const int offset = c < 3 ? 0 : int(surfels.size()) * 3;
           moment[c] += incident_buf_[offset + j * 3 + c % 3] * weight;
