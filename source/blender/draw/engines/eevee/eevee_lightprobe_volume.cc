@@ -1268,6 +1268,10 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   capture_info_buf_.clamp_indirect = 1e20f;
   clip_distance_ = FLT_MAX;
   inst_.capture_view.render_world();
+  /* Rays escaping the scene must sample the captured world, including environment maps. */
+  capture_info_buf_.capture_world_indirect = true;
+  const SphereProbeData &world_data = inst_.light_probes.world_sphere_;
+  capture_info_buf_.world_atlas_coord = world_data.atlas_coord;
   capture_scene_surfels(float4x4::identity(), "Combined Indirect", true);
   if (do_break_ || capture_info_buf_.surfel_len == 0) {
     return false;

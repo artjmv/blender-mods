@@ -965,28 +965,84 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
 
         scene = context.scene
 
-        col = layout.column()
-        bake = col.operator("object.bake", icon='RENDER_STILL')
-        bake.type = scene.eevee.bake_type
-        if bake.type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
+        settings = scene.render.bake
+        bake_type = scene.eevee.bake_type
+        bake = layout.operator("object.bake", icon='RENDER_STILL')
+        bake.type = bake_type
+        bake.use_selected_to_active = False
+        if bake_type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
             bake.pass_filter = {'COLOR'}
-        elif bake.type == 'COMBINED':
-            settings = scene.render.bake
-            filters = set()
-            for flag, prop in (('EMIT', 'emit'), ('DIRECT', 'direct'), ('INDIRECT', 'indirect'),
-                               ('DIFFUSE', 'diffuse'),
-                               ('GLOSSY', 'glossy'), ('TRANSMISSION', 'transmission')):
-                if flag == 'INDIRECT' and not settings.use_pass_diffuse:
-                    continue
-                if getattr(settings, 'use_pass_' + prop):
-                    filters.add(flag)
+        elif bake_type == 'COMBINED':
+            filters = settings.pass_filter - {'COLOR'}
+            if not settings.use_pass_diffuse:
+                filters.discard('INDIRECT')
             bake.pass_filter = filters
-            for prop in ('emit', 'direct', 'diffuse', 'glossy', 'transmission'):
-                col.prop(settings, 'use_pass_' + prop)
-            row = col.row()
-            row.active = settings.use_pass_diffuse
-            row.prop(settings, 'use_pass_indirect', text='Indirect (Diffuse)')
-        col.prop(scene.eevee, "bake_type")
+
+        # EEVEE currently only supports baking from above the active surface.
+        row = layout.row()
+        row.enabled = False
+        row.prop(settings, "use_multires")
+        layout.prop(scene.eevee, "bake_type")
+        if bake_type == 'COMBINED':
+            row = layout.row()
+            row.enabled = False
+            row.prop(settings, "view_from")
+
+
+class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
+    bl_label = "Influence"
+    bl_parent_id = "RENDER_PT_eevee_bake"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES and context.scene.eevee.bake_type in {'COMBINED', 'NORMAL'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        settings = context.scene.render.bake
+        if context.scene.eevee.bake_type == 'NORMAL':
+            col = layout.column()
+            col.prop(settings, "normal_space", text="Space")
+            sub = col.column(align=True)
+            sub.prop(settings, "normal_r", text="Swizzle R")
+            sub.prop(settings, "normal_g", text="G", text_ctxt=i18n_contexts.color)
+            sub.prop(settings, "normal_b", text="B", text_ctxt=i18n_contexts.color)
+            return
+
+        col = layout.column(heading="Lighting", align=True)
+        col.prop(settings, "use_pass_direct")
+        row = col.row(align=True)
+        row.enabled = settings.use_pass_diffuse
+        row.prop(settings, "use_pass_indirect")
+
+        col = layout.column(heading="Contributions", align=True)
+        col.prop(settings, "use_pass_diffuse")
+        sub = col.column(align=True)
+        sub.active = settings.use_pass_direct
+        sub.prop(settings, "use_pass_glossy")
+        sub.prop(settings, "use_pass_transmission")
+        col.prop(settings, "use_pass_emit")
+
+
+class RENDER_PT_eevee_bake_selected_to_active(RenderButtonsPanel, Panel):
+    bl_label = "Selected to Active"
+    bl_parent_id = "RENDER_PT_eevee_bake"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw_header(self, context):
+        self.layout.enabled = False
+        self.layout.prop(context.scene.render.bake, "use_selected_to_active", text="")
+
+    def draw(self, context):
+        self.layout.label(text="Not supported by EEVEE", icon='INFO')
 
 
 class RENDER_PT_eevee_bake_output(RenderButtonsPanel, Panel):
@@ -1012,10 +1068,6 @@ class RENDER_PT_eevee_bake_output(RenderButtonsPanel, Panel):
         col.prop(cbk, "margin")
         col.prop(cbk, "margin_type")
         col.prop(eevee, "bake_aa_samples")
-
-        if eevee.bake_type == 'NORMAL':
-            col = layout.column()
-            col.prop(cbk, "normal_space")
 
 
 # TODO(falk): To rename for 5.0
@@ -1301,6 +1353,8 @@ classes = (
     RENDER_PT_eevee_performance_compositor_denoise_settings,
 
     RENDER_PT_eevee_bake,
+    RENDER_PT_eevee_bake_influence,
+    RENDER_PT_eevee_bake_selected_to_active,
     RENDER_PT_eevee_bake_output,
 
 
