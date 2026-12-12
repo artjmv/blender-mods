@@ -2802,7 +2802,8 @@ struct SceneEEVEE {
   eEEVEEBakeType bake_type = EEVEE_BAKE_NORMAL;
   /** Super-sampling factor per axis used by the bake. 1 disables anti-aliasing. */
   int bake_aa_samples = 2;
-  char _pad2[4] = {};
+  /** Disabled #eBakePassFilter bits. Zero enables all Shadow contributions in existing files. */
+  int bake_shadow_exclude = 0;
 };
 
 struct SceneGpencil {

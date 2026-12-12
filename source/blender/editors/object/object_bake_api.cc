@@ -2161,7 +2161,17 @@ static void bake_set_props(wmOperator *op, Scene *scene)
 
   prop = RNA_struct_find_property(op->ptr, "pass_filter");
   if (!RNA_property_is_set(op->ptr, prop)) {
-    RNA_property_enum_set(op->ptr, prop, bake->pass_filter);
+    if (STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE) &&
+        RNA_enum_get(op->ptr, "type") == SCE_PASS_SHADOW)
+    {
+      constexpr int shadow_filter = R_BAKE_PASS_FILTER_DIRECT | R_BAKE_PASS_FILTER_INDIRECT |
+                                    R_BAKE_PASS_FILTER_COLOR | R_BAKE_PASS_FILTER_DIFFUSE |
+                                    R_BAKE_PASS_FILTER_GLOSSY | R_BAKE_PASS_FILTER_TRANSM;
+      RNA_property_enum_set(op->ptr, prop, shadow_filter & ~scene->eevee.bake_shadow_exclude);
+    }
+    else {
+      RNA_property_enum_set(op->ptr, prop, bake->pass_filter);
+    }
   }
 }
 

@@ -28,6 +28,19 @@ struct BakeMaterial {
   [[push_constant]] int bake_contributions;
 };
 
+int bake_contribution(ClosureUndetermined cl)
+{
+  if (closure_has_transmission(cl.type)) {
+    return BAKE_DIRECT_TRANSMISSION;
+  }
+  if (cl.type == CLOSURE_BSDF_DIFFUSE_ID || cl.type == CLOSURE_BSDF_OREN_NAYAR_ID ||
+      cl.type == CLOSURE_BSSRDF_BURLEY_ID)
+  {
+    return BAKE_DIRECT_DIFFUSE;
+  }
+  return BAKE_DIRECT_GLOSSY;
+}
+
 struct SurfaceBakeMaterialFragOut {
   [[frag_color(0)]] float4 color;
 };
@@ -68,58 +81,44 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
                          sd.bake_roughness / sd.bake_roughness_weight : 1.0f);
       break;
     case BAKE_MATERIAL_SHADOW:
-      if (pipe.is_bake_direct) [[static_branch]] {
-        const Thickness thickness = Thickness::from(
-            nodetree_thickness(kg, sd), ThicknessMode(kg.nt.node_tree.thickness_mode));
-        const uint resource_id = draw::ID{interp.resource_id_raw}.resource_id<1>();
-        float visibility = 0.0f;
-        for (int sample_id = 0; sample_id < bake.bake_shadow_samples; sample_id++) {
-          /* Shift only the blue-noise lookup. The receiver stays at its exact UV position. */
-          float2 noise_co = frag_co.xy + float2(17.0f, 29.0f) * float(sample_id);
-          light::EvalCtx<false> ctx;
-          forward_direct_light_eval(kg, sd, resource_id, thickness, noise_co, sd.N, 0.0f, ctx);
-          /* Match the deferred Shadow pass: ratio of lighting before material color. */
-          float3 shadowed = float3(0.0f);
-          float3 unshadowed = float3(0.0f);
-          for (uint i = 0u; i < 3; i++) [[unroll]] {
-            if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
-              if (sd.closure_get_resolved(pipe, uchar(i), 1.0f).weight() > CLOSURE_WEIGHT_CUTOFF) {
-                shadowed += ctx.stack.cl[i].light_shadowed;
-                unshadowed += ctx.stack.cl[i].light_unshadowed;
-              }
-            }
-          }
-          visibility += average(shadowed * safe_rcp(unshadowed));
-        }
-        value = float3(visibility / float(bake.bake_shadow_samples));
-      }
-      break;
-    case BAKE_MATERIAL_COMBINED:
+    case BAKE_MATERIAL_COMBINED: {
+      const bool shadow = bake.bake_channel == BAKE_MATERIAL_SHADOW;
+      const bool albedo = !shadow || (bake.bake_contributions & BAKE_SHADOW_ALBEDO) != 0;
+      float3 reference = float3(0.0f);
       if (pipe.is_bake_direct) [[static_branch]] {
         const int contributions = bake.bake_contributions;
-        if ((contributions & BAKE_COMBINED_EMISSION) != 0) {
+        if (!shadow && (contributions & BAKE_COMBINED_EMISSION) != 0) {
           value = sd.emission;
         }
         const Thickness thickness = Thickness::from(
             nodetree_thickness(kg, sd), ThicknessMode(kg.nt.node_tree.thickness_mode));
-        light::EvalCtx<false> ctx;
         const uint resource_id = draw::ID{interp.resource_id_raw}.resource_id<1>();
-        forward_direct_light_eval(kg, sd, resource_id, thickness, frag_co.xy, sd.N, 0.0f, ctx);
+        if ((contributions & BAKE_DIRECT_LIGHTING) != 0) {
+          const int samples = shadow ? bake.bake_shadow_samples : 1;
+          for (int sample_id = 0; sample_id < samples; sample_id++) {
+            /* Vary blue noise without moving the UV receiver. */
+            float2 noise_co = frag_co.xy + float2(17.0f, 29.0f) * float(sample_id);
+            light::EvalCtx<false> ctx;
+            forward_direct_light_eval(kg, sd, resource_id, thickness, noise_co, sd.N, 0.0f, ctx);
+            for (uint i = 0u; i < 3; i++) [[unroll]] {
+              if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+                ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
+                if ((contributions & bake_contribution(cl)) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
+                  float3 weight = (albedo ? cl.color : float3(1.0f)) / float(samples);
+                  value += weight * ctx.stack.cl[i].light_shadowed;
+                  if (shadow) {
+                    reference += weight * ctx.stack.cl[i].light_unshadowed;
+                  }
+                }
+              }
+            }
+          }
+        }
         for (uint i = 0u; i < 3; i++) [[unroll]] {
           if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
             ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
-            int contribution = BAKE_DIRECT_GLOSSY;
-            if (closure_has_transmission(cl.type)) {
-              contribution = BAKE_DIRECT_TRANSMISSION;
-            }
-            else if (cl.type == CLOSURE_BSDF_DIFFUSE_ID ||
-                     cl.type == CLOSURE_BSDF_OREN_NAYAR_ID || cl.type == CLOSURE_BSSRDF_BURLEY_ID) {
-              contribution = BAKE_DIRECT_DIFFUSE;
-            }
+            int contribution = bake_contribution(cl);
             if ((contributions & contribution) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
-              if ((contributions & BAKE_DIRECT_LIGHTING) != 0) {
-                value += cl.color * ctx.stack.cl[i].light_shadowed;
-              }
               if ((contributions & BAKE_INDIRECT_LIGHTING) != 0 &&
                   contribution != BAKE_DIRECT_DIFFUSE)
               {
@@ -137,14 +136,18 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
                 float total = texelFetch(bake.bake_irradiance_tx, int3(pixel, 2), 0).w;
                 float visibility = (total > 0.0f) ? saturate(open / total) : 1.0f;
                 float3 world = kg.bake_spheres.sample_probe(ray.dominant_direction, lod, area).rgb;
-                value += cl.color * world * visibility;
+                float3 reflected = (albedo ? cl.color : float3(1.0f)) * world;
+                value += reflected * visibility;
+                if (shadow) {
+                  reference += reflected;
+                }
               }
             }
           }
         }
       }
       else {
-        if ((bake.bake_contributions & BAKE_COMBINED_EMISSION) != 0) {
+        if (!shadow && (bake.bake_contributions & BAKE_COMBINED_EMISSION) != 0) {
           value = sd.emission;
         }
       }
@@ -155,13 +158,32 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
         const float3 N = dot(sd.bake_normal, sd.bake_normal) > 0.0f ? normalize(sd.bake_normal) :
                                                                     float3(sd.N);
         float3 incoming;
+        float3 unobstructed = float3(0.0f);
         for (int c = 0; c < 3; c++) [[unroll]] {
           float3 moment = texelFetch(bake.bake_irradiance_tx, int3(pixel, c), 0).xyz;
           incoming[c] = max(0.0f, dot(moment, N));
+          if (shadow) {
+            float3 sky = texelFetch(bake.bake_irradiance_tx, int3(pixel, c + 3), 0).xyz;
+            unobstructed[c] = max(0.0f, dot(sky, N));
+          }
         }
-        value += sd.bake_diffuse * incoming;
+        if (reduce_max(sd.bake_diffuse) > 0.0f) {
+          float3 weight = albedo ? float3(sd.bake_diffuse) : float3(1.0f);
+          value += weight * incoming;
+          reference += weight * unobstructed;
+        }
+      }
+      if (shadow) {
+        /* Shadow catcher approximation: compare scene and unobstructed radiance per channel.
+         * Preserve emission and bounce where no light reaches the reference surface. */
+        for (int c = 0; c < 3; c++) [[unroll]] {
+          if (reference[c] > 1e-6f) {
+            value[c] /= reference[c];
+          }
+        }
       }
       break;
+    }
     case BAKE_MATERIAL_EMISSION:
       value = sd.emission;
       break;

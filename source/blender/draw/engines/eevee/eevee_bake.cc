@@ -259,10 +259,10 @@ static bool bake_material_draw(RenderEngine &engine,
   DRWContext draw_ctx(DRWContext::CUSTOM, engine.depsgraph, extent);
   draw_ctx.acquire_data();
 
-  const bool direct = channel == BAKE_MATERIAL_SHADOW ||
-                      (channel == BAKE_MATERIAL_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_DIRECT));
-  const bool indirect = channel == BAKE_MATERIAL_COMBINED &&
-                        (pass_filter & R_BAKE_PASS_FILTER_INDIRECT);
+  const bool shadow = channel == BAKE_MATERIAL_SHADOW;
+  const bool lit = shadow || channel == BAKE_MATERIAL_COMBINED;
+  const bool direct = lit && (pass_filter & R_BAKE_PASS_FILTER_DIRECT);
+  const bool indirect = lit && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT);
   draw::Texture irradiance_tx("Bake irradiance");
   std::unique_ptr<Instance> lighting;
   if (direct || indirect) {
@@ -306,10 +306,11 @@ static bool bake_material_draw(RenderEngine &engine,
       lighting->sampling.step();
       if (indirect) {
         gpu::FrameBuffer *target = GPU_framebuffer_active_get();
-        Array<float4> irradiance(3 * int64_t(image.width) * image.height, float4(0.0f));
+        const int layers = shadow ? 6 : 3;
+        Array<float4> irradiance(layers * int64_t(image.width) * image.height, float4(0.0f));
         lighting->uniform_data.push_update();
         const bool ok = lighting->volume_probes.bake.texture_bake_indirect(
-            positions, normals, indices, irradiance);
+            positions, normals, indices, shadow, irradiance);
         GPU_framebuffer_bind(target);
         GPU_framebuffer_viewport_set(target, 0, 0, extent.x, extent.y);
         if (!ok) {
@@ -320,7 +321,7 @@ static bool bake_material_draw(RenderEngine &engine,
         }
         irradiance_tx.ensure_2d_array(gpu::TextureFormat::SFLOAT_32_32_32_32,
                                       int2(image.width, image.height),
-                                      3,
+                                      layers,
                                       GPU_TEXTURE_USAGE_SHADER_READ,
                                       reinterpret_cast<const float *>(irradiance.data()));
       }
@@ -337,6 +338,7 @@ static bool bake_material_draw(RenderEngine &engine,
     irradiance_tx.clear(float4(0.0f));
   }
   int contributions = 0;
+  SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_COLOR, BAKE_SHADOW_ALBEDO);
   SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_INDIRECT_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, direct, BAKE_DIRECT_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
@@ -472,6 +474,15 @@ void bake_from_object(RenderEngine *engine,
                 RPT_ERROR,
                 "EEVEE bake: the \"%s\" pass is not supported yet",
                 bake_pass_name_get(scene_pass));
+    return;
+  }
+
+  if (channel == BAKE_MATERIAL_SHADOW &&
+      (!(pass_filter & (R_BAKE_PASS_FILTER_DIRECT | R_BAKE_PASS_FILTER_INDIRECT)) ||
+       !(pass_filter & (R_BAKE_PASS_FILTER_DIFFUSE | R_BAKE_PASS_FILTER_GLOSSY |
+                        R_BAKE_PASS_FILTER_TRANSM))))
+  {
+    BKE_report(engine->reports, RPT_ERROR, "Shadow requires lighting and a surface contribution");
     return;
   }
 

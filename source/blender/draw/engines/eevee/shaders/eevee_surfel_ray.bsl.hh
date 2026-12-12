@@ -151,6 +151,18 @@ void ray_main([[resource_table]] SurfelRay &srt,
     srt.incident_buf[surfel_index * 3 + 1].w += back_open ? weight : 0.0f;
     srt.incident_buf[surfel_index * 3 + 2].w += weight;
 
+    if (surfels.capture_info_buf.capture_shadow_reference) {
+      /* Use the same directions for the unobstructed world and the scene to cancel noise. */
+      float3 L = (facing > 0.0f) ? sky_L : -sky_L;
+      SphereProbeUvArea area = surfels.capture_info_buf.world_atlas_coord;
+      float3 world = srt.lp_spheres.sample_probe(L, 0.0f, area).rgb;
+      float3 energy = world * (2.0f / surfels.capture_info_buf.sample_count);
+      int offset = (int(surfels.capture_info_buf.surfel_len) + surfel_index) * 3;
+      srt.incident_buf[offset + 0] += float4(L * energy.r, 0.0f);
+      srt.incident_buf[offset + 1] += float4(L * energy.g, 0.0f);
+      srt.incident_buf[offset + 2] += float4(L * energy.b, 0.0f);
+    }
+
     /* Accumulate every sample, not just the odd or even half of the ping-pong history. */
     surfel.radiance_indirect[srt.radiance_dst] = surfel.radiance_indirect[srt.radiance_src];
   }

@@ -1260,6 +1260,7 @@ void IrradianceBake::capture_scene_surfels(const float4x4 &capture_transform,
 bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
                                            const Span<float3> normals,
                                            const Span<int> indices,
+                                           const bool shadow_reference,
                                            MutableSpan<float4> irradiance)
 {
   /* Direct light and emission seed propagation, not the indirect output itself. */
@@ -1272,6 +1273,7 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   inst_.capture_view.render_world();
   /* Rays escaping the scene must sample the captured world, including environment maps. */
   capture_info_buf_.capture_texture = true;
+  capture_info_buf_.capture_shadow_reference = shadow_reference;
   capture_info_buf_.capture_world_indirect = true;
   const SphereProbeData &world_data = inst_.light_probes.world_sphere_;
   capture_info_buf_.world_atlas_coord = world_data.atlas_coord;
@@ -1279,7 +1281,8 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   if (do_break_ || capture_info_buf_.surfel_len == 0) {
     return false;
   }
-  incident_buf_.resize(int64_t(capture_info_buf_.surfel_len) * 3);
+  const int layers = shadow_reference ? 6 : 3;
+  incident_buf_.resize(int64_t(capture_info_buf_.surfel_len) * layers);
   incident_buf_.clear_to_zero();
   surfels_lights_eval();
   inst_.sampling.init_bake_samples(inst_.scene->eevee.taa_render_samples);
@@ -1298,10 +1301,11 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   }
   const KDTree<float3> tree(points);
   const float radius = 1.8f / surfel_density_;
-  const int64_t stride = irradiance.size() / 3;
+  const int64_t stride = irradiance.size() / layers;
   threading::parallel_for(positions.index_range(), 512, [&](IndexRange range) {
     for (const int i : range) {
-      float4 moment[3] = {float4(0), float4(0), float4(0)};
+      float4 moment[6];
+      std::fill_n(moment, layers, float4(0.0f));
       float weight_sum = 0.0f;
       tree.foreach_in_radius(positions[i], radius, [&](const int j, const float distance_sq) {
         /* Reject nearby walls and parallel surfaces on the other side of thin geometry. */
@@ -1311,13 +1315,14 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
           return;
         }
         const float weight = math::square(1.0f - distance_sq / math::square(radius));
-        for (int c = 0; c < 3; c++) {
-          moment[c] += incident_buf_[j * 3 + c] * weight;
+        for (int c = 0; c < layers; c++) {
+          const int offset = c < 3 ? 0 : int(surfels.size()) * 3;
+          moment[c] += incident_buf_[offset + j * 3 + c % 3] * weight;
         }
         weight_sum += weight;
       });
       if (weight_sum > 0.0f) {
-        for (int c = 0; c < 3; c++) {
+        for (int c = 0; c < layers; c++) {
           irradiance[indices[i] + stride * c] = moment[c] / weight_sum;
         }
       }

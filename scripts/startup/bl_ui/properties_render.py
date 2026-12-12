@@ -993,14 +993,26 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.engine in cls.COMPAT_ENGINES and context.scene.eevee.bake_type in {'COMBINED', 'NORMAL'}
+        return context.engine in cls.COMPAT_ENGINES and context.scene.eevee.bake_type in {'COMBINED', 'NORMAL', 'SHADOW'}
 
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
         settings = context.scene.render.bake
-        if context.scene.eevee.bake_type == 'NORMAL':
+        eevee = context.scene.eevee
+        if eevee.bake_type == 'SHADOW':
+            col = layout.column(heading="Lighting", align=True)
+            col.prop(eevee, "use_shadow_bake_direct")
+            col.prop(eevee, "use_shadow_bake_indirect")
+            col = layout.column(heading="Contributions", align=True)
+            col.prop(eevee, "use_shadow_bake_albedo")
+            col.prop(eevee, "use_shadow_bake_diffuse")
+            col.prop(eevee, "use_shadow_bake_glossy")
+            col.prop(eevee, "use_shadow_bake_transmission")
+            return
+
+        if eevee.bake_type == 'NORMAL':
             col = layout.column()
             col.prop(settings, "normal_space", text="Space")
             sub = col.column(align=True)

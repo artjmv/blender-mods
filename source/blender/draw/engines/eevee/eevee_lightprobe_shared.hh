@@ -251,7 +251,7 @@ struct CaptureInfoData {
   /* Max intensity a ray can have. */
   float clamp_direct;
   float clamp_indirect;
-  float _pad1;
+  bool32_t capture_shadow_reference;
   float _pad2;
   /** Minimum distance between a grid sample and a surface. Used to compute virtual offset. */
   float min_distance_to_surface;
