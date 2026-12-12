@@ -973,13 +973,19 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         elif bake.type == 'COMBINED':
             settings = scene.render.bake
             filters = set()
-            for flag, prop in (('EMIT', 'emit'), ('DIRECT', 'direct'), ('DIFFUSE', 'diffuse'),
+            for flag, prop in (('EMIT', 'emit'), ('DIRECT', 'direct'), ('INDIRECT', 'indirect'),
+                               ('DIFFUSE', 'diffuse'),
                                ('GLOSSY', 'glossy'), ('TRANSMISSION', 'transmission')):
+                if flag == 'INDIRECT' and not settings.use_pass_diffuse:
+                    continue
                 if getattr(settings, 'use_pass_' + prop):
                     filters.add(flag)
             bake.pass_filter = filters
             for prop in ('emit', 'direct', 'diffuse', 'glossy', 'transmission'):
                 col.prop(settings, 'use_pass_' + prop)
+            row = col.row()
+            row.active = settings.use_pass_diffuse
+            row.prop(settings, 'use_pass_indirect', text='Indirect (Diffuse)')
         col.prop(scene.eevee, "bake_type")
 
 

@@ -88,6 +88,7 @@ class Sampling {
 
   void init(const Scene *scene);
   void init(const Object &probe_object);
+  void init_bake_samples(int samples);
   void end_sync();
   void step();
 

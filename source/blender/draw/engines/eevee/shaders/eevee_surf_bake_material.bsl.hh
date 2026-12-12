@@ -20,6 +20,8 @@ float4 closure_to_rgba_bake_material(KernelGlobals &kg, ShadingData &sd, Closure
 namespace eevee {
 
 struct BakeMaterial {
+  [[sampler(VOLUME_PROBE_TEX_SLOT)]] sampler2D bake_irradiance_tx;
+  [[push_constant]] int bake_sample_scale;
   [[push_constant]] int bake_channel;
   [[push_constant]] int bake_contributions;
 };
@@ -92,7 +94,13 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
         }
       }
       else {
-        value = sd.emission;
+        if ((bake.bake_contributions & BAKE_COMBINED_EMISSION) != 0) {
+          value = sd.emission;
+        }
+      }
+      if ((bake.bake_contributions & BAKE_INDIRECT_DIFFUSE) != 0) {
+        int2 pixel = int2(frag_co.xy) / bake.bake_sample_scale;
+        value += sd.bake_diffuse * texelFetch(bake.bake_irradiance_tx, pixel, 0).rgb;
       }
       break;
     case BAKE_MATERIAL_EMISSION:

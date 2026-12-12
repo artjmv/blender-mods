@@ -258,9 +258,14 @@ static bool bake_material_draw(RenderEngine &engine,
   draw_ctx.acquire_data();
 
   const bool direct = channel == BAKE_MATERIAL_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_DIRECT);
+  const bool indirect = channel == BAKE_MATERIAL_COMBINED &&
+                        (pass_filter & R_BAKE_PASS_FILTER_INDIRECT) &&
+                        (pass_filter & R_BAKE_PASS_FILTER_DIFFUSE);
+  draw::Texture irradiance_tx("Bake irradiance");
   std::unique_ptr<Instance> lighting;
-  if (direct) {
-    Vector<float3> positions;
+  if (direct || indirect) {
+    Vector<float3> positions, normals;
+    Vector<int> indices;
     const Span<int3> triangles = mesh.corner_tris();
     const Span<int> corner_verts = mesh.corner_verts();
     const Span<float3> vertices = mesh.vert_positions();
@@ -278,24 +283,61 @@ static bool bake_material_draw(RenderEngine &engine,
                               vertices[corner_verts[tri[1]]] * v +
                               vertices[corner_verts[tri[2]]] * (1.0f - u - v);
       positions.append(math::transform_point(object.object_to_world(), position));
+      if (indirect) {
+        const float3 e1 = vertices[corner_verts[tri[1]]] - vertices[corner_verts[tri[0]]];
+        const float3 e2 = vertices[corner_verts[tri[2]]] - vertices[corner_verts[tri[0]]];
+        const float3x3 transform(object.object_to_world());
+        normals.append(math::normalize(math::cross(transform * e1, transform * e2)));
+        indices.append(int(i));
+      }
     }
     if (!positions.is_empty()) {
       lighting = std::make_unique<Instance>();
       lighting->draw_ctx = &draw_ctx;
       lighting->init_light_bake(engine.depsgraph, DRW_manager_get());
-      lighting->volume_probes.bake.texture_bake_receivers_sync(positions);
+      lighting->volume_probes.bake.texture_bake_receivers_sync(positions, indirect);
       lighting->render_sync();
       while (lighting->materials.queued_shaders_count > 0) {
         GPU_pass_cache_wait_for_all();
         lighting->render_sync();
       }
       lighting->sampling.step();
-      lighting->volume_probes.bake.texture_bake_render_shadows();
+      if (indirect) {
+        gpu::FrameBuffer *target = GPU_framebuffer_active_get();
+        Array<float4> irradiance(int64_t(image.width) * image.height, float4(0.0f));
+        lighting->uniform_data.push_update();
+        const bool ok = lighting->volume_probes.bake.texture_bake_indirect(
+            positions, normals, indices, irradiance);
+        GPU_framebuffer_bind(target);
+        GPU_framebuffer_viewport_set(target, 0, 0, extent.x, extent.y);
+        if (!ok) {
+          BKE_report(engine.reports, RPT_ERROR, "EEVEE bake: indirect surface capture failed");
+          lighting.reset();
+          draw_ctx.release_data();
+          return false;
+        }
+        irradiance_tx.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                int2(image.width, image.height),
+                                GPU_TEXTURE_USAGE_SHADER_READ,
+                                reinterpret_cast<const float *>(irradiance.data()));
+        if (!direct) {
+          lighting.reset();
+        }
+      }
+      else {
+        lighting->volume_probes.bake.texture_bake_render_shadows();
+      }
       GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS |
                          GPU_BARRIER_SHADER_STORAGE);
     }
   }
+  const bool has_irradiance = irradiance_tx.is_valid();
+  if (!has_irradiance) {
+    irradiance_tx.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, int2(1));
+    irradiance_tx.clear(float4(0.0f));
+  }
   int contributions = 0;
+  SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_INDIRECT_DIFFUSE);
   SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
   SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_GLOSSY, BAKE_DIRECT_GLOSSY);
   SET_FLAG_FROM_TEST(
@@ -371,6 +413,7 @@ static bool bake_material_draw(RenderEngine &engine,
       pass.bind_ssbo(SAMPLING_BUF_SLOT, &sampling);
     }
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, utility);
+    pass.bind_texture(VOLUME_PROBE_TEX_SLOT, irradiance_tx);
     for (const int slot : materials.index_range()) {
       if (materials[slot] == nullptr || batches[slot] == nullptr) {
         continue;
@@ -378,6 +421,7 @@ static bool bake_material_draw(RenderEngine &engine,
       GPUMaterial *gpumat = const_cast<GPUMaterial *>(materials[slot]);
       manager.register_layer_attributes(gpumat);
       pass.material_set(manager, gpumat);
+      pass.push_constant("bake_sample_scale", extent.x / image.width);
       pass.push_constant("bake_channel", channel);
       pass.push_constant("bake_contributions", contributions);
       pass.push_constant("bake_uv_offset", float2(image.uv_offset[0], image.uv_offset[1]));
@@ -417,8 +461,10 @@ void bake_from_object(RenderEngine *engine,
     return;
   }
 
-  if (scene_pass == SCE_PASS_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT)) {
-    BKE_report(engine->reports, RPT_ERROR, "EEVEE Combined bake: Indirect is not supported yet");
+  if (scene_pass == SCE_PASS_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT) &&
+      !(pass_filter & R_BAKE_PASS_FILTER_DIFFUSE))
+  {
+    BKE_report(engine->reports, RPT_ERROR, "EEVEE Combined bake: Indirect requires Diffuse");
     return;
   }
 

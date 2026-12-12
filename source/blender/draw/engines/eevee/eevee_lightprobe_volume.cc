@@ -8,6 +8,9 @@
 
 #include "DNA_lightprobe_types.h"
 
+#include "BLI_kdtree_new.hh"
+#include "BLI_task.hh"
+
 #include "BKE_global.hh"
 #include "BKE_lightprobe.h"
 
@@ -1067,6 +1070,14 @@ void IrradianceBake::surfels_create(const Object &probe_object)
   validity_tx_.clear(float4(0.0f));
   virtual_offset_tx_.clear(float4(0.0f));
 
+  capture_scene_surfels(probe_object.object_to_world(), probe_object.id.name, false);
+}
+
+void IrradianceBake::capture_scene_surfels(const float4x4 &capture_transform,
+                                           const char *name,
+                                           const bool texture_bake)
+{
+  using namespace blender::math;
   GPU_debug_group_begin("IrradianceBake.SceneBounds");
 
   {
@@ -1103,6 +1114,7 @@ void IrradianceBake::surfels_create(const Object &probe_object)
 
   if (capture_info_buf_.scene_bound_x_min == pos_flt_max) {
     /* No valid object has been found. */
+    GPU_debug_group_end();
     do_break_ = true;
     return;
   }
@@ -1119,10 +1131,15 @@ void IrradianceBake::surfels_create(const Object &probe_object)
                             ordered_int_bits_to_float(capture_info_buf_.scene_bound_y_max),
                             ordered_int_bits_to_float(capture_info_buf_.scene_bound_z_max));
   /* To avoid losing any surface to the clipping planes, add some padding. */
+  if (texture_bake) {
+    /* Bound capture cost independently of the output texture and world units. */
+    surfel_density_ = 192.0f / max(1e-5f, reduce_max(scene_max - scene_min));
+    capture_info_buf_.surfel_radius = 0.5f / surfel_density_;
+  }
   float epsilon = 1.0f / surfel_density_;
   scene_min -= epsilon;
   scene_max += epsilon;
-  surfel_raster_views_sync(scene_min, scene_max, probe_object.object_to_world());
+  surfel_raster_views_sync(scene_min, scene_max, capture_transform);
 
   GPU_debug_group_end();
 
@@ -1186,7 +1203,7 @@ void IrradianceBake::surfels_create(const Object &probe_object)
             "Cannot allocate enough video memory to bake \"{}\" ({} / {} MBytes).\n"
             "Try reducing surfel resolution or capture distance to lower the size of the "
             "allocation.",
-            probe_object.id.name,
+            name,
             req_mb,
             max_mb);
       }
@@ -1195,7 +1212,7 @@ void IrradianceBake::surfels_create(const Object &probe_object)
             "Not enough available video memory to bake \"{}\" ({} / {} MBytes).\n"
             "Try reducing surfel resolution or capture distance to lower the size of the "
             "allocation.",
-            probe_object.id.name,
+            name,
             req_mb,
             max_mb);
       }
@@ -1238,22 +1255,80 @@ void IrradianceBake::surfels_create(const Object &probe_object)
   GPU_debug_group_end();
 }
 
-void IrradianceBake::texture_bake_receivers_sync(Span<float3> positions)
+bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
+                                           const Span<float3> normals,
+                                           const Span<int> indices,
+                                           MutableSpan<float4> irradiance)
 {
-  surfels_buf_.resize(std::max<int64_t>(positions.size(), 1));
+  /* Direct light and emission seed propagation, not the indirect output itself. */
+  capture_info_buf_ = CaptureInfoData{};
+  capture_info_buf_.capture_indirect = true;
+  capture_info_buf_.capture_emission = true;
+  capture_info_buf_.clamp_direct = 1e20f;
+  capture_info_buf_.clamp_indirect = 1e20f;
+  clip_distance_ = FLT_MAX;
+  inst_.capture_view.render_world();
+  capture_scene_surfels(float4x4::identity(), "Combined Indirect", true);
+  if (do_break_ || capture_info_buf_.surfel_len == 0) {
+    return false;
+  }
+  surfels_lights_eval();
+  inst_.sampling.init_bake_samples(inst_.scene->eevee.taa_render_samples);
+  while (!inst_.sampling.finished()) {
+    inst_.sampling.step();
+    raylists_build();
+    propagate_light();
+  }
+  GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
+  surfels_buf_.read();
+  const Span<Surfel> surfels(surfels_buf_.data(), capture_info_buf_.surfel_len);
+  Array<float3> points(surfels.size());
+  for (const int i : points.index_range()) {
+    points[i] = surfels[i].position;
+  }
+  const KDTree<float3> tree(points);
+  const float radius_sq = math::square(2.0f / surfel_density_);
+  threading::parallel_for(positions.index_range(), 512, [&](IndexRange range) {
+    for (const int i : range) {
+      const int id = tree.find_nearest_filtered(
+          positions[i],
+          [&](int j) { return math::dot(normals[i], float3(surfels[j].normal)) > 0.5f; },
+          radius_sq);
+      if (id < 0) {
+        continue;
+      }
+      const Surfel &receiver = surfels[id];
+      const float3 outgoing = receiver.radiance_indirect[radiance_src_].front.xyz();
+      /* The UV shader applies the actual full-resolution diffuse color. */
+      irradiance[indices[i]] = float4(math::safe_divide(outgoing, float3(receiver.albedo_front)),
+                                      1.0f);
+    }
+  });
+  return true;
+}
+
+void IrradianceBake::texture_bake_receivers_sync(const Span<float3> positions,
+                                                 const bool capture_scene)
+{
+  /* A full scene capture will supply the shadow receivers. Avoid allocating an additional
+   * Surfel per output pixel, which would take several GiB on a 4K texture. */
   float3 lower(FLT_MAX), upper(-FLT_MAX);
-  for (const int64_t i : positions.index_range()) {
-    const float3 position = positions[i];
-    surfels_buf_[i] = {};
-    surfels_buf_[i].position = position;
+  for (const float3 position : positions) {
     lower = math::min(lower, position);
     upper = math::max(upper, position);
   }
-  surfels_buf_.push_update();
-  capture_info_buf_ = CaptureInfoData{};
-  capture_info_buf_.surfel_len = uint(positions.size());
-  capture_info_buf_.push_update();
-  dispatch_per_surfel_.x = divide_ceil_u(positions.size(), SURFEL_GROUP_SIZE);
+  if (!capture_scene) {
+    surfels_buf_.resize(positions.size());
+    for (const int64_t i : positions.index_range()) {
+      surfels_buf_[i] = {};
+      surfels_buf_[i].position = positions[i];
+    }
+    surfels_buf_.push_update();
+    capture_info_buf_ = CaptureInfoData{};
+    capture_info_buf_.surfel_len = uint(positions.size());
+    capture_info_buf_.push_update();
+    dispatch_per_surfel_.x = divide_ceil_u(positions.size(), SURFEL_GROUP_SIZE);
+  }
   /* The receiver tagging pass uses its own directional level instead of screen derivatives. */
   surfel_density_ = ShadowDirectional::tile_size_get(0) / float(SHADOW_PAGE_RES);
   const float3 center = (lower + upper) * 0.5f;

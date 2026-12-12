@@ -123,7 +123,12 @@ void Sampling::init(const Object &probe_object)
   const blender::LightProbe &lightprobe = DRW_object_get_data_for_drawing<blender::LightProbe>(
       probe_object);
 
-  sample_count_ = max_ii(1, lightprobe.grid_bake_samples);
+  init_bake_samples(lightprobe.grid_bake_samples);
+}
+
+void Sampling::init_bake_samples(const int samples)
+{
+  sample_count_ = max_ii(1, samples);
   sample_ = 0;
   start_render_time_ = BLI_time_now_seconds();
 }

@@ -148,13 +148,21 @@ class IrradianceBake {
   /** True if the bake job should stop. */
   bool do_break_ = false;
 
+  void capture_scene_surfels(const float4x4 &capture_transform, const char *name, bool texture_bake);
+
  public:
   IrradianceBake(Instance &inst) : inst_(inst) {};
 
   void init(const Object &probe_object);
   /** Supply world-space receivers for the shadow pass of a UV bake. */
-  void texture_bake_receivers_sync(Span<float3> positions);
+  void texture_bake_receivers_sync(Span<float3> positions, bool capture_scene);
   void texture_bake_render_shadows();
+  /** Capture scene surfaces, propagate diffuse illumination and gather at UV receivers. */
+  bool texture_bake_indirect(Span<float3> positions,
+                             Span<float3> normals,
+                             Span<int> indices,
+                             MutableSpan<float4> irradiance);
+
   void sync();
 
   /** True if the bake job should stop. */
