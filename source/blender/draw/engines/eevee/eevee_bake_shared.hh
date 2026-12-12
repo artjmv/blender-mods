@@ -34,6 +34,12 @@ static constexpr int BAKE_MATERIAL_DIFFUSE = 3;
 static constexpr int BAKE_MATERIAL_GLOSSY = 4;
 static constexpr int BAKE_MATERIAL_TRANSMISSION = 5;
 
+static constexpr int BAKE_MATERIAL_COMBINED = 6;
+static constexpr int BAKE_DIRECT_DIFFUSE = 1 << 0;
+static constexpr int BAKE_DIRECT_GLOSSY = 1 << 1;
+static constexpr int BAKE_DIRECT_TRANSMISSION = 1 << 2;
+static constexpr int BAKE_COMBINED_EMISSION = 1 << 3;
+
 /** Maximum super-sampling factor per axis. */
 static constexpr int BAKE_AA_SAMPLES_MAX = 4;
 

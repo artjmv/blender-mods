@@ -970,6 +970,16 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         bake.type = scene.eevee.bake_type
         if bake.type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
             bake.pass_filter = {'COLOR'}
+        elif bake.type == 'COMBINED':
+            settings = scene.render.bake
+            filters = set()
+            for flag, prop in (('EMIT', 'emit'), ('DIRECT', 'direct'), ('DIFFUSE', 'diffuse'),
+                               ('GLOSSY', 'glossy'), ('TRANSMISSION', 'transmission')):
+                if getattr(settings, 'use_pass_' + prop):
+                    filters.add(flag)
+            bake.pass_filter = filters
+            for prop in ('emit', 'direct', 'diffuse', 'glossy', 'transmission'):
+                col.prop(settings, 'use_pass_' + prop)
         col.prop(scene.eevee, "bake_type")
 
 

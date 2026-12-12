@@ -8587,6 +8587,11 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   PropertyRNA *prop;
 
   static const EnumPropertyItem eevee_bake_type_items[] = {
+      {EEVEE_BAKE_COMBINED,
+       "COMBINED",
+       0,
+       "Combined",
+       "Bake direct lighting and emission"},
       {EEVEE_BAKE_NORMAL, "NORMAL", 0, "Normal", "Bake the world space normals"},
       {EEVEE_BAKE_POSITION, "POSITION", 0, "Position", "Bake the world space positions"},
       {EEVEE_BAKE_UV, "UV", 0, "UV", "Bake the UV coordinates"},

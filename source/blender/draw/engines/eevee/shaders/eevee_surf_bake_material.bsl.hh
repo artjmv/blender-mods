@@ -5,6 +5,7 @@
 #pragma once
 
 #include "eevee_bake_shared.hh"
+#include "eevee_forward_lib.bsl.hh"
 #include "eevee_nodetree_frag_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
 #include "eevee_utility_tx.bsl.hh"
@@ -20,6 +21,7 @@ namespace eevee {
 
 struct BakeMaterial {
   [[push_constant]] int bake_channel;
+  [[push_constant]] int bake_contributions;
 };
 
 struct SurfaceBakeMaterialFragOut {
@@ -60,6 +62,38 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
     case BAKE_MATERIAL_ROUGHNESS:
       value = float3(sd.bake_roughness_weight > 0.0f ?
                          sd.bake_roughness / sd.bake_roughness_weight : 1.0f);
+      break;
+    case BAKE_MATERIAL_COMBINED:
+      if (pipe.is_bake_direct) [[static_branch]] {
+        const int contributions = bake.bake_contributions;
+        if ((contributions & BAKE_COMBINED_EMISSION) != 0) {
+          value = sd.emission;
+        }
+        const Thickness thickness = Thickness::from(
+            nodetree_thickness(kg, sd), ThicknessMode(kg.nt.node_tree.thickness_mode));
+        light::EvalCtx<false> ctx;
+        const uint resource_id = draw::ID{interp.resource_id_raw}.resource_id<1>();
+        forward_direct_light_eval(kg, sd, resource_id, thickness, frag_co.xy, sd.N, 0.0f, ctx);
+        for (uint i = 0u; i < 3; i++) [[unroll]] {
+          if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+            ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
+            int contribution = BAKE_DIRECT_GLOSSY;
+            if (closure_has_transmission(cl.type)) {
+              contribution = BAKE_DIRECT_TRANSMISSION;
+            }
+            else if (cl.type == CLOSURE_BSDF_DIFFUSE_ID ||
+                     cl.type == CLOSURE_BSDF_OREN_NAYAR_ID || cl.type == CLOSURE_BSSRDF_BURLEY_ID) {
+              contribution = BAKE_DIRECT_DIFFUSE;
+            }
+            if ((contributions & contribution) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
+              value += cl.color * ctx.stack.cl[i].light_shadowed;
+            }
+          }
+        }
+      }
+      else {
+        value = sd.emission;
+      }
       break;
     case BAKE_MATERIAL_EMISSION:
       value = sd.emission;

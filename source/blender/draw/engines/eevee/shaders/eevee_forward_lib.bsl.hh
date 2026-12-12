@@ -23,28 +23,21 @@
 
 namespace eevee {
 
-void forward_lighting_eval(KernelGlobals &kg,
-                           const ShadingData &sd,
-                           const ViewMatrices view,
-                           uint resource_id,
-                           Thickness thickness,
-                           float2 frag_co,
-                           float3 &radiance,
-                           float3 &transmittance)
+/** Evaluate analytic scene lights and their shadows, without sampling light probes. */
+void forward_direct_light_eval(KernelGlobals &kg,
+                               const ShadingData &sd,
+                               uint resource_id,
+                               Thickness thickness,
+                               float2 frag_co,
+                               float3 V,
+                               float vPz,
+                               light::EvalCtx<false> &ctx)
 {
-  const eevee::PipelineConstants &pipe = kg.pipe;
+  const PipelineConstants &pipe = kg.pipe;
   if (!pipe.is_occupancy_pipe && pipe.use_forward_lighting) [[static_branch]] {
     LightEvalIterator &lights = kg.light_eval;
-    const Uniform &uni = kg.uniforms;
-    LightprobeRenderData &lightprobes = kg.lightprobes;
-    LightprobePlaneRenderData &lightprobe_planes = kg.lightprobe_planes;
     LightEvalData &srt = lights.inner;
-    draw::Infos &infos = kg.infos;
-
-    float vPz = dot(view.forward(), sd.P) - dot(view.forward(), view.position());
-    float3 V = view.world_incident_vector(sd.P);
-
-    light::EvalCtx<false> ctx;
+    const Uniform &uni = kg.uniforms;
     for (uint i = 0u; i < 3; i++) [[unroll]] {
       if (srt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
         ClosureUndetermined cl = sd.closure_get(pipe, uchar(i)).data;
@@ -59,7 +52,7 @@ void forward_lighting_eval(KernelGlobals &kg,
 
     /* TODO(fclem): If transmission (no SSS) is present, we could reduce LIGHT_CLOSURE_EVAL_COUNT
      * by 1 for this evaluation and skip evaluating the transmission closure twice. */
-    ObjectInfos object_infos = infos.get(resource_id);
+    ObjectInfos object_infos = kg.infos.get(resource_id);
     ctx.receiver_light_set = receiver_light_set_get(object_infos);
     ctx.terminator_normal_offset = object_infos.shadow_terminator_normal_offset;
     ctx.terminator_geometry_offset = object_infos.shadow_terminator_geometry_offset;
@@ -95,6 +88,32 @@ void forward_lighting_eval(KernelGlobals &kg,
         }
       }
     }
+  }
+}
+
+void forward_lighting_eval(KernelGlobals &kg,
+                           const ShadingData &sd,
+                           const ViewMatrices view,
+                           uint resource_id,
+                           Thickness thickness,
+                           float2 frag_co,
+                           float3 &radiance,
+                           float3 &transmittance)
+{
+  const eevee::PipelineConstants &pipe = kg.pipe;
+  if (!pipe.is_occupancy_pipe && pipe.use_forward_lighting && !pipe.is_bake_direct)
+      [[static_branch]] {
+    LightEvalIterator &lights = kg.light_eval;
+    const Uniform &uni = kg.uniforms;
+    LightprobeRenderData &lightprobes = kg.lightprobes;
+    LightprobePlaneRenderData &lightprobe_planes = kg.lightprobe_planes;
+    LightEvalData &srt = lights.inner;
+
+    float vPz = dot(view.forward(), sd.P) - dot(view.forward(), view.position());
+    float3 V = view.world_incident_vector(sd.P);
+
+    light::EvalCtx<false> ctx;
+    forward_direct_light_eval(kg, sd, resource_id, thickness, frag_co, V, vPz, ctx);
 
     LightProbeSample samp = lightprobes.load(frag_co, sd.P, sd.N, V);
 

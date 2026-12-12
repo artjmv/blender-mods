@@ -171,13 +171,13 @@ struct KernelGlobals {
   [[resource_table]] [[condition(use_raycast)]] draw::ViewCulling view_culling;
 
   [[resource_table]] [[condition(use_forward_lighting)]] eevee::LightEvalIterator light_eval;
-  [[resource_table]] [[condition(use_forward_lighting)]] eevee::LightprobeRenderData lightprobes;
-  [[resource_table]] [[condition(use_forward_lighting)]]
+  [[resource_table]] [[condition(use_forward_lighting && !is_bake_direct)]] eevee::LightprobeRenderData lightprobes;
+  [[resource_table]] [[condition(use_forward_lighting && !is_bake_direct)]]
   eevee::LightprobePlaneRenderData lightprobe_planes;
 
-  [[resource_table]] [[condition(use_forward_lighting && use_transparency)]]
+  [[resource_table]] [[condition(use_forward_lighting && !is_bake_direct && use_transparency)]]
   eevee::PreviousLayerHiZ previous_layer_hiz;
-  [[resource_table]] [[condition(use_forward_lighting && use_transparency)]]
+  [[resource_table]] [[condition(use_forward_lighting && !is_bake_direct && use_transparency)]]
   eevee::PreviousLayerRadiance previous_layer_radiance;
 
   [[resource_table]] [[condition(use_lighting_nodes)]] eevee::LightRenderData lrd;

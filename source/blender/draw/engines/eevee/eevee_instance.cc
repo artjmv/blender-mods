@@ -333,7 +333,8 @@ void Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
   volume.init();
   lookdev.init(&empty_rect);
 
-  needed_shaders = IRRADIANCE_BAKE_SHADERS | SHADOW_SHADERS | SURFEL_SHADERS;
+  needed_shaders = IRRADIANCE_BAKE_SHADERS | SHADOW_SHADERS | SURFEL_SHADERS |
+                   LIGHT_CULLING_SHADERS | HIZ_SHADERS;
   shaders.static_shaders_load_async(needed_shaders);
   shaders.static_shaders_wait_ready(needed_shaders);
 }

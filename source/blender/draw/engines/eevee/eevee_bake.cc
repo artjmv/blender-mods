@@ -23,6 +23,7 @@
  */
 
 #include <cstring>
+#include <memory>
 
 #include "BLI_array.hh"
 #include "BLI_assert.hh"
@@ -49,6 +50,7 @@
 #include "GPU_framebuffer.hh"
 #include "GPU_material.hh"
 #include "GPU_matrix.hh"
+#include "GPU_pass.hh"
 #include "GPU_shader.hh"
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
@@ -222,6 +224,8 @@ static int bake_material_channel_get(const eScenePassType pass_type)
       return BAKE_MATERIAL_NORMAL;
     case SCE_PASS_ROUGHNESS:
       return BAKE_MATERIAL_ROUGHNESS;
+    case SCE_PASS_COMBINED:
+      return BAKE_MATERIAL_COMBINED;
     case SCE_PASS_EMIT:
       return BAKE_MATERIAL_EMISSION;
     case SCE_PASS_DIFFUSE_COLOR:
@@ -237,11 +241,12 @@ static int bake_material_channel_get(const eScenePassType pass_type)
 
 /** Draw mesh surface materials in the active UV map instead of camera space. */
 static bool bake_material_draw(RenderEngine &engine,
-                               Object &object,
-                               const BakeTargets &targets,
-                               const BakeImage &image,
-                               const int2 extent,
-                               const int channel)
+                              Object &object,
+                              const BakeTargets &targets,
+                              const BakeImage &image,
+                              const int2 extent,
+                              const int channel,
+                              const int pass_filter)
 {
   Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(object);
   if (mesh.active_uv_map_name().is_empty()) {
@@ -251,6 +256,51 @@ static bool bake_material_draw(RenderEngine &engine,
 
   DRWContext draw_ctx(DRWContext::CUSTOM, engine.depsgraph, extent);
   draw_ctx.acquire_data();
+
+  const bool direct = channel == BAKE_MATERIAL_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_DIRECT);
+  std::unique_ptr<Instance> lighting;
+  if (direct) {
+    Vector<float3> positions;
+    const Span<int3> triangles = mesh.corner_tris();
+    const Span<int> corner_verts = mesh.corner_verts();
+    const Span<float3> vertices = mesh.vert_positions();
+    const BakePixel *pixels = engine.bake.pixels + image.offset;
+    for (const int64_t i : IndexRange(int64_t(image.width) * image.height)) {
+      const BakePixel &pixel = pixels[i];
+      if (pixel.object_id != engine.bake.object_id ||
+          !triangles.index_range().contains(pixel.primitive_id))
+      {
+        continue;
+      }
+      const int3 tri = triangles[pixel.primitive_id];
+      const float u = pixel.uv[0], v = pixel.uv[1];
+      const float3 position = vertices[corner_verts[tri[0]]] * u +
+                              vertices[corner_verts[tri[1]]] * v +
+                              vertices[corner_verts[tri[2]]] * (1.0f - u - v);
+      positions.append(math::transform_point(object.object_to_world(), position));
+    }
+    if (!positions.is_empty()) {
+      lighting = std::make_unique<Instance>();
+      lighting->draw_ctx = &draw_ctx;
+      lighting->init_light_bake(engine.depsgraph, DRW_manager_get());
+      lighting->volume_probes.bake.texture_bake_receivers_sync(positions);
+      lighting->render_sync();
+      while (lighting->materials.queued_shaders_count > 0) {
+        GPU_pass_cache_wait_for_all();
+        lighting->render_sync();
+      }
+      lighting->sampling.step();
+      lighting->volume_probes.bake.texture_bake_render_shadows();
+      GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                         GPU_BARRIER_SHADER_STORAGE);
+    }
+  }
+  int contributions = 0;
+  SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
+  SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_GLOSSY, BAKE_DIRECT_GLOSSY);
+  SET_FLAG_FROM_TEST(
+      contributions, pass_filter & R_BAKE_PASS_FILTER_TRANSM, BAKE_DIRECT_TRANSMISSION);
+  SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_EMIT, BAKE_COMBINED_EMISSION);
 
   const int material_count = BKE_id_material_used_with_fallback_eval(mesh.id);
   Array<const GPUMaterial *> materials(material_count, nullptr);
@@ -266,17 +316,15 @@ static bool bake_material_draw(RenderEngine &engine,
     if (material == nullptr || material->nodetree == nullptr) {
       material = default_material;
     }
-    GPUMaterial *gpumat = shaders.material_shader_get(material,
-                                                       material->nodetree,
-                                                       MAT_PIPE_BAKE_MATERIAL,
-                                                       MAT_GEOM_MESH,
-                                                       false,
-                                                       nullptr);
+    const eMaterialPipeline pipeline = lighting ? MAT_PIPE_BAKE_DIRECT : MAT_PIPE_BAKE_MATERIAL;
+    GPUMaterial *gpumat = shaders.material_shader_get(
+        material, material->nodetree, pipeline, MAT_GEOM_MESH, false, nullptr);
     if (GPU_material_status(gpumat) != GPU_MAT_SUCCESS) {
       BKE_reportf(engine.reports,
                   RPT_ERROR,
                   "EEVEE bake: could not compile material \"%s\"",
                   material->id.name + 2);
+      lighting.reset();
       draw_ctx.release_data();
       return false;
     }
@@ -312,8 +360,16 @@ static bool bake_material_draw(RenderEngine &engine,
     draw::PassSimple pass("Bake material");
     pass.init();
     pass.state_set(DRW_STATE_WRITE_COLOR);
-    pass.bind_resources(uniforms);
-    pass.bind_ssbo(SAMPLING_BUF_SLOT, &sampling);
+    if (lighting) {
+      pass.bind_resources(lighting->uniform_data);
+      pass.bind_resources(lighting->sampling);
+      pass.bind_resources(lighting->lights);
+      pass.bind_resources(lighting->shadows);
+    }
+    else {
+      pass.bind_resources(uniforms);
+      pass.bind_ssbo(SAMPLING_BUF_SLOT, &sampling);
+    }
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, utility);
     for (const int slot : materials.index_range()) {
       if (materials[slot] == nullptr || batches[slot] == nullptr) {
@@ -323,12 +379,14 @@ static bool bake_material_draw(RenderEngine &engine,
       manager.register_layer_attributes(gpumat);
       pass.material_set(manager, gpumat);
       pass.push_constant("bake_channel", channel);
+      pass.push_constant("bake_contributions", contributions);
       pass.push_constant("bake_uv_offset", float2(image.uv_offset[0], image.uv_offset[1]));
       pass.draw(batches[slot], handle);
     }
     manager.end_sync();
     manager.submit(pass, view);
   }
+  lighting.reset();
   draw_ctx.release_data();
   return true;
 }
@@ -356,6 +414,11 @@ void bake_from_object(RenderEngine *engine,
                 RPT_ERROR,
                 "EEVEE bake: the \"%s\" pass is not supported yet",
                 bake_pass_name_get(scene_pass));
+    return;
+  }
+
+  if (scene_pass == SCE_PASS_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT)) {
+    BKE_report(engine->reports, RPT_ERROR, "EEVEE Combined bake: Indirect is not supported yet");
     return;
   }
 
@@ -493,7 +556,9 @@ void bake_from_object(RenderEngine *engine,
 
   GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
   if (material_pass) {
-    if (!bake_material_draw(*engine, *object, *targets, image, int2(tex_width, tex_height), channel)) {
+    if (!bake_material_draw(
+            *engine, *object, *targets, image, int2(tex_width, tex_height), channel, pass_filter))
+    {
       GPU_offscreen_unbind(offscreen, false);
       GPU_offscreen_free(offscreen);
       DRW_render_context_disable(engine->re);

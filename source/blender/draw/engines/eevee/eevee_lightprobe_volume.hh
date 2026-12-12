@@ -152,6 +152,9 @@ class IrradianceBake {
   IrradianceBake(Instance &inst) : inst_(inst) {};
 
   void init(const Object &probe_object);
+  /** Supply world-space receivers for the shadow pass of a UV bake. */
+  void texture_bake_receivers_sync(Span<float3> positions);
+  void texture_bake_render_shadows();
   void sync();
 
   /** True if the bake job should stop. */

@@ -1238,6 +1238,43 @@ void IrradianceBake::surfels_create(const Object &probe_object)
   GPU_debug_group_end();
 }
 
+void IrradianceBake::texture_bake_receivers_sync(Span<float3> positions)
+{
+  surfels_buf_.resize(std::max<int64_t>(positions.size(), 1));
+  float3 lower(FLT_MAX), upper(-FLT_MAX);
+  for (const int64_t i : positions.index_range()) {
+    const float3 position = positions[i];
+    surfels_buf_[i] = {};
+    surfels_buf_[i].position = position;
+    lower = math::min(lower, position);
+    upper = math::max(upper, position);
+  }
+  surfels_buf_.push_update();
+  capture_info_buf_ = CaptureInfoData{};
+  capture_info_buf_.surfel_len = uint(positions.size());
+  capture_info_buf_.push_update();
+  dispatch_per_surfel_.x = divide_ceil_u(positions.size(), SURFEL_GROUP_SIZE);
+  /* The receiver tagging pass uses its own directional level instead of screen derivatives. */
+  surfel_density_ = ShadowDirectional::tile_size_get(0) / float(SHADOW_PAGE_RES);
+  const float3 center = (lower + upper) * 0.5f;
+  const float radius = std::max(math::length(upper - lower), 1.0f);
+  const float4x4 inverse_view = math::from_location<float4x4>(center + float3(0, 0, radius));
+  view_z_.visibility_test(false);
+  view_z_.sync(math::invert(inverse_view),
+               math::projection::orthographic(-radius, radius, -radius, radius, 0.01f, 2 * radius));
+}
+
+void IrradianceBake::texture_bake_render_shadows()
+{
+  inst_.render_buffers.acquire(int2(1));
+  inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
+  inst_.shadows.set_view(view_z_, int2(1));
+  inst_.uniform_data.push_update();
+  inst_.lights.set_view(view_z_, int2(1));
+  inst_.shadows.render(view_z_, int2(1));
+  inst_.render_buffers.release();
+}
+
 void IrradianceBake::surfels_lights_eval()
 {
   /* Use the last setup view. This should work since the view is orthographic. */
