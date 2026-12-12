@@ -27,6 +27,7 @@
 
 #include "BLI_array.hh"
 #include "BLI_assert.hh"
+#include "BLI_bounds.hh"
 #include "BLI_index_range.hh"
 #include "BLI_math_base.hh"
 #include "BLI_math_geom.hh"
@@ -41,10 +42,13 @@
 #include "BLI_vector.hh"
 
 #include "BKE_attribute.hh"
+#include "BKE_bvhutils.hh"
 #include "BKE_material.hh"
 #include "BKE_mesh.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
+
+#include "DEG_depsgraph_query.hh"
 
 #include "GPU_batch.hh"
 #include "GPU_framebuffer.hh"
@@ -241,6 +245,143 @@ static int bake_material_channel_get(const eScenePassType pass_type)
   }
 }
 
+/** Contact coverage must follow the UV sub-samples, not the much coarser surfel grid.
+ * Only closed, opaque casters have an interior. In particular, an open plane must not
+ * suppress the entire hemisphere behind it. */
+static bool bake_mesh_is_closed(const Mesh &mesh)
+{
+  Array<int> users(mesh.edges_num, 0);
+  for (const int edge : mesh.corner_edges()) {
+    users[edge]++;
+  }
+  for (const int count : users) {
+    if (count != 0 && count != 2) {
+      return false;
+    }
+  }
+  return mesh.faces_num > 0;
+}
+
+static void bake_shadow_coverage(Instance &inst,
+                                 const Object &receiver,
+                                 const Mesh &mesh,
+                                 const BakePixel *pixels,
+                                 const Span<int> indices,
+                                 const int scale,
+                                 MutableSpan<float3> positions,
+                                 MutableSpan<uint16_t> coverage)
+{
+  static_assert(BAKE_AA_SAMPLES_MAX * BAKE_AA_SAMPLES_MAX <= 16);
+  const uint full = (1u << (scale * scale)) - 1u;
+  const Span<int3> triangles = mesh.corner_tris();
+  const Span<int> corners = mesh.corner_verts();
+  const Span<float3> vertices = mesh.vert_positions();
+  const float3x3 transform(receiver.object_to_world());
+  const Bounds<float3> region = *bounds::min_max(positions.as_span());
+  DEGObjectIterSettings settings = {};
+  settings.depsgraph = inst.depsgraph;
+  settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS;
+  DEG_OBJECT_ITER_BEGIN (&settings, ob) {
+    if (ob == &receiver || ob->type != OB_MESH || (ob->visibility_flag & OB_HIDE_SHADOW)) {
+      continue;
+    }
+    const Mesh *caster = BKE_object_get_evaluated_mesh(ob);
+    if (!caster || !caster->faces_num || !inst.materials.has_opaque_shadow_surface(*ob)) {
+      continue;
+    }
+    const Bounds<float3> bounds = *caster->bounds_min_max();
+    const Bounds<float3> world = bounds::transform_bounds(ob->object_to_world(), bounds);
+    if (math::reduce_min(world.max - region.min) < 0.0f ||
+        math::reduce_min(region.max - world.min) < 0.0f || !bake_mesh_is_closed(*caster))
+    {
+      continue;
+    }
+    bke::BVHTreeFromMesh bvh = caster->bvh_corner_tris();
+    const float4x4 inverse = ob->world_to_object();
+    threading::parallel_for(indices.index_range(), 512, [&](IndexRange range) {
+      for (const int i : range) {
+        const int index = indices[i];
+        const BakePixel &pixel = pixels[index];
+        const int3 tri = triangles[pixel.primitive_id];
+        const float3 du = transform * (vertices[corners[tri.x]] - vertices[corners[tri.z]]);
+        const float3 dv = transform * (vertices[corners[tri.y]] - vertices[corners[tri.z]]);
+        const float3 dx = du * pixel.du_dx + dv * pixel.dv_dx;
+        const float3 dy = du * pixel.du_dy + dv * pixel.dv_dy;
+        const float3 center = math::transform_point(inverse, positions[i]);
+        const float3 local_dx = float3x3(inverse) * dx;
+        const float3 local_dy = float3x3(inverse) * dy;
+        const float3 half_size = (math::abs(local_dx) + math::abs(local_dy)) * 0.5f;
+        if (math::reduce_min(bounds.max - center + half_size) < 0.0f ||
+            math::reduce_min(center - bounds.min + half_size) < 0.0f)
+        {
+          continue;
+        }
+        /* An outward-facing first hit from inside a consistently wound solid is an exit. */
+        const float3 direction = math::normalize(math::cross(local_dx, local_dy));
+        if (math::is_zero(direction)) {
+          continue;
+        }
+        const auto inside = [&](const float3 sample) {
+          if (!bounds.contains(sample)) {
+            return false;
+          }
+          BVHTreeRayHit hit{};
+          hit.index = -1;
+          hit.dist = FLT_MAX;
+          BLI_bvhtree_ray_cast(bvh.tree, sample, direction, 0.0f, &hit, bvh.raycast_callback, &bvh);
+          return hit.index >= 0 && hit.dist > 0.0f && math::dot(float3(hit.no), direction) > 0.0f;
+        };
+        /* Away from intersections the entire pixel has the same coverage. */
+        BVHTreeNearest nearest{};
+        nearest.index = -1;
+        nearest.dist_sq = math::length_squared(half_size);
+        if (scale == 1 || BLI_bvhtree_find_nearest(
+                              bvh.tree, center, &nearest, bvh.nearest_callback, &bvh) == -1)
+        {
+          if (inside(center)) {
+            coverage[index] = uint16_t(full);
+          }
+          continue;
+        }
+        for (const int y : IndexRange(scale)) {
+          for (const int x : IndexRange(scale)) {
+            const float2 offset = (float2(x, y) + 0.5f) / float(scale) - 0.5f;
+            if (inside(center + local_dx * offset.x + local_dy * offset.y)) {
+              coverage[index] |= uint16_t(1u << (y * scale + x));
+            }
+          }
+        }
+      }
+    });
+  }
+  DEG_OBJECT_ITER_END;
+
+  /* Gather indirect light on the exposed side of partially covered texels. */
+  threading::parallel_for(indices.index_range(), 512, [&](IndexRange range) {
+    for (const int i : range) {
+      const uint mask = coverage[indices[i]];
+      if (mask == 0 || mask == full) {
+        continue;
+      }
+      const BakePixel &pixel = pixels[indices[i]];
+      const int3 tri = triangles[pixel.primitive_id];
+      const float3 du = transform * (vertices[corners[tri.x]] - vertices[corners[tri.z]]);
+      const float3 dv = transform * (vertices[corners[tri.y]] - vertices[corners[tri.z]]);
+      float2 offset(0.0f);
+      int count = 0;
+      for (const int j : IndexRange(scale * scale)) {
+        if (!(mask & (1u << j))) {
+          offset += (float2(j % scale, j / scale) + 0.5f) / float(scale) - 0.5f;
+          count++;
+        }
+      }
+      offset /= float(count);
+      positions[i] += du * (pixel.du_dx * offset.x + pixel.du_dy * offset.y) +
+                      dv * (pixel.dv_dx * offset.x + pixel.dv_dy * offset.y);
+    }
+  });
+}
+
 /** Draw mesh surface materials in the active UV map instead of camera space. */
 static bool bake_material_draw(RenderEngine &engine,
                               Object &object,
@@ -248,7 +389,8 @@ static bool bake_material_draw(RenderEngine &engine,
                               const BakeImage &image,
                               const int2 extent,
                               const int channel,
-                              const int pass_filter)
+                              const int pass_filter,
+                              MutableSpan<uint16_t> coverage)
 {
   Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(object);
   if (mesh.active_uv_map_name().is_empty()) {
@@ -290,6 +432,8 @@ static bool bake_material_draw(RenderEngine &engine,
         const float3 e2 = vertices[corner_verts[tri[2]]] - vertices[corner_verts[tri[0]]];
         const float3x3 transform(object.object_to_world());
         normals.append(math::normalize(math::cross(transform * e1, transform * e2)));
+      }
+      if (indirect || shadow) {
         indices.append(int(i));
       }
     }
@@ -302,6 +446,10 @@ static bool bake_material_draw(RenderEngine &engine,
       while (lighting->materials.queued_shaders_count > 0) {
         GPU_pass_cache_wait_for_all();
         lighting->render_sync();
+      }
+      if (shadow) {
+        bake_shadow_coverage(
+            *lighting, object, mesh, pixels, indices, extent.x / image.width, positions, coverage);
       }
       lighting->sampling.step();
       if (indirect) {
@@ -619,9 +767,16 @@ void bake_from_object(RenderEngine *engine,
   GPU_matrix_identity_set();
 
   GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
+  Array<uint16_t> coverage(channel == BAKE_MATERIAL_SHADOW ? int64_t(width) * height : 0, 0);
   if (material_pass) {
-    if (!bake_material_draw(
-            *engine, *object, *targets, image, int2(tex_width, tex_height), channel, pass_filter))
+    if (!bake_material_draw(*engine,
+                            *object,
+                            *targets,
+                            image,
+                            int2(tex_width, tex_height),
+                            channel,
+                            pass_filter,
+                            coverage))
     {
       GPU_offscreen_unbind(offscreen, false);
       GPU_offscreen_free(offscreen);
@@ -658,6 +813,11 @@ void bake_from_object(RenderEngine *engine,
           for (const int sy : IndexRange(aa_samples)) {
             const int py = y * aa_samples + sy;
             for (const int sx : IndexRange(aa_samples)) {
+              if (!coverage.is_empty() &&
+                  (coverage[y * width + x] & (1u << (sy * aa_samples + sx))))
+              {
+                continue;
+              }
               const int px = x * aa_samples + sx;
               const size_t index = (size_t(py) * size_t(tex_width) + size_t(px)) * 4;
               accumulated += float4(

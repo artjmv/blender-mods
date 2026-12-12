@@ -250,6 +250,14 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
   return matpass;
 }
 
+static eMaterialPipeline material_prepass_pipeline(const bool forward, const bool has_motion)
+{
+  if (forward) {
+    return has_motion ? MAT_PIPE_PREPASS_FORWARD_VELOCITY : MAT_PIPE_PREPASS_FORWARD;
+  }
+  return has_motion ? MAT_PIPE_PREPASS_DEFERRED_VELOCITY : MAT_PIPE_PREPASS_DEFERRED;
+}
+
 Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
                                         blender::Material *blender_mat,
                                         eMaterialGeometry geometry_type,
@@ -275,15 +283,8 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
 
   const bool use_forward_pipeline = (blender_mat->surface_render_method ==
                                      MA_SURFACE_METHOD_FORWARD);
-  eMaterialPipeline surface_pipe, prepass_pipe;
-  if (use_forward_pipeline) {
-    surface_pipe = MAT_PIPE_FORWARD;
-    prepass_pipe = has_motion ? MAT_PIPE_PREPASS_FORWARD_VELOCITY : MAT_PIPE_PREPASS_FORWARD;
-  }
-  else {
-    surface_pipe = MAT_PIPE_DEFERRED;
-    prepass_pipe = has_motion ? MAT_PIPE_PREPASS_DEFERRED_VELOCITY : MAT_PIPE_PREPASS_DEFERRED;
-  }
+  const eMaterialPipeline surface_pipe = use_forward_pipeline ? MAT_PIPE_FORWARD : MAT_PIPE_DEFERRED;
+  const eMaterialPipeline prepass_pipe = material_prepass_pipeline(use_forward_pipeline, has_motion);
 
   /**
    * NOTE: Use prepass_pipe instead of surface_pipe, since surface_pipe doesn't take velocity
@@ -378,6 +379,30 @@ blender::Material *MaterialModule::material_from_slot(Object *ob, int slot)
     return fallback_surface;
   }
   return ma;
+}
+
+bool MaterialModule::has_opaque_shadow_surface(Object &object)
+{
+  for (const int slot : IndexRange(BKE_object_material_used_with_fallback_eval(object))) {
+    blender::Material *ma = material_override ? material_override : material_from_slot(&object, slot);
+    const bool forward = ma->surface_render_method == MA_SURFACE_METHOD_FORWARD;
+    /* A transform or geometry recalc selects the velocity prepass during sync. */
+    const Material *mat = nullptr;
+    for (const bool motion : {false, true}) {
+      const MaterialKey key(ma,
+                            MAT_GEOM_MESH,
+                            material_prepass_pipeline(forward, motion),
+                            object.visibility_flag);
+      mat = material_map_.lookup_ptr(key);
+      if (mat) {
+        break;
+      }
+    }
+    if (!mat || !mat->has_surface || mat->has_transparent_shadows || !mat->shadow.gpumat) {
+      return false;
+    }
+  }
+  return true;
 }
 
 MaterialArray &MaterialModule::material_array_get(const ObjectHandle &ob_handle, bool has_motion)

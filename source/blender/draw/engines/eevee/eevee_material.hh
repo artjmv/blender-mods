@@ -391,6 +391,8 @@ class MaterialModule {
   uint64_t gpu_pass_next_update_ = 0;
 
  public:
+  bool has_opaque_shadow_surface(Object &object);
+
   MaterialModule(Instance &inst);
   ~MaterialModule();
 
