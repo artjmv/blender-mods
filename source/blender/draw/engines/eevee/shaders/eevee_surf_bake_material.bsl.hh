@@ -20,7 +20,8 @@ float4 closure_to_rgba_bake_material(KernelGlobals &kg, ShadingData &sd, Closure
 namespace eevee {
 
 struct BakeMaterial {
-  [[sampler(VOLUME_PROBE_TEX_SLOT)]] sampler2D bake_irradiance_tx;
+  [[sampler(VOLUME_PROBE_TEX_SLOT)]] sampler2DArray bake_irradiance_tx;
+  [[push_constant]] float4 bake_world_coord;
   [[push_constant]] int bake_sample_scale;
   [[push_constant]] int bake_channel;
   [[push_constant]] int bake_contributions;
@@ -35,7 +36,7 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
                         [[resource_table]] const PipelineConstants &pipe,
                         [[resource_table]] const Uniform &uni,
                         [[resource_table]] const BakeMaterial &bake,
-                        [[resource_table]] const UtilityTexture & /*util_tx*/,
+                        [[resource_table]] const UtilityTexture &util_tx,
                         [[resource_table]] const draw::View &views,
                         [[in]] const VertOutCommon &interp,
                         [[bary_coord]] [[condition(use_barycentric)]] const float3 bary_co,
@@ -88,7 +89,28 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
               contribution = BAKE_DIRECT_DIFFUSE;
             }
             if ((contributions & contribution) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
-              value += cl.color * ctx.stack.cl[i].light_shadowed;
+              if ((contributions & BAKE_DIRECT_LIGHTING) != 0) {
+                value += cl.color * ctx.stack.cl[i].light_shadowed;
+              }
+              if ((contributions & BAKE_INDIRECT_LIGHTING) != 0 &&
+                  contribution != BAKE_DIRECT_DIFFUSE)
+              {
+                /* Match the forward shader's dominant reflection or refraction direction. */
+                LightProbeRay ray = bxdf_lightprobe_ray(
+                    util_tx, BsdfClosure::make(cl), sd.P, sd.N, thickness);
+                float lod = lightprobe::sphere::roughness_to_lod(ray.perceptual_roughness);
+                SphereProbeUvArea area;
+                area.offset = bake.bake_world_coord.xy;
+                area.scale = bake.bake_world_coord.z;
+                area.layer = bake.bake_world_coord.w;
+                int2 pixel = int2(frag_co.xy) / bake.bake_sample_scale;
+                int side = (contribution == BAKE_DIRECT_TRANSMISSION) ? 1 : 0;
+                float open = texelFetch(bake.bake_irradiance_tx, int3(pixel, side), 0).w;
+                float total = texelFetch(bake.bake_irradiance_tx, int3(pixel, 2), 0).w;
+                float visibility = (total > 0.0f) ? saturate(open / total) : 1.0f;
+                float3 world = kg.bake_spheres.sample_probe(ray.dominant_direction, lod, area).rgb;
+                value += cl.color * world * visibility;
+              }
             }
           }
         }
@@ -98,9 +120,18 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
           value = sd.emission;
         }
       }
-      if ((bake.bake_contributions & BAKE_INDIRECT_DIFFUSE) != 0) {
+      if ((bake.bake_contributions & BAKE_INDIRECT_LIGHTING) != 0 &&
+          (bake.bake_contributions & BAKE_DIRECT_DIFFUSE) != 0)
+      {
         int2 pixel = int2(frag_co.xy) / bake.bake_sample_scale;
-        value += sd.bake_diffuse * texelFetch(bake.bake_irradiance_tx, pixel, 0).rgb;
+        const float3 N = dot(sd.bake_normal, sd.bake_normal) > 0.0f ? normalize(sd.bake_normal) :
+                                                                    float3(sd.N);
+        float3 incoming;
+        for (int c = 0; c < 3; c++) [[unroll]] {
+          float3 moment = texelFetch(bake.bake_irradiance_tx, int3(pixel, c), 0).xyz;
+          incoming[c] = max(0.0f, dot(moment, N));
+        }
+        value += sd.bake_diffuse * incoming;
       }
       break;
     case BAKE_MATERIAL_EMISSION:

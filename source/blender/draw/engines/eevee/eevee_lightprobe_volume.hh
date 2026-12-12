@@ -46,6 +46,8 @@ class IrradianceBake {
   LightCache *light_cache_ = nullptr;
   /** Surface elements that represent the scene. */
   SurfelBuf surfels_buf_;
+  /** First moment of incoming light by color channel, for UV shading normals. */
+  draw::StorageArrayBuffer<float4, 16> incident_buf_ = {"incident_buf_"};
   /** Capture state. */
   CaptureInfoBuf capture_info_buf_;
   /** Framebuffer. */

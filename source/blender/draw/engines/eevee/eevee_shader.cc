@@ -1115,6 +1115,13 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
   const eClosureBits closure_bits = shader_closure_bits_from_flag(gpumat);
 
   int32_t closure_bin_count = to_gbuffer_bin_count(closure_bits);
+  /* UV baking has no temporal accumulation. Keep diffuse and refraction in separate bins
+   * instead of losing one to stochastic selection in a mixed Principled material. */
+  if (pipeline_type == MAT_PIPE_BAKE_DIRECT && (closure_bits & CLOSURE_DIFFUSE) &&
+      (closure_bits & CLOSURE_REFRACTION) && !(closure_bits & CLOSURE_CLEARCOAT))
+  {
+    closure_bin_count = to_gbuffer_bin_count(eClosureBits(closure_bits | CLOSURE_TRANSLUCENT));
+  }
   info.compilation_constant(gpu::shader::Type::int_t, "closure_bin_count", closure_bin_count);
   info.compilation_constant(
       gpu::shader::Type::int_t, "closure_bin_len", max(1, closure_bin_count));

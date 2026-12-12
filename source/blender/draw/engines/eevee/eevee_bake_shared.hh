@@ -39,7 +39,8 @@ static constexpr int BAKE_DIRECT_DIFFUSE = 1 << 0;
 static constexpr int BAKE_DIRECT_GLOSSY = 1 << 1;
 static constexpr int BAKE_DIRECT_TRANSMISSION = 1 << 2;
 static constexpr int BAKE_COMBINED_EMISSION = 1 << 3;
-static constexpr int BAKE_INDIRECT_DIFFUSE = 1 << 4;
+static constexpr int BAKE_INDIRECT_LIGHTING = 1 << 4;
+static constexpr int BAKE_DIRECT_LIGHTING = 1 << 5;
 
 /** Maximum super-sampling factor per axis. */
 static constexpr int BAKE_AA_SAMPLES_MAX = 4;

@@ -883,6 +883,7 @@ void IrradianceBake::sync()
     {
       PassSimple::Sub &sub = pass.sub("RayEval");
       sub.shader_set(inst_.shaders.static_shader_get(SURFEL_RAY));
+      sub.bind_ssbo(0, &incident_buf_);
       sub.bind_ssbo(SURFEL_BUF_SLOT, &surfels_buf_);
       sub.bind_ssbo(CAPTURE_BUF_SLOT, &capture_info_buf_);
       sub.bind_resources(inst_.sphere_probes);
@@ -1005,6 +1006,7 @@ void IrradianceBake::surfels_create(const Object &probe_object)
   float3 grid_scale = math::to_scale(probe_object.object_to_world());
 
   /* TODO(fclem): Options. */
+  capture_info_buf_.capture_texture = false;
   capture_info_buf_.capture_world_direct = capture_world_;
   capture_info_buf_.capture_world_indirect = capture_world_ && capture_indirect_;
   capture_info_buf_.capture_visibility_direct = !capture_world_;
@@ -1133,7 +1135,7 @@ void IrradianceBake::capture_scene_surfels(const float4x4 &capture_transform,
   /* To avoid losing any surface to the clipping planes, add some padding. */
   if (texture_bake) {
     /* Bound capture cost independently of the output texture and world units. */
-    surfel_density_ = 192.0f / max(1e-5f, reduce_max(scene_max - scene_min));
+    surfel_density_ = 384.0f / max(1e-5f, reduce_max(scene_max - scene_min));
     capture_info_buf_.surfel_radius = 0.5f / surfel_density_;
   }
   float epsilon = 1.0f / surfel_density_;
@@ -1269,6 +1271,7 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   clip_distance_ = FLT_MAX;
   inst_.capture_view.render_world();
   /* Rays escaping the scene must sample the captured world, including environment maps. */
+  capture_info_buf_.capture_texture = true;
   capture_info_buf_.capture_world_indirect = true;
   const SphereProbeData &world_data = inst_.light_probes.world_sphere_;
   capture_info_buf_.world_atlas_coord = world_data.atlas_coord;
@@ -1276,6 +1279,8 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   if (do_break_ || capture_info_buf_.surfel_len == 0) {
     return false;
   }
+  incident_buf_.resize(int64_t(capture_info_buf_.surfel_len) * 3);
+  incident_buf_.clear_to_zero();
   surfels_lights_eval();
   inst_.sampling.init_bake_samples(inst_.scene->eevee.taa_render_samples);
   while (!inst_.sampling.finished()) {
@@ -1285,27 +1290,37 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   }
   GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
   surfels_buf_.read();
+  incident_buf_.read();
   const Span<Surfel> surfels(surfels_buf_.data(), capture_info_buf_.surfel_len);
   Array<float3> points(surfels.size());
   for (const int i : points.index_range()) {
     points[i] = surfels[i].position;
   }
   const KDTree<float3> tree(points);
-  const float radius_sq = math::square(2.0f / surfel_density_);
+  const float radius = 1.8f / surfel_density_;
+  const int64_t stride = irradiance.size() / 3;
   threading::parallel_for(positions.index_range(), 512, [&](IndexRange range) {
     for (const int i : range) {
-      const int id = tree.find_nearest_filtered(
-          positions[i],
-          [&](int j) { return math::dot(normals[i], float3(surfels[j].normal)) > 0.5f; },
-          radius_sq);
-      if (id < 0) {
-        continue;
+      float4 moment[3] = {float4(0), float4(0), float4(0)};
+      float weight_sum = 0.0f;
+      tree.foreach_in_radius(positions[i], radius, [&](const int j, const float distance_sq) {
+        /* Reject nearby walls and parallel surfaces on the other side of thin geometry. */
+        if (math::dot(normals[i], float3(surfels[j].normal)) < 0.8f ||
+            std::abs(math::dot(normals[i], points[j] - positions[i])) > 0.25f * radius)
+        {
+          return;
+        }
+        const float weight = math::square(1.0f - distance_sq / math::square(radius));
+        for (int c = 0; c < 3; c++) {
+          moment[c] += incident_buf_[j * 3 + c] * weight;
+        }
+        weight_sum += weight;
+      });
+      if (weight_sum > 0.0f) {
+        for (int c = 0; c < 3; c++) {
+          irradiance[indices[i] + stride * c] = moment[c] / weight_sum;
+        }
       }
-      const Surfel &receiver = surfels[id];
-      const float3 outgoing = receiver.radiance_indirect[radiance_src_].front.xyz();
-      /* The UV shader applies the actual full-resolution diffuse color. */
-      irradiance[indices[i]] = float4(math::safe_divide(outgoing, float3(receiver.albedo_front)),
-                                      1.0f);
     }
   });
   return true;

@@ -171,6 +171,7 @@ struct KernelGlobals {
   [[resource_table]] [[condition(use_raycast)]] draw::ViewCulling view_culling;
 
   [[resource_table]] [[condition(use_forward_lighting)]] eevee::LightEvalIterator light_eval;
+  [[resource_table]] [[condition(is_bake_direct)]] eevee::LightprobeSphereRenderData bake_spheres;
   [[resource_table]] [[condition(use_forward_lighting && !is_bake_direct)]] eevee::LightprobeRenderData lightprobes;
   [[resource_table]] [[condition(use_forward_lighting && !is_bake_direct)]]
   eevee::LightprobePlaneRenderData lightprobe_planes;
@@ -310,7 +311,12 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse)
     if (!kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1)
         [[static_branch]]
     {
-      /* Use second slot so we can have diffuse + translucent without noise. */
+      /* Keep diffuse separate from transmission. */
+      closure_select(sd.closure_bins[1], cl);
+    }
+    else if (kg.pipe.is_bake_direct && kg.pipe.use_refraction && !kg.pipe.use_clearcoat &&
+             kg.pipe.closure_bin_count > 1) [[static_branch]]
+    {
       closure_select(sd.closure_bins[1], cl);
     }
     else {
@@ -337,7 +343,12 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureOrenNayar oren_n
     if (!kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1)
         [[static_branch]]
     {
-      /* Use second slot so we can have diffuse + translucent without noise. */
+      /* Keep diffuse separate from transmission. */
+      closure_select(sd.closure_bins[1], cl);
+    }
+    else if (kg.pipe.is_bake_direct && kg.pipe.use_refraction && !kg.pipe.use_clearcoat &&
+             kg.pipe.closure_bin_count > 1) [[static_branch]]
+    {
       closure_select(sd.closure_bins[1], cl);
     }
     else {

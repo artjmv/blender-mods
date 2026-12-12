@@ -973,10 +973,7 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         if bake_type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
             bake.pass_filter = {'COLOR'}
         elif bake_type == 'COMBINED':
-            filters = settings.pass_filter - {'COLOR'}
-            if not settings.use_pass_diffuse:
-                filters.discard('INDIRECT')
-            bake.pass_filter = filters
+            bake.pass_filter = settings.pass_filter - {'COLOR'}
 
         # EEVEE currently only supports baking from above the active surface.
         row = layout.row()
@@ -1014,14 +1011,12 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
 
         col = layout.column(heading="Lighting", align=True)
         col.prop(settings, "use_pass_direct")
-        row = col.row(align=True)
-        row.enabled = settings.use_pass_diffuse
-        row.prop(settings, "use_pass_indirect")
+        col.prop(settings, "use_pass_indirect")
 
         col = layout.column(heading="Contributions", align=True)
         col.prop(settings, "use_pass_diffuse")
         sub = col.column(align=True)
-        sub.active = settings.use_pass_direct
+        sub.active = settings.use_pass_direct or settings.use_pass_indirect
         sub.prop(settings, "use_pass_glossy")
         sub.prop(settings, "use_pass_transmission")
         col.prop(settings, "use_pass_emit")

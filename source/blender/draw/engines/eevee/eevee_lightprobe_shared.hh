@@ -266,7 +266,7 @@ struct CaptureInfoData {
   bool32_t capture_visibility_indirect;
   bool32_t capture_indirect;
   bool32_t capture_emission;
-  int _pad0;
+  bool32_t capture_texture;
   /* World light probe atlas coordinate. */
   struct SphereProbeUvArea world_atlas_coord;
 };

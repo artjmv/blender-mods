@@ -259,8 +259,7 @@ static bool bake_material_draw(RenderEngine &engine,
 
   const bool direct = channel == BAKE_MATERIAL_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_DIRECT);
   const bool indirect = channel == BAKE_MATERIAL_COMBINED &&
-                        (pass_filter & R_BAKE_PASS_FILTER_INDIRECT) &&
-                        (pass_filter & R_BAKE_PASS_FILTER_DIFFUSE);
+                        (pass_filter & R_BAKE_PASS_FILTER_INDIRECT);
   draw::Texture irradiance_tx("Bake irradiance");
   std::unique_ptr<Instance> lighting;
   if (direct || indirect) {
@@ -304,7 +303,7 @@ static bool bake_material_draw(RenderEngine &engine,
       lighting->sampling.step();
       if (indirect) {
         gpu::FrameBuffer *target = GPU_framebuffer_active_get();
-        Array<float4> irradiance(int64_t(image.width) * image.height, float4(0.0f));
+        Array<float4> irradiance(3 * int64_t(image.width) * image.height, float4(0.0f));
         lighting->uniform_data.push_update();
         const bool ok = lighting->volume_probes.bake.texture_bake_indirect(
             positions, normals, indices, irradiance);
@@ -316,13 +315,11 @@ static bool bake_material_draw(RenderEngine &engine,
           draw_ctx.release_data();
           return false;
         }
-        irradiance_tx.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32,
-                                int2(image.width, image.height),
-                                GPU_TEXTURE_USAGE_SHADER_READ,
-                                reinterpret_cast<const float *>(irradiance.data()));
-        if (!direct) {
-          lighting.reset();
-        }
+        irradiance_tx.ensure_2d_array(gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                      int2(image.width, image.height),
+                                      3,
+                                      GPU_TEXTURE_USAGE_SHADER_READ,
+                                      reinterpret_cast<const float *>(irradiance.data()));
       }
       else {
         lighting->volume_probes.bake.texture_bake_render_shadows();
@@ -333,11 +330,12 @@ static bool bake_material_draw(RenderEngine &engine,
   }
   const bool has_irradiance = irradiance_tx.is_valid();
   if (!has_irradiance) {
-    irradiance_tx.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, int2(1));
+    irradiance_tx.ensure_2d_array(gpu::TextureFormat::SFLOAT_32_32_32_32, int2(1), 3);
     irradiance_tx.clear(float4(0.0f));
   }
   int contributions = 0;
-  SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_INDIRECT_DIFFUSE);
+  SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_INDIRECT_LIGHTING);
+  SET_FLAG_FROM_TEST(contributions, direct, BAKE_DIRECT_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
   SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_GLOSSY, BAKE_DIRECT_GLOSSY);
   SET_FLAG_FROM_TEST(
@@ -407,6 +405,7 @@ static bool bake_material_draw(RenderEngine &engine,
       pass.bind_resources(lighting->sampling);
       pass.bind_resources(lighting->lights);
       pass.bind_resources(lighting->shadows);
+      pass.bind_resources(lighting->sphere_probes);
     }
     else {
       pass.bind_resources(uniforms);
@@ -422,6 +421,13 @@ static bool bake_material_draw(RenderEngine &engine,
       manager.register_layer_attributes(gpumat);
       pass.material_set(manager, gpumat);
       pass.push_constant("bake_sample_scale", extent.x / image.width);
+      float4 world_coord(0.0f);
+      if (has_irradiance) {
+        const SphereProbeData &world = lighting->sphere_probes.world_sphere_probe();
+        const SphereProbeUvArea &area = world.atlas_coord;
+        world_coord = float4(area.offset.x, area.offset.y, area.scale, area.layer);
+      }
+      pass.push_constant("bake_world_coord", world_coord);
       pass.push_constant("bake_channel", channel);
       pass.push_constant("bake_contributions", contributions);
       pass.push_constant("bake_uv_offset", float2(image.uv_offset[0], image.uv_offset[1]));
@@ -458,13 +464,6 @@ void bake_from_object(RenderEngine *engine,
                 RPT_ERROR,
                 "EEVEE bake: the \"%s\" pass is not supported yet",
                 bake_pass_name_get(scene_pass));
-    return;
-  }
-
-  if (scene_pass == SCE_PASS_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT) &&
-      !(pass_filter & R_BAKE_PASS_FILTER_DIFFUSE))
-  {
-    BKE_report(engine->reports, RPT_ERROR, "EEVEE Combined bake: Indirect requires Diffuse");
     return;
   }
 
