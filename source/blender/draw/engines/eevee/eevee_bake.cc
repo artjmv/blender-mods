@@ -34,6 +34,7 @@
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 #include "BLI_string_ref.hh"
+#include "BLI_system.hh"
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
 
@@ -275,7 +276,17 @@ void bake_from_object(RenderEngine *engine,
   Scene *scene = RE_GetScene(engine->re);
   const int aa_samples = clamp_i(scene->eevee.bake_aa_samples, 1, BAKE_AA_SAMPLES_MAX);
 
-  /* The GPU context is not guaranteed to be active on the thread running the bake job. */
+  /* Rasterizing needs a GPU context. When the bake runs on a job thread, the render must own its
+   * own context (see `bake_invoke()`), otherwise enabling a context here would try to share the
+   * viewport context with the main thread and deadlock. */
+  if (!BLI_thread_is_main() && RE_system_gpu_context_get(engine->re) == nullptr) {
+    BKE_report(engine->reports,
+               RPT_ERROR,
+               "EEVEE bake: no GPU context available for this bake, start it from the Bake panel");
+    return;
+  }
+
+  /* The GPU context is not guaranteed to be active on the thread running the bake. */
   DRW_render_context_enable(engine->re);
 
   gpu::Shader *shader = GPU_shader_create_from_info_name("eevee_bake_data");

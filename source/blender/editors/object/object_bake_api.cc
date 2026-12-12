@@ -2189,6 +2189,11 @@ static wmOperatorStatus bake_invoke(bContext *C, wmOperator *op, const wmEvent *
   RE_test_break_cb(re, bkr, bake_break);
   RE_progress_cb(re, bkr, bake_progress_update);
 
+  /* The bake runs in a job thread, and EEVEE does its bake on the GPU. Give the render its own GPU
+   * context (which can only be created from the main thread) so that the job thread never has to
+   * share the viewport/preview context, see `DRW_render_context_enable()`. */
+  RE_display_ensure_gpu_context(re);
+
   /* setup job */
   wm_job = WM_jobs_get(CTX_wm_manager(C),
                        CTX_wm_window(C),
