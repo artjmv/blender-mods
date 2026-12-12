@@ -246,9 +246,8 @@ static int bake_material_channel_get(const eScenePassType pass_type)
   }
 }
 
-/** Contact coverage must follow the UV sub-samples, not the much coarser surfel grid.
- * Only closed, opaque casters have an interior. In particular, an open plane must not
- * suppress the entire hemisphere behind it. */
+/** Closed meshes only need one exit test. For meshes with boundary edges, check local
+ * enclosure instead of discarding the entire caster because of a hole elsewhere. */
 static bool bake_mesh_is_closed(const Mesh &mesh)
 {
   Array<int> users(mesh.edges_num, 0);
@@ -293,10 +292,11 @@ static void bake_shadow_coverage(Instance &inst,
     const Bounds<float3> bounds = *caster->bounds_min_max();
     const Bounds<float3> world = bounds::transform_bounds(ob->object_to_world(), bounds);
     if (math::reduce_min(world.max - region.min) < 0.0f ||
-        math::reduce_min(region.max - world.min) < 0.0f || !bake_mesh_is_closed(*caster))
+        math::reduce_min(region.max - world.min) < 0.0f)
     {
       continue;
     }
+    const bool closed = bake_mesh_is_closed(*caster);
     bke::BVHTreeFromMesh bvh = caster->bvh_corner_tris();
     const float4x4 inverse = ob->world_to_object();
     threading::parallel_for(indices.index_range(), 512, [&](IndexRange range) {
@@ -322,15 +322,31 @@ static void bake_shadow_coverage(Instance &inst,
         if (math::is_zero(direction)) {
           continue;
         }
+        const auto exits_surface = [&](const float3 sample, const float3 ray) {
+          BVHTreeRayHit hit{};
+          hit.index = -1;
+          hit.dist = FLT_MAX;
+          BLI_bvhtree_ray_cast(bvh.tree, sample, ray, 0.0f, &hit, bvh.raycast_callback, &bvh);
+          return hit.index >= 0 && hit.dist > 0.0f && math::dot(float3(hit.no), ray) > 0.0f;
+        };
         const auto inside = [&](const float3 sample) {
           if (!bounds.contains(sample)) {
             return false;
           }
-          BVHTreeRayHit hit{};
-          hit.index = -1;
-          hit.dist = FLT_MAX;
-          BLI_bvhtree_ray_cast(bvh.tree, sample, direction, 0.0f, &hit, bvh.raycast_callback, &bvh);
-          return hit.index >= 0 && hit.dist > 0.0f && math::dot(float3(hit.no), direction) > 0.0f;
+          if (closed) {
+            return exits_surface(sample, direction);
+          }
+          /* Require exits on both sides of the receiver and along a tangent. A single sheet
+           * or a pair of parallel planes must not look like an opaque solid. Use a second
+           * tangent when the first passes through an opening. */
+          const auto enclosed = [&](const float3 axis) {
+            return exits_surface(sample, axis) && exits_surface(sample, -axis);
+          };
+          if (!enclosed(direction)) {
+            return false;
+          }
+          const float3 tangent = math::normalize(local_dx);
+          return enclosed(tangent) || enclosed(math::cross(direction, tangent));
         };
         /* Away from intersections the entire pixel has the same coverage. */
         BVHTreeNearest nearest{};
