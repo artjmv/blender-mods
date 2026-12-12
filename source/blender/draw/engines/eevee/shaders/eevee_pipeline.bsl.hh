@@ -11,7 +11,7 @@ namespace eevee {
 
 struct PipelineConstants {
   [[compilation_constant]] bool is_mesh;
-  [[compilation_constant]] bool is_bake_normal;
+  [[compilation_constant]] bool is_bake_material;
   [[compilation_constant]] bool is_curves;
   [[compilation_constant]] bool is_pointcloud;
   [[compilation_constant]] bool is_gsplat;

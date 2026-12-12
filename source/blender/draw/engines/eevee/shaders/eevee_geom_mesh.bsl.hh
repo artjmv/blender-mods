@@ -40,8 +40,8 @@ struct BakeUV {
     [[resource_table, condition(use_clip_plane)]] const ClipPlane &clip_srt,
     [[resource_table, condition(use_velocity)]] const GeometryVelocity &geo_vel,
     [[in]] const GeomMeshVertIn &vert_in,
-    [[in, condition(is_bake_normal)]] const BakeUVVertIn &bake_vert,
-    [[resource_table, condition(is_bake_normal)]] const BakeUV &bake,
+    [[in, condition(is_bake_material)]] const BakeUVVertIn &bake_vert,
+    [[resource_table, condition(is_bake_material)]] const BakeUV &bake,
     [[out]] VertOutCommon &interp,
     [[out, condition(is_shadow_pipe)]] VertOutShadow &shadow_iface,
     [[out, condition(is_shadow_pipe)]] VertOutShadowClipping &shadow_clip,
@@ -94,7 +94,7 @@ struct BakeUV {
 
   attrib_load(MeshVertex{vert_in.pos, to_float3x3(obj.model_inverse), lP_orco});
 
-  if (pipe.is_bake_normal) [[static_branch]] {
+  if (pipe.is_bake_material) [[static_branch]] {
     out_position = float4((bake_vert.au - bake.bake_uv_offset) * 2.0f - 1.0f, 0.5f, 1.0f);
     return;
   }

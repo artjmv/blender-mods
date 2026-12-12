@@ -976,7 +976,7 @@ class PipelineModule {
         BLI_assert_msg(0, "Volume shaders must register to the volume pipeline directly.");
         return nullptr;
 
-      case MAT_PIPE_BAKE_NORMAL:
+      case MAT_PIPE_BAKE_MATERIAL:
         /* Texture baking submits its own UV-space pass. */
         BLI_assert_unreachable();
         return nullptr;

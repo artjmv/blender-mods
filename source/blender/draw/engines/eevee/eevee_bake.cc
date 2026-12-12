@@ -215,12 +215,33 @@ static bool bake_verts_build(const Mesh &mesh,
   return true;
 }
 
+static int bake_material_channel_get(const eScenePassType pass_type)
+{
+  switch (pass_type) {
+    case SCE_PASS_NORMAL:
+      return BAKE_MATERIAL_NORMAL;
+    case SCE_PASS_ROUGHNESS:
+      return BAKE_MATERIAL_ROUGHNESS;
+    case SCE_PASS_EMIT:
+      return BAKE_MATERIAL_EMISSION;
+    case SCE_PASS_DIFFUSE_COLOR:
+      return BAKE_MATERIAL_DIFFUSE;
+    case SCE_PASS_GLOSSY_COLOR:
+      return BAKE_MATERIAL_GLOSSY;
+    case SCE_PASS_TRANSM_COLOR:
+      return BAKE_MATERIAL_TRANSMISSION;
+    default:
+      return -1;
+  }
+}
+
 /** Draw mesh surface materials in the active UV map instead of camera space. */
-static bool bake_material_normals(RenderEngine &engine,
-                                  Object &object,
-                                  const BakeTargets &targets,
-                                  const BakeImage &image,
-                                  const int2 extent)
+static bool bake_material_draw(RenderEngine &engine,
+                               Object &object,
+                               const BakeTargets &targets,
+                               const BakeImage &image,
+                               const int2 extent,
+                               const int channel)
 {
   Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(object);
   if (mesh.active_uv_map_name().is_empty()) {
@@ -247,7 +268,7 @@ static bool bake_material_normals(RenderEngine &engine,
     }
     GPUMaterial *gpumat = shaders.material_shader_get(material,
                                                        material->nodetree,
-                                                       MAT_PIPE_BAKE_NORMAL,
+                                                       MAT_PIPE_BAKE_MATERIAL,
                                                        MAT_GEOM_MESH,
                                                        false,
                                                        nullptr);
@@ -266,7 +287,7 @@ static bool bake_material_normals(RenderEngine &engine,
     draw::Manager manager;
     manager.begin_sync();
     const draw::ResourceHandleRange handle = manager.resource_handle(draw::ObjectRef(&object));
-    draw::View view("Bake normals");
+    draw::View view("Bake material");
     view.sync(float4x4::identity(), float4x4::identity());
 
     UniformDataModule uniforms;
@@ -288,7 +309,7 @@ static bool bake_material_normals(RenderEngine &engine,
     BLI_task_graph_work_and_wait(tasks);
     BLI_task_graph_free(tasks);
 
-    draw::PassSimple pass("Bake material normals");
+    draw::PassSimple pass("Bake material");
     pass.init();
     pass.state_set(DRW_STATE_WRITE_COLOR);
     pass.bind_resources(uniforms);
@@ -301,6 +322,7 @@ static bool bake_material_normals(RenderEngine &engine,
       GPUMaterial *gpumat = const_cast<GPUMaterial *>(materials[slot]);
       manager.register_layer_attributes(gpumat);
       pass.material_set(manager, gpumat);
+      pass.push_constant("bake_channel", channel);
       pass.push_constant("bake_uv_offset", float2(image.uv_offset[0], image.uv_offset[1]));
       pass.draw(batches[slot], handle);
     }
@@ -314,7 +336,7 @@ static bool bake_material_normals(RenderEngine &engine,
 void bake_from_object(RenderEngine *engine,
                       Object *object,
                       const int pass_type,
-                      const int /*pass_filter*/,
+                      const int pass_filter,
                       const int width,
                       const int height)
 {
@@ -326,13 +348,22 @@ void bake_from_object(RenderEngine *engine,
   }
 
   const eScenePassType scene_pass = eScenePassType(pass_type);
-  const bool material_normal = scene_pass == SCE_PASS_NORMAL;
+  const int channel = bake_material_channel_get(scene_pass);
+  const bool material_pass = channel >= 0;
   const int shader_pass = bake_shader_pass_get(scene_pass);
-  if (!material_normal && shader_pass == -1) {
+  if (!material_pass && shader_pass == -1) {
     BKE_reportf(engine->reports,
                 RPT_ERROR,
                 "EEVEE bake: the \"%s\" pass is not supported yet",
                 bake_pass_name_get(scene_pass));
+    return;
+  }
+
+  if (ELEM(channel, BAKE_MATERIAL_DIFFUSE, BAKE_MATERIAL_GLOSSY, BAKE_MATERIAL_TRANSMISSION) &&
+      (!(pass_filter & R_BAKE_PASS_FILTER_COLOR) ||
+       (pass_filter & (R_BAKE_PASS_FILTER_DIRECT | R_BAKE_PASS_FILTER_INDIRECT))))
+  {
+    BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: only the Color contribution is supported");
     return;
   }
 
@@ -361,7 +392,7 @@ void bake_from_object(RenderEngine *engine,
   const BakeImage &image = targets->images[engine->bake.image_id];
 
   Vector<BakeVert> verts;
-  if (!material_normal && !bake_verts_build(*mesh, *targets, image, verts)) {
+  if (!material_pass && !bake_verts_build(*mesh, *targets, image, verts)) {
     BKE_reportf(engine->reports,
                 RPT_ERROR,
                 "EEVEE bake: object \"%s\" has no UV map to bake to",
@@ -370,7 +401,7 @@ void bake_from_object(RenderEngine *engine,
   }
 
   /* Nothing to bake into this image, it is already cleared. */
-  if (!material_normal && verts.is_empty()) {
+  if (!material_pass && verts.is_empty()) {
     return;
   }
 
@@ -393,7 +424,7 @@ void bake_from_object(RenderEngine *engine,
   gpu::Shader *shader = nullptr;
   gpu::UniformBuf *ubo = nullptr;
   gpu::Batch *batch = nullptr;
-  if (!material_normal) {
+  if (!material_pass) {
     shader = GPU_shader_create_from_info_name("eevee_bake_data");
     if (shader == nullptr) {
       BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the bake shader");
@@ -461,8 +492,8 @@ void bake_from_object(RenderEngine *engine,
   GPU_matrix_identity_set();
 
   GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
-  if (material_normal) {
-    if (!bake_material_normals(*engine, *object, *targets, image, int2(tex_width, tex_height))) {
+  if (material_pass) {
+    if (!bake_material_draw(*engine, *object, *targets, image, int2(tex_width, tex_height), channel)) {
       GPU_offscreen_unbind(offscreen, false);
       GPU_offscreen_free(offscreen);
       DRW_render_context_disable(engine->re);
@@ -505,7 +536,7 @@ void bake_from_object(RenderEngine *engine,
             }
           }
           accumulated *= sample_scale;
-          if (material_normal && accumulated.w > 0.0f) {
+          if (channel == BAKE_MATERIAL_NORMAL && accumulated.w > 0.0f) {
             const float3 normal = math::normalize(float3(accumulated.x, accumulated.y, accumulated.z));
             accumulated = float4(normal, 1.0f);
           }

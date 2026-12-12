@@ -26,6 +26,14 @@ namespace blender::eevee {
 static constexpr int BAKE_PASS_POSITION = 1;
 static constexpr int BAKE_PASS_UV = 2;
 
+/* Material bake channel selectors shared by the draw pass and the fragment shader. */
+static constexpr int BAKE_MATERIAL_NORMAL = 0;
+static constexpr int BAKE_MATERIAL_ROUGHNESS = 1;
+static constexpr int BAKE_MATERIAL_EMISSION = 2;
+static constexpr int BAKE_MATERIAL_DIFFUSE = 3;
+static constexpr int BAKE_MATERIAL_GLOSSY = 4;
+static constexpr int BAKE_MATERIAL_TRANSMISSION = 5;
+
 /** Maximum super-sampling factor per axis. */
 static constexpr int BAKE_AA_SAMPLES_MAX = 4;
 

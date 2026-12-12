@@ -498,7 +498,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_shadow_visibility.bsl.hh
   engines/eevee/shaders/eevee_subsurface.bsl.hh
   engines/eevee/shaders/eevee_subsurface_lib.bsl.hh
-  engines/eevee/shaders/eevee_surf_bake_normal.bsl.hh
+  engines/eevee/shaders/eevee_surf_bake_material.bsl.hh
   engines/eevee/shaders/eevee_surf_capture.bsl.hh
   engines/eevee/shaders/eevee_surf_common.bsl.hh
   engines/eevee/shaders/eevee_surf_deferred.bsl.hh

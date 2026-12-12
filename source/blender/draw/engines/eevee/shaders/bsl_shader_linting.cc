@@ -110,7 +110,7 @@
 #include "eevee_shadow_visibility.bsl.hh"            /* IWYU pragma: export */
 #include "eevee_subsurface.bsl.hh"                   /* IWYU pragma: export */
 #include "eevee_subsurface_lib.bsl.hh"               /* IWYU pragma: export */
-#include "eevee_surf_bake_normal.bsl.hh"             /* IWYU pragma: export */
+#include "eevee_surf_bake_material.bsl.hh"             /* IWYU pragma: export */
 #include "eevee_surf_capture.bsl.hh"                 /* IWYU pragma: export */
 #include "eevee_surf_common.bsl.hh"                  /* IWYU pragma: export */
 #include "eevee_surf_deferred.bsl.hh"                /* IWYU pragma: export */

@@ -966,7 +966,10 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         scene = context.scene
 
         col = layout.column()
-        col.operator("object.bake", icon='RENDER_STILL').type = scene.eevee.bake_type
+        bake = col.operator("object.bake", icon='RENDER_STILL')
+        bake.type = scene.eevee.bake_type
+        if bake.type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
+            bake.pass_filter = {'COLOR'}
         col.prop(scene.eevee, "bake_type")
 
 
