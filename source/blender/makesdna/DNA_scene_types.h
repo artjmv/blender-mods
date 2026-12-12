@@ -2711,6 +2711,13 @@ enum FastGI_Method : char {
   FAST_GI_AO_ONLY = 1,
 };
 
+/** Passes supported by the native EEVEE bake. See #SceneEEVEE::bake_type. */
+enum eEEVEEBakeType : int {
+  EEVEE_BAKE_NORMAL = 0,
+  EEVEE_BAKE_POSITION = 1,
+  EEVEE_BAKE_UV = 2,
+};
+
 struct SceneEEVEE {
   DNA_DEFINE_CXX_METHODS(SceneEEVEE)
 
@@ -2783,7 +2790,12 @@ struct SceneEEVEE {
   float light_threshold = 0.01f;
 
   float time_limit = 0.0f;
-  char _pad2[12] = {};
+
+  /** Pass baked by the native EEVEE bake. */
+  eEEVEEBakeType bake_type = EEVEE_BAKE_NORMAL;
+  /** Super-sampling factor per axis used by the bake. 1 disables anti-aliasing. */
+  int bake_aa_samples = 2;
+  char _pad2[4] = {};
 };
 
 struct SceneGpencil {

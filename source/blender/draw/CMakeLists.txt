@@ -99,6 +99,7 @@ set(SRC
   engines/image/image_engine.cc
   engines/image/image_shader.cc
   engines/eevee/eevee_ambient_occlusion.cc
+  engines/eevee/eevee_bake.cc
   engines/eevee/eevee_camera.cc
   engines/eevee/eevee_cryptomatte.cc
   engines/eevee/eevee_depth_of_field.cc
@@ -198,6 +199,7 @@ set(SRC
   intern/mesh_extractors/extract_mesh.hh
   engines/compositor/compositor_engine.h
   engines/eevee/eevee_ambient_occlusion.hh
+  engines/eevee/eevee_bake.hh
   engines/eevee/eevee_camera.hh
   engines/eevee/eevee_cryptomatte.hh
   engines/eevee/eevee_depth_of_field.hh
@@ -391,6 +393,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_attributes_pointcloud_lib.bsl.hh
   engines/eevee/shaders/eevee_attributes_volume_lib.bsl.hh
   engines/eevee/shaders/eevee_attributes_world_lib.bsl.hh
+  engines/eevee/shaders/eevee_bake.bsl.hh
   engines/eevee/shaders/eevee_bxdf.bsl.hh
   engines/eevee/shaders/eevee_bxdf_diffuse.bsl.hh
   engines/eevee/shaders/eevee_bxdf_lut_gen.bsl.hh
@@ -517,6 +520,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_volume.bsl.hh
   engines/eevee/shaders/eevee_volume_lib.bsl.hh
 
+  engines/eevee/eevee_bake_shared.hh
   engines/eevee/eevee_camera_shared.hh
   engines/eevee/eevee_debug_shared.hh
   engines/eevee/eevee_defines.hh

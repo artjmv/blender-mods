@@ -1,0 +1,402 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup eevee
+ *
+ * Native EEVEE bake.
+ *
+ * The bake works by rasterizing the evaluated mesh in UV space: every corner triangle is emitted
+ * as a regular GPU primitive whose clip space position is its UV coordinate inside the current
+ * bake image (UDIM tile). The fragment shader then writes the requested data for each texel.
+ *
+ * Rasterizing in UV space has two advantages over evaluating the data per pixel on the CPU:
+ * - It is done by the GPU, so super-sampling for anti-aliasing is almost free: the target is
+ *   rendered at `eevee_aa_samples` times the bake resolution and box filtered down on resolve.
+ * - It reuses the regular GPU pipeline, so later passes (material albedo, lighting, AO) only need
+ *   fragment shader variants and no change to the C++ side.
+ *
+ * The result is written in the layout every other engine uses:
+ * `result[(image.offset + y * width + x) * channels_num + c]`, with the bottom row of the image at
+ * `y == 0` (uv `v == 0.0`).
+ */
+
+#include <cstring>
+
+#include "BLI_array.hh"
+#include "BLI_assert.hh"
+#include "BLI_index_range.hh"
+#include "BLI_math_base.hh"
+#include "BLI_math_geom.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_vector.hh"
+#include "BLI_math_vector_types.hh"
+#include "BLI_span.hh"
+#include "BLI_string_ref.hh"
+#include "BLI_task.hh"
+#include "BLI_vector.hh"
+
+#include "BKE_attribute.hh"
+#include "BKE_mesh.hh"
+#include "BKE_object.hh"
+#include "BKE_report.hh"
+
+#include "GPU_batch.hh"
+#include "GPU_framebuffer.hh"
+#include "GPU_matrix.hh"
+#include "GPU_shader.hh"
+#include "GPU_state.hh"
+#include "GPU_texture.hh"
+#include "GPU_uniform_buffer.hh"
+#include "GPU_vertex_buffer.hh"
+
+#include "DRW_engine.hh"
+
+#include "RE_bake.h"
+#include "RE_engine.h"
+#include "RE_pipeline.h"
+
+#include "eevee_bake.hh"
+#include "eevee_bake_shared.hh"
+
+namespace blender::eevee {
+
+/** Vertex layout shared with `eevee_bake.bsl.hh`. */
+struct BakeVert {
+  float pos[3];
+  float nor[3];
+  float uv[2];
+};
+
+/**
+ * Convert a bake pass type to the pass handled by the bake shader.
+ *
+ * \return -1 if the pass is not supported.
+ */
+static int bake_shader_pass_get(const eScenePassType pass_type)
+{
+  switch (pass_type) {
+    case SCE_PASS_NORMAL:
+      return BAKE_PASS_NORMAL;
+    case SCE_PASS_POSITION:
+      return BAKE_PASS_POSITION;
+    case SCE_PASS_UV:
+      return BAKE_PASS_UV;
+    default:
+      return -1;
+  }
+}
+
+static const char *bake_pass_name_get(const eScenePassType pass_type)
+{
+  switch (pass_type) {
+    case SCE_PASS_NORMAL:
+      return "Normal";
+    case SCE_PASS_POSITION:
+      return "Position";
+    case SCE_PASS_UV:
+      return "UV";
+    case SCE_PASS_AO:
+      return "Ambient Occlusion";
+    case SCE_PASS_DIFFUSE_COLOR:
+      return "Diffuse Color";
+    case SCE_PASS_COMBINED:
+      return "Combined";
+    default:
+      return "Unknown";
+  }
+}
+
+static bool bake_is_projected(const BakePixel pixel_array[], const size_t pixels_num)
+{
+  /* Selected to active baking resolves the shading point on another object, which needs ray
+   * casting against the selected meshes. Detect it from the populated pixel array. */
+  for (size_t i = 0; i < pixels_num; i++) {
+    if (pixel_array[i].object_id != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Fill `verts` with the triangles of one bake image: only the faces whose material is baked into
+ * `image` and that overlap its UDIM tile are kept.
+ *
+ * \return false if the mesh has no UV map to bake to.
+ */
+static bool bake_verts_build(const Mesh &mesh,
+                             const BakeTargets &targets,
+                             const BakeImage &image,
+                             Vector<BakeVert> &verts)
+{
+  const bke::AttributeAccessor attributes = mesh.attributes();
+  const StringRefNull uv_map_name = mesh.active_uv_map_name();
+  const VArraySpan<float2> uv_map = *attributes.lookup<float2>(uv_map_name,
+                                                              bke::AttrDomain::Corner);
+  if (uv_map.is_empty()) {
+    return false;
+  }
+
+  const VArraySpan<int> material_indices = *attributes.lookup<int>("material_index",
+                                                                   bke::AttrDomain::Face);
+
+  const int tris_num = poly_to_tri_count(mesh.faces_num, mesh.corners_num);
+  if (tris_num == 0) {
+    return true;
+  }
+
+  Array<int3> corner_tris(tris_num);
+  bke::mesh::corner_tris_calc(
+      mesh.vert_positions(), mesh.faces(), mesh.corner_verts(), corner_tris);
+
+  const Span<int> tri_faces = mesh.corner_tri_faces();
+  const Span<float3> vert_positions = mesh.vert_positions();
+  const Span<int> corner_verts = mesh.corner_verts();
+  const Span<float3> corner_normals = mesh.corner_normals();
+
+  const float2 uv_min = float2(image.uv_offset[0], image.uv_offset[1]);
+  const float2 uv_max = uv_min + float2(1.0f);
+
+  const int materials_num = targets.materials_num;
+
+  auto face_image_get = [&](const int face_index) -> const Image * {
+    if (materials_num == 0 || targets.material_to_image == nullptr) {
+      return image.image;
+    }
+    const int material_index = (!material_indices.is_empty()) ?
+                                   clamp_i(material_indices[face_index], 0, materials_num - 1) :
+                                   0;
+    return targets.material_to_image[material_index];
+  };
+
+  for (const int tri_index : IndexRange(tris_num)) {
+    /* Only bake the faces that are linked to this image. */
+    if (face_image_get(tri_faces[tri_index]) != image.image) {
+      continue;
+    }
+
+    const int3 tri = corner_tris[tri_index];
+
+    /* Cull the triangles that do not overlap this UDIM tile. Triangles that straddle the tile
+     * border are clipped by the rasterizer. */
+    float2 tri_min = uv_map[tri[0]];
+    float2 tri_max = tri_min;
+    for (int a = 1; a < 3; a++) {
+      tri_min = math::min(tri_min, uv_map[tri[a]]);
+      tri_max = math::max(tri_max, uv_map[tri[a]]);
+    }
+    if (tri_max.x < uv_min.x || tri_min.x > uv_max.x || tri_max.y < uv_min.y ||
+        tri_min.y > uv_max.y)
+    {
+      continue;
+    }
+
+    for (int a = 0; a < 3; a++) {
+      const int corner = tri[a];
+      const float3 &pos = vert_positions[corner_verts[corner]];
+      const float3 &nor = corner_normals[corner];
+      const float2 &uv = uv_map[corner];
+
+      BakeVert vert = {};
+      copy_v3_v3(vert.pos, pos);
+      copy_v3_v3(vert.nor, nor);
+      copy_v2_v2(vert.uv, uv);
+      verts.append(vert);
+    }
+  }
+
+  return true;
+}
+
+void bake_from_object(RenderEngine *engine,
+                      Object *object,
+                      const int pass_type,
+                      const int /*pass_filter*/,
+                      const int width,
+                      const int height)
+{
+  BakeTargets *targets = engine->bake.targets;
+  float *result = engine->bake.result;
+  BLI_assert(targets != nullptr);
+  if (targets == nullptr || result == nullptr || engine->re == nullptr) {
+    return;
+  }
+
+  const eScenePassType scene_pass = eScenePassType(pass_type);
+  const int shader_pass = bake_shader_pass_get(scene_pass);
+  if (shader_pass == -1) {
+    BKE_reportf(engine->reports,
+                RPT_ERROR,
+                "EEVEE bake: the \"%s\" pass is not supported yet",
+                bake_pass_name_get(scene_pass));
+    return;
+  }
+
+  if (targets->images.is_empty() || engine->bake.image_id >= targets->images.size()) {
+    BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: no bake image to write to");
+    return;
+  }
+
+  if (bake_is_projected(engine->bake.pixels, targets->pixels_num)) {
+    BKE_report(engine->reports,
+               RPT_ERROR,
+               "EEVEE bake: baking selected to active needs ray casting between the high and low "
+               "resolution meshes, which is not supported yet");
+    return;
+  }
+
+  Mesh *mesh = BKE_object_get_evaluated_mesh(object);
+  if (mesh == nullptr) {
+    BKE_reportf(engine->reports,
+                RPT_ERROR,
+                "EEVEE bake: object \"%s\" has no evaluated mesh",
+                object->id.name + 2);
+    return;
+  }
+
+  const BakeImage &image = targets->images[engine->bake.image_id];
+
+  Vector<BakeVert> verts;
+  if (!bake_verts_build(*mesh, *targets, image, verts)) {
+    BKE_reportf(engine->reports,
+                RPT_ERROR,
+                "EEVEE bake: object \"%s\" has no UV map to bake to",
+                object->id.name + 2);
+    return;
+  }
+
+  /* Nothing to bake into this image, it is already cleared. */
+  if (verts.is_empty()) {
+    return;
+  }
+
+  Scene *scene = RE_GetScene(engine->re);
+  const int aa_samples = clamp_i(scene->eevee.bake_aa_samples, 1, BAKE_AA_SAMPLES_MAX);
+
+  /* The GPU context is not guaranteed to be active on the thread running the bake job. */
+  DRW_render_context_enable(engine->re);
+
+  gpu::Shader *shader = GPU_shader_create_from_info_name("eevee_bake_data");
+  if (shader == nullptr) {
+    BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the bake shader");
+    DRW_render_context_disable(engine->re);
+    return;
+  }
+
+  BakeUniform bake_uni = {};
+  bake_uni.model_matrix = float4x4(object->object_to_world());
+  bake_uni.normal_matrix = math::transpose(math::invert(bake_uni.model_matrix));
+  bake_uni.uv_offset = float2(image.uv_offset[0], image.uv_offset[1]);
+  bake_uni.pass_type = shader_pass;
+
+  gpu::UniformBuf *ubo = GPU_uniformbuf_create_ex(
+      sizeof(BakeUniform), &bake_uni, "eevee_bake_uniform");
+
+  GPUVertFormat format = {0};
+  GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  GPU_vertformat_attr_add(&format, "nor", gpu::VertAttrType::SFLOAT_32_32_32);
+  GPU_vertformat_attr_add(&format, "uv", gpu::VertAttrType::SFLOAT_32_32);
+  gpu::VertBuf *vbo = GPU_vertbuf_create_with_format(format);
+  GPU_vertbuf_data_alloc(*vbo, uint(verts.size()));
+  for (const int i : verts.index_range()) {
+    GPU_vertbuf_vert_set(vbo, i, &verts[i]);
+  }
+  GPU_vertbuf_use(vbo);
+  gpu::Batch *batch = GPU_batch_create_ex(GPU_PRIM_TRIS, vbo, nullptr, GPU_BATCH_OWNS_VBO);
+
+  /* Render target, at the super-sampled resolution. */
+  const int tex_width = width * aa_samples;
+  const int tex_height = height * aa_samples;
+  char err_out[256] = "";
+  GPUOffScreen *offscreen = GPU_offscreen_create(tex_width,
+                                                 tex_height,
+                                                 false,
+                                                 gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                 GPU_TEXTURE_USAGE_ATTACHMENT |
+                                                     GPU_TEXTURE_USAGE_HOST_READ,
+                                                 true,
+                                                 err_out);
+  if (offscreen == nullptr) {
+    BKE_reportf(engine->reports, RPT_ERROR, "EEVEE bake: %s", err_out);
+    GPU_batch_discard(batch);
+    GPU_uniformbuf_free(ubo);
+    GPU_shader_free(shader);
+    DRW_render_context_disable(engine->re);
+    return;
+  }
+
+  GPU_offscreen_bind(offscreen, false);
+  /* The offscreen bind does not touch the viewport, which may be left over from the preview or
+   * viewport rendering that shares this GPU context. */
+  GPU_framebuffer_viewport_set(
+      GPU_framebuffer_active_get(), 0, 0, tex_width, tex_height);
+
+  /* Without depth test, primitives overwrite each other in submission order, which matches the
+   * behavior of the generic bake rasterizer (the last triangle of an overlapping UV area wins). */
+  GPU_depth_test(GPU_DEPTH_NONE);
+  GPU_blend(GPU_BLEND_NONE);
+  GPU_face_culling(GPU_CULL_NONE);
+  GPU_scissor_test(false);
+  GPU_color_mask(true, true, true, true);
+  GPU_matrix_identity_set();
+
+  GPU_batch_set_shader(batch, shader);
+  /* The uniform block location is resolved through the shader interface, as the slot number and
+   * the actual binding location are not guaranteed to match on every backend. */
+  const int ubo_binding = GPU_shader_get_ubo_binding(shader, "bake_uni");
+  if (ubo_binding >= 0) {
+    GPU_uniformbuf_bind(ubo, ubo_binding);
+  }
+  GPU_batch_draw(batch);
+  GPU_finish();
+  GPU_offscreen_unbind(offscreen, false);
+
+  /* Resolve the super-sampled result down to the bake resolution. */
+  Array<float> readback(tex_width * tex_height * 4, 0.0f);
+  GPU_offscreen_read_color(offscreen, GPU_DATA_FLOAT, readback.data());
+
+  {
+    const float *pixels = readback.data();
+    const int channels_num = targets->channels_num;
+    const float sample_scale = 1.0f / float(aa_samples * aa_samples);
+
+    threading::parallel_for(IndexRange(height), 8, [&](const IndexRange y_range) {
+      for (const int y : y_range) {
+        for (const int x : IndexRange(width)) {
+          float4 accumulated = float4(0.0f);
+          for (const int sy : IndexRange(aa_samples)) {
+            const int py = y * aa_samples + sy;
+            for (const int sx : IndexRange(aa_samples)) {
+              const int px = x * aa_samples + sx;
+              const size_t index = (size_t(py) * size_t(tex_width) + size_t(px)) * 4;
+              accumulated += float4(
+                  pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3]);
+            }
+          }
+          accumulated *= sample_scale;
+
+          float *dst = result +
+                       (image.offset + size_t(y) * size_t(width) + size_t(x)) * channels_num;
+          dst[0] = accumulated.x;
+          dst[1] = accumulated.y;
+          dst[2] = accumulated.z;
+          if (channels_num > 3) {
+            /* Alpha is not part of any of the supported passes. */
+            dst[3] = 1.0f;
+          }
+        }
+      }
+    });
+  }
+
+  GPU_offscreen_free(offscreen);
+  GPU_batch_discard(batch);
+  GPU_uniformbuf_free(ubo);
+  GPU_shader_free(shader);
+
+  DRW_render_context_disable(engine->re);
+}
+
+}  // namespace blender::eevee

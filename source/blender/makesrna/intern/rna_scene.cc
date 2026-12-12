@@ -8586,6 +8586,13 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   StructRNA *srna;
   PropertyRNA *prop;
 
+  static const EnumPropertyItem eevee_bake_type_items[] = {
+      {EEVEE_BAKE_NORMAL, "NORMAL", 0, "Normal", "Bake the world space normals"},
+      {EEVEE_BAKE_POSITION, "POSITION", 0, "Position", "Bake the world space positions"},
+      {EEVEE_BAKE_UV, "UV", 0, "UV", "Bake the UV coordinates"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
   static const EnumPropertyItem eevee_shadow_size_items[] = {
       {128, "128", 0, "128 px", ""},
       {256, "256", 0, "256 px", ""},
@@ -8743,6 +8750,23 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Time Limit", "Limit the render time. Zero disables the limit.");
   RNA_def_property_range(prop, 0.0f, FLT_MAX);
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  /* Bake. */
+  prop = RNA_def_property(srna, "bake_type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "bake_type");
+  RNA_def_property_enum_items(prop, eevee_bake_type_items);
+  RNA_def_property_ui_text(prop, "Bake Type", "Type of pass to bake");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_aa_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "bake_aa_samples");
+  RNA_def_property_range(prop, 1, 4);
+  RNA_def_property_ui_text(prop,
+                           "Anti-Aliasing Samples",
+                           "Super-sampling factor per axis: the mesh is rasterized in UV space "
+                           "at this multiple of the image resolution and filtered down. "
+                           "1 disables anti-aliasing");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   /* Clamping */

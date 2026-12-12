@@ -21,6 +21,7 @@
 
 #include "draw_view_data.hh"
 
+#include "eevee_bake.hh"
 #include "eevee_instance.hh"
 
 namespace blender {
@@ -80,6 +81,17 @@ static void eevee_render_update_passes(RenderEngine *engine, Scene *scene, ViewL
   Instance::update_passes(engine, scene, view_layer);
 }
 
+static void eevee_bake(RenderEngine *engine,
+                       Depsgraph * /*depsgraph*/,
+                       Object *object,
+                       int pass_type,
+                       int pass_filter,
+                       int width,
+                       int height)
+{
+  bake_from_object(engine, object, pass_type, pass_filter, width, height);
+}
+
 RenderEngineType DRW_engine_viewport_eevee_type = {
     /*next*/ nullptr,
     /*prev*/ nullptr,
@@ -90,7 +102,7 @@ RenderEngineType DRW_engine_viewport_eevee_type = {
     /*render*/ &eevee_render,
     /*render_frame_finish*/ nullptr,
     /*draw*/ nullptr,
-    /*bake*/ nullptr,
+    /*bake*/ &eevee_bake,
     /*view_update*/ nullptr,
     /*view_draw*/ nullptr,
     /*view_pause*/ nullptr,

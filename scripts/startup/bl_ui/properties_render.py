@@ -950,6 +950,55 @@ class RENDER_PT_eevee_performance_viewport(RenderButtonsPanel, Panel):
         col.prop(rd, "preview_pixel_size", text="Pixel Size")
 
 
+class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
+    bl_label = "Bake"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False  # No animation.
+
+        scene = context.scene
+
+        col = layout.column()
+        col.operator("object.bake", icon='RENDER_STILL').type = scene.eevee.bake_type
+        col.prop(scene.eevee, "bake_type")
+
+
+class RENDER_PT_eevee_bake_output(RenderButtonsPanel, Panel):
+    bl_label = "Output"
+    bl_parent_id = "RENDER_PT_eevee_bake"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False  # No animation.
+
+        scene = context.scene
+        eevee = scene.eevee
+        cbk = scene.render.bake
+
+        col = layout.column()
+        col.prop(cbk, "margin")
+        col.prop(cbk, "margin_type")
+        col.prop(eevee, "bake_aa_samples")
+
+        if eevee.bake_type == 'NORMAL':
+            col = layout.column()
+            col.prop(cbk, "normal_space")
+
+
 # TODO(falk): To rename for 5.0
 class RENDER_PT_gpencil(RenderButtonsPanel, Panel):
     bl_label = "Grease Pencil"
@@ -1231,6 +1280,9 @@ classes = (
     RENDER_PT_eevee_performance_viewport,
     RENDER_PT_eevee_performance_compositor,
     RENDER_PT_eevee_performance_compositor_denoise_settings,
+
+    RENDER_PT_eevee_bake,
+    RENDER_PT_eevee_bake_output,
 
 
     RENDER_PT_gpencil,

@@ -6,6 +6,7 @@
  * Compile shader files as C++ inside one compilation unit to lint syntax and get IDE integration.
  */
 
+#include "eevee_bake.bsl.hh"                         /* IWYU pragma: export */
 #include "eevee_bxdf.bsl.hh"                         /* IWYU pragma: export */
 #include "eevee_bxdf_diffuse.bsl.hh"                 /* IWYU pragma: export */
 #include "eevee_bxdf_lut_gen.bsl.hh"                 /* IWYU pragma: export */
