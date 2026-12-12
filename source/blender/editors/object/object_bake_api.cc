@@ -2189,10 +2189,13 @@ static wmOperatorStatus bake_invoke(bContext *C, wmOperator *op, const wmEvent *
   RE_test_break_cb(re, bkr, bake_break);
   RE_progress_cb(re, bkr, bake_progress_update);
 
-  /* The bake runs in a job thread, and EEVEE does its bake on the GPU. Give the render its own GPU
-   * context (which can only be created from the main thread) so that the job thread never has to
-   * share the viewport/preview context, see `DRW_render_context_enable()`. */
-  RE_display_ensure_gpu_context(re);
+  /* Engines that bake on the GPU (EEVEE) run in a job thread and need their own GPU context, which
+   * can only be created from the main thread. Without it they would have to share the
+   * viewport/preview context with the UI thread and deadlock, see `DRW_render_context_enable()`.
+   * Other engines (Cycles) bring their own device and are left untouched. */
+  if (RE_engines_find(scene->r.engine)->flag & RE_USE_GPU_CONTEXT) {
+    RE_display_ensure_gpu_context(re);
+  }
 
   /* setup job */
   wm_job = WM_jobs_get(CTX_wm_manager(C),
