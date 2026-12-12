@@ -2113,6 +2113,50 @@ static std::optional<std::string> rna_ViewLayerEEVEE_path(const PointerRNA *ptr)
   return rna_path;
 }
 
+/* Older files can mute both lighting paths with one closure switch. Split that state on
+ * first edit so enabling one path never silently enables its sibling. */
+#define SHADOW_BAKE_PATH(name, legacy, path, sibling) \
+  static bool rna_ShadowBake_##name##_get(PointerRNA *ptr) \
+  { \
+    const auto &eevee = *static_cast<const SceneEEVEE *>(ptr->data); \
+    return !(eevee.bake_shadow_exclude & (int(legacy) | int(path))); \
+  } \
+  static void rna_ShadowBake_##name##_set(PointerRNA *ptr, bool value) \
+  { \
+    int &exclude = static_cast<SceneEEVEE *>(ptr->data)->bake_shadow_exclude; \
+    if (exclude & legacy) { \
+      exclude = (exclude & ~int(legacy)) | int(sibling); \
+    } \
+    SET_FLAG_FROM_TEST(exclude, !value, int(path)); \
+  }
+
+SHADOW_BAKE_PATH(diffuse_direct,
+                 R_BAKE_PASS_FILTER_DIFFUSE,
+                 EEVEE_SHADOW_BAKE_DIFFUSE_DIRECT,
+                 EEVEE_SHADOW_BAKE_DIFFUSE_INDIRECT)
+SHADOW_BAKE_PATH(diffuse_indirect,
+                 R_BAKE_PASS_FILTER_DIFFUSE,
+                 EEVEE_SHADOW_BAKE_DIFFUSE_INDIRECT,
+                 EEVEE_SHADOW_BAKE_DIFFUSE_DIRECT)
+SHADOW_BAKE_PATH(glossy_direct,
+                 R_BAKE_PASS_FILTER_GLOSSY,
+                 EEVEE_SHADOW_BAKE_GLOSSY_DIRECT,
+                 EEVEE_SHADOW_BAKE_GLOSSY_INDIRECT)
+SHADOW_BAKE_PATH(glossy_indirect,
+                 R_BAKE_PASS_FILTER_GLOSSY,
+                 EEVEE_SHADOW_BAKE_GLOSSY_INDIRECT,
+                 EEVEE_SHADOW_BAKE_GLOSSY_DIRECT)
+SHADOW_BAKE_PATH(transmission_direct,
+                 R_BAKE_PASS_FILTER_TRANSM,
+                 EEVEE_SHADOW_BAKE_TRANSMISSION_DIRECT,
+                 EEVEE_SHADOW_BAKE_TRANSMISSION_INDIRECT)
+SHADOW_BAKE_PATH(transmission_indirect,
+                 R_BAKE_PASS_FILTER_TRANSM,
+                 EEVEE_SHADOW_BAKE_TRANSMISSION_INDIRECT,
+                 EEVEE_SHADOW_BAKE_TRANSMISSION_DIRECT)
+
+#undef SHADOW_BAKE_PATH
+
 static void rna_SceneEEVEE_gi_cubemap_resolution_update(Main * /*main*/,
                                                         Scene *scene,
                                                         PointerRNA * /*ptr*/)
@@ -8825,55 +8869,67 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   prop = RNA_def_property(srna, "use_shadow_bake_diffuse_direct", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_DIFFUSE_DIRECT);
-  RNA_def_property_ui_text(prop, "Direct", "Include direct lighting for diffuse scattering");
+  RNA_def_property_boolean_funcs(
+      prop, "rna_ShadowBake_diffuse_direct_get", "rna_ShadowBake_diffuse_direct_set");
+  RNA_def_property_ui_text(prop, "Diffuse", "Include direct lighting for diffuse scattering");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_bake_glossy_direct", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_GLOSSY_DIRECT);
-  RNA_def_property_ui_text(prop, "Direct", "Include direct lighting for glossy scattering");
+  RNA_def_property_boolean_funcs(
+      prop, "rna_ShadowBake_glossy_direct_get", "rna_ShadowBake_glossy_direct_set");
+  RNA_def_property_ui_text(prop, "Glossy", "Include direct lighting for glossy scattering");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_bake_transmission_direct", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_TRANSMISSION_DIRECT);
-  RNA_def_property_ui_text(prop, "Direct", "Include direct lighting for transmission scattering");
+  RNA_def_property_boolean_funcs(
+      prop, "rna_ShadowBake_transmission_direct_get", "rna_ShadowBake_transmission_direct_set");
+  RNA_def_property_ui_text(prop, "Transmission", "Include direct lighting for transmission scattering");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_bake_diffuse_indirect", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_DIFFUSE_INDIRECT);
-  RNA_def_property_ui_text(prop, "Indirect", "Include indirect lighting for diffuse scattering");
+  RNA_def_property_boolean_funcs(
+      prop, "rna_ShadowBake_diffuse_indirect_get", "rna_ShadowBake_diffuse_indirect_set");
+  RNA_def_property_ui_text(prop, "Diffuse", "Include indirect lighting for diffuse scattering");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_bake_glossy_indirect", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_GLOSSY_INDIRECT);
-  RNA_def_property_ui_text(prop, "Indirect", "Include indirect lighting for glossy scattering");
+  RNA_def_property_boolean_funcs(
+      prop, "rna_ShadowBake_glossy_indirect_get", "rna_ShadowBake_glossy_indirect_set");
+  RNA_def_property_ui_text(prop, "Glossy", "Include indirect lighting for glossy scattering");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_bake_transmission_indirect", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_TRANSMISSION_INDIRECT);
-  RNA_def_property_ui_text(prop, "Indirect", "Include indirect lighting for transmission scattering");
+  RNA_def_property_boolean_funcs(
+      prop, "rna_ShadowBake_transmission_indirect_get", "rna_ShadowBake_transmission_indirect_set");
+  RNA_def_property_ui_text(prop, "Transmission", "Include indirect lighting for transmission scattering");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_bake_diffuse_color", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_DIFFUSE_COLOR);
-  RNA_def_property_ui_text(prop, "Color", "Weight the diffuse contribution by its material color");
+  RNA_def_property_ui_text(prop, "Diffuse", "Weight the diffuse contribution by its material color");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_bake_glossy_color", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_GLOSSY_COLOR);
-  RNA_def_property_ui_text(prop, "Color", "Weight the glossy contribution by its material color");
+  RNA_def_property_ui_text(prop, "Glossy", "Weight the glossy contribution by its material color");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_shadow_bake_transmission_color", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_TRANSMISSION_COLOR);
-  RNA_def_property_ui_text(prop, "Color", "Weight the transmission contribution by its material color");
+  RNA_def_property_ui_text(prop, "Transmission", "Weight the transmission contribution by its material color");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "bake_antialiasing", PROP_ENUM, PROP_NONE);
