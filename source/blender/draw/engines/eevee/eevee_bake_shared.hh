@@ -35,6 +35,7 @@ static constexpr int BAKE_MATERIAL_GLOSSY = 4;
 static constexpr int BAKE_MATERIAL_TRANSMISSION = 5;
 
 static constexpr int BAKE_MATERIAL_COMBINED = 6;
+static constexpr int BAKE_MATERIAL_SHADOW = 7;
 static constexpr int BAKE_DIRECT_DIFFUSE = 1 << 0;
 static constexpr int BAKE_DIRECT_GLOSSY = 1 << 1;
 static constexpr int BAKE_DIRECT_TRANSMISSION = 1 << 2;

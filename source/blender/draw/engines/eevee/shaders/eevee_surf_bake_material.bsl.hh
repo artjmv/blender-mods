@@ -23,6 +23,7 @@ struct BakeMaterial {
   [[sampler(VOLUME_PROBE_TEX_SLOT)]] sampler2DArray bake_irradiance_tx;
   [[push_constant]] float4 bake_world_coord;
   [[push_constant]] int bake_sample_scale;
+  [[push_constant]] int bake_shadow_samples;
   [[push_constant]] int bake_channel;
   [[push_constant]] int bake_contributions;
 };
@@ -65,6 +66,33 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
     case BAKE_MATERIAL_ROUGHNESS:
       value = float3(sd.bake_roughness_weight > 0.0f ?
                          sd.bake_roughness / sd.bake_roughness_weight : 1.0f);
+      break;
+    case BAKE_MATERIAL_SHADOW:
+      if (pipe.is_bake_direct) [[static_branch]] {
+        const Thickness thickness = Thickness::from(
+            nodetree_thickness(kg, sd), ThicknessMode(kg.nt.node_tree.thickness_mode));
+        const uint resource_id = draw::ID{interp.resource_id_raw}.resource_id<1>();
+        float visibility = 0.0f;
+        for (int sample_id = 0; sample_id < bake.bake_shadow_samples; sample_id++) {
+          /* Shift only the blue-noise lookup. The receiver stays at its exact UV position. */
+          float2 noise_co = frag_co.xy + float2(17.0f, 29.0f) * float(sample_id);
+          light::EvalCtx<false> ctx;
+          forward_direct_light_eval(kg, sd, resource_id, thickness, noise_co, sd.N, 0.0f, ctx);
+          /* Match the deferred Shadow pass: ratio of lighting before material color. */
+          float3 shadowed = float3(0.0f);
+          float3 unshadowed = float3(0.0f);
+          for (uint i = 0u; i < 3; i++) [[unroll]] {
+            if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+              if (sd.closure_get_resolved(pipe, uchar(i), 1.0f).weight() > CLOSURE_WEIGHT_CUTOFF) {
+                shadowed += ctx.stack.cl[i].light_shadowed;
+                unshadowed += ctx.stack.cl[i].light_unshadowed;
+              }
+            }
+          }
+          visibility += average(shadowed * safe_rcp(unshadowed));
+        }
+        value = float3(visibility / float(bake.bake_shadow_samples));
+      }
       break;
     case BAKE_MATERIAL_COMBINED:
       if (pipe.is_bake_direct) [[static_branch]] {

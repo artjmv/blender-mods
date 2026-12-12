@@ -224,6 +224,8 @@ static int bake_material_channel_get(const eScenePassType pass_type)
       return BAKE_MATERIAL_NORMAL;
     case SCE_PASS_ROUGHNESS:
       return BAKE_MATERIAL_ROUGHNESS;
+    case SCE_PASS_SHADOW:
+      return BAKE_MATERIAL_SHADOW;
     case SCE_PASS_COMBINED:
       return BAKE_MATERIAL_COMBINED;
     case SCE_PASS_EMIT:
@@ -257,7 +259,8 @@ static bool bake_material_draw(RenderEngine &engine,
   DRWContext draw_ctx(DRWContext::CUSTOM, engine.depsgraph, extent);
   draw_ctx.acquire_data();
 
-  const bool direct = channel == BAKE_MATERIAL_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_DIRECT);
+  const bool direct = channel == BAKE_MATERIAL_SHADOW ||
+                      (channel == BAKE_MATERIAL_COMBINED && (pass_filter & R_BAKE_PASS_FILTER_DIRECT));
   const bool indirect = channel == BAKE_MATERIAL_COMBINED &&
                         (pass_filter & R_BAKE_PASS_FILTER_INDIRECT);
   draw::Texture irradiance_tx("Bake irradiance");
@@ -420,7 +423,12 @@ static bool bake_material_draw(RenderEngine &engine,
       GPUMaterial *gpumat = const_cast<GPUMaterial *>(materials[slot]);
       manager.register_layer_attributes(gpumat);
       pass.material_set(manager, gpumat);
-      pass.push_constant("bake_sample_scale", extent.x / image.width);
+      const int sample_scale = extent.x / image.width;
+      pass.push_constant("bake_sample_scale", sample_scale);
+      /* Supersampling already provides independent blue noise samples. */
+      const int render_samples = RE_GetScene(engine.re)->eevee.taa_render_samples;
+      const int shadow_samples = std::clamp(render_samples / (sample_scale * sample_scale), 1, 64);
+      pass.push_constant("bake_shadow_samples", shadow_samples);
       float4 world_coord(0.0f);
       if (has_irradiance) {
         const SphereProbeData &world = lighting->sphere_probes.world_sphere_probe();
