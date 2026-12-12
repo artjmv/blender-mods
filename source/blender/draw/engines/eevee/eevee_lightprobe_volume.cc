@@ -1354,12 +1354,14 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
                                            const Span<float3> normals,
                                            const Span<int> indices,
                                            const bool shadow_reference,
+                                           const bool world,
+                                           const bool emission,
                                            MutableSpan<float4> irradiance)
 {
   /* Direct light and emission seed propagation, not the indirect output itself. */
   capture_info_buf_ = CaptureInfoData{};
   capture_info_buf_.capture_indirect = true;
-  capture_info_buf_.capture_emission = true;
+  capture_info_buf_.capture_emission = emission;
   capture_info_buf_.clamp_direct = 1e20f;
   capture_info_buf_.clamp_indirect = 1e20f;
   clip_distance_ = FLT_MAX;
@@ -1367,7 +1369,7 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   /* Rays escaping the scene must sample the captured world, including environment maps. */
   capture_info_buf_.capture_texture = true;
   capture_info_buf_.capture_shadow_reference = shadow_reference;
-  capture_info_buf_.capture_world_indirect = true;
+  capture_info_buf_.capture_world_indirect = world;
   const SphereProbeData &world_data = inst_.light_probes.world_sphere_;
   capture_info_buf_.world_atlas_coord = world_data.atlas_coord;
   capture_scene_surfels(float4x4::identity(), "Combined Indirect", true);

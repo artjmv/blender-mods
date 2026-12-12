@@ -420,8 +420,27 @@ static bool bake_material_draw(RenderEngine &engine,
 
   const bool shadow = channel == BAKE_MATERIAL_SHADOW;
   const bool lit = shadow || channel == BAKE_MATERIAL_COMBINED;
-  const bool direct = lit && (pass_filter & R_BAKE_PASS_FILTER_DIRECT);
-  const bool indirect = lit && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT);
+  const int exclude = shadow ? RE_GetScene(engine.re)->eevee.bake_shadow_exclude : 0;
+  const bool world = !(exclude & EEVEE_SHADOW_BAKE_ENVIRONMENT);
+  const bool emission = !shadow || (pass_filter & R_BAKE_PASS_FILTER_EMIT);
+  int lobes = 0;
+  SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
+  SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_GLOSSY, BAKE_DIRECT_GLOSSY);
+  SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_TRANSM, BAKE_DIRECT_TRANSMISSION);
+  /* Each group follows the diffuse, glossy, transmission order of the shader closure mask. */
+  const int direct_lobes = lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_DIRECT);
+  const int indirect_lobes = lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_INDIRECT);
+  const int color_lobes = (!shadow || (pass_filter & R_BAKE_PASS_FILTER_COLOR)) ?
+                              lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_COLOR) :
+                              0;
+  const bool direct = lit && (pass_filter & R_BAKE_PASS_FILTER_DIRECT) && (!shadow || direct_lobes);
+  const bool indirect = lit && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT) &&
+                        (!shadow || indirect_lobes);
+  if (shadow && !direct && !indirect) {
+    BKE_report(engine.reports, RPT_ERROR, "Shadow requires an enabled lighting contribution");
+    draw_ctx.release_data();
+    return false;
+  }
   draw::Texture irradiance_tx("Bake irradiance");
   std::unique_ptr<Instance> lighting;
   if (direct || indirect) {
@@ -475,7 +494,7 @@ static bool bake_material_draw(RenderEngine &engine,
         Array<float4> irradiance(layers * int64_t(image.width) * image.height, float4(0.0f));
         lighting->uniform_data.push_update();
         const bool ok = lighting->volume_probes.bake.texture_bake_indirect(
-            positions, normals, indices, shadow, irradiance);
+            positions, normals, indices, shadow, world, emission, irradiance);
         GPU_framebuffer_bind(target);
         GPU_framebuffer_viewport_set(target, 0, 0, extent.x, extent.y);
         if (!ok) {
@@ -502,14 +521,11 @@ static bool bake_material_draw(RenderEngine &engine,
     irradiance_tx.ensure_2d_array(gpu::TextureFormat::SFLOAT_32_32_32_32, int2(1), 3);
     irradiance_tx.clear(float4(0.0f));
   }
-  int contributions = 0;
-  SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_COLOR, BAKE_SHADOW_ALBEDO);
+  int contributions = direct_lobes | (indirect_lobes << BAKE_INDIRECT_SHIFT) |
+                      (color_lobes << BAKE_COLOR_SHIFT);
+  SET_FLAG_FROM_TEST(contributions, world, BAKE_WORLD_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_INDIRECT_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, direct, BAKE_DIRECT_LIGHTING);
-  SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
-  SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_GLOSSY, BAKE_DIRECT_GLOSSY);
-  SET_FLAG_FROM_TEST(
-      contributions, pass_filter & R_BAKE_PASS_FILTER_TRANSM, BAKE_DIRECT_TRANSMISSION);
   SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_EMIT, BAKE_COMBINED_EMISSION);
 
   const int material_count = BKE_id_material_used_with_fallback_eval(mesh.id);

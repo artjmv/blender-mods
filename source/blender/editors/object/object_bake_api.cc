@@ -2166,7 +2166,8 @@ static void bake_set_props(wmOperator *op, Scene *scene)
     {
       constexpr int shadow_filter = R_BAKE_PASS_FILTER_DIRECT | R_BAKE_PASS_FILTER_INDIRECT |
                                     R_BAKE_PASS_FILTER_COLOR | R_BAKE_PASS_FILTER_DIFFUSE |
-                                    R_BAKE_PASS_FILTER_GLOSSY | R_BAKE_PASS_FILTER_TRANSM;
+                                    R_BAKE_PASS_FILTER_GLOSSY | R_BAKE_PASS_FILTER_TRANSM |
+                                    R_BAKE_PASS_FILTER_EMIT;
       RNA_property_enum_set(op->ptr, prop, shadow_filter & ~scene->eevee.bake_shadow_exclude);
     }
     else {

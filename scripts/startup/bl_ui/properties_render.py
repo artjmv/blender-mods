@@ -1002,14 +1002,28 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
         settings = context.scene.render.bake
         eevee = context.scene.eevee
         if eevee.bake_type == 'SHADOW':
-            col = layout.column(heading="Lighting", align=True)
-            col.prop(eevee, "use_shadow_bake_direct")
-            col.prop(eevee, "use_shadow_bake_indirect")
-            col = layout.column(heading="Contributions", align=True)
-            col.prop(eevee, "use_shadow_bake_albedo")
-            col.prop(eevee, "use_shadow_bake_diffuse")
-            col.prop(eevee, "use_shadow_bake_glossy")
-            col.prop(eevee, "use_shadow_bake_transmission")
+            layout.use_property_split = False
+            layout.prop(eevee, "use_shadow_bake_direct")
+            header, body = layout.panel("EEVEE_shadow_indirect", default_closed=False)
+            header.prop(eevee, "use_shadow_bake_indirect")
+            if body:
+                col = body.column(align=True)
+                col.active = eevee.use_shadow_bake_indirect
+                col.prop(eevee, "use_shadow_bake_environment")
+                col.prop(eevee, "use_shadow_bake_emission")
+
+            layout.prop(eevee, "use_shadow_bake_albedo", text="Color (Albedo)")
+            for component in ("diffuse", "glossy", "transmission"):
+                prop = "use_shadow_bake_" + component
+                header, body = layout.panel("EEVEE_shadow_" + component, default_closed=True)
+                header.prop(eevee, prop)
+                if body:
+                    col = body.column(align=True)
+                    col.active = getattr(eevee, prop)
+                    for channel, master in (("direct", "direct"), ("indirect", "indirect"), ("color", "albedo")):
+                        row = col.row()
+                        row.active = getattr(eevee, "use_shadow_bake_" + master)
+                        row.prop(eevee, prop + "_" + channel)
             return
 
         if eevee.bake_type == 'NORMAL':

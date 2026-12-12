@@ -83,7 +83,8 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
     case BAKE_MATERIAL_SHADOW:
     case BAKE_MATERIAL_COMBINED: {
       const bool shadow = bake.bake_channel == BAKE_MATERIAL_SHADOW;
-      const bool albedo = !shadow || (bake.bake_contributions & BAKE_SHADOW_ALBEDO) != 0;
+      const int colors = bake.bake_contributions >> BAKE_COLOR_SHIFT;
+      const int indirect = bake.bake_contributions >> BAKE_INDIRECT_SHIFT;
       float3 reference = float3(0.0f);
       if (pipe.is_bake_direct) [[static_branch]] {
         const int contributions = bake.bake_contributions;
@@ -103,7 +104,9 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
             for (uint i = 0u; i < 3; i++) [[unroll]] {
               if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
                 ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
-                if ((contributions & bake_contribution(cl)) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
+                int lobe = bake_contribution(cl);
+                if ((contributions & lobe) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
+                  bool albedo = (colors & lobe) != 0;
                   float3 weight = (albedo ? cl.color : float3(1.0f)) / float(samples);
                   value += weight * ctx.stack.cl[i].light_shadowed;
                   if (shadow) {
@@ -118,9 +121,9 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
           if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
             ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
             int contribution = bake_contribution(cl);
-            if ((contributions & contribution) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
+            if ((indirect & contribution) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
               if ((contributions & BAKE_INDIRECT_LIGHTING) != 0 &&
-                  contribution != BAKE_DIRECT_DIFFUSE)
+                  (contributions & BAKE_WORLD_LIGHTING) != 0 && contribution != BAKE_DIRECT_DIFFUSE)
               {
                 /* Match the forward shader's dominant reflection or refraction direction. */
                 LightProbeRay ray = bxdf_lightprobe_ray(
@@ -136,6 +139,7 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
                 float total = texelFetch(bake.bake_irradiance_tx, int3(pixel, 2), 0).w;
                 float visibility = (total > 0.0f) ? saturate(open / total) : 1.0f;
                 float3 world = kg.bake_spheres.sample_probe(ray.dominant_direction, lod, area).rgb;
+                bool albedo = (colors & contribution) != 0;
                 float3 reflected = (albedo ? cl.color : float3(1.0f)) * world;
                 value += reflected * visibility;
                 if (shadow) {
@@ -152,7 +156,7 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
         }
       }
       if ((bake.bake_contributions & BAKE_INDIRECT_LIGHTING) != 0 &&
-          (bake.bake_contributions & BAKE_DIRECT_DIFFUSE) != 0)
+          (indirect & BAKE_DIRECT_DIFFUSE) != 0)
       {
         int2 pixel = int2(frag_co.xy) / bake.bake_sample_scale;
         const float3 N = dot(sd.bake_normal, sd.bake_normal) > 0.0f ? normalize(sd.bake_normal) :
@@ -168,6 +172,7 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
           }
         }
         if (reduce_max(sd.bake_diffuse) > 0.0f) {
+          bool albedo = (colors & BAKE_DIRECT_DIFFUSE) != 0;
           float3 weight = albedo ? float3(sd.bake_diffuse) : float3(1.0f);
           value += weight * incoming;
           reference += weight * unobstructed;

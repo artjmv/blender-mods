@@ -164,6 +164,8 @@ class IrradianceBake {
                              Span<float3> normals,
                              Span<int> indices,
                              bool shadow_reference,
+                             bool world,
+                             bool emission,
                              MutableSpan<float4> irradiance);
 
   void sync();

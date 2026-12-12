@@ -151,7 +151,9 @@ void ray_main([[resource_table]] SurfelRay &srt,
     srt.incident_buf[surfel_index * 3 + 1].w += back_open ? weight : 0.0f;
     srt.incident_buf[surfel_index * 3 + 2].w += weight;
 
-    if (surfels.capture_info_buf.capture_shadow_reference) {
+    if (surfels.capture_info_buf.capture_shadow_reference &&
+        surfels.capture_info_buf.capture_world_indirect)
+    {
       /* Use the same directions for the unobstructed world and the scene to cancel noise. */
       float3 L = (facing > 0.0f) ? sky_L : -sky_L;
       SphereProbeUvArea area = surfels.capture_info_buf.world_atlas_coord;
