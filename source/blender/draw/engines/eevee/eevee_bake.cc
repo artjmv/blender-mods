@@ -51,6 +51,7 @@
 #include "DEG_depsgraph_query.hh"
 
 #include "GPU_batch.hh"
+#include "GPU_capabilities.hh"
 #include "GPU_framebuffer.hh"
 #include "GPU_material.hh"
 #include "GPU_matrix.hh"
@@ -269,10 +270,10 @@ static void bake_shadow_coverage(Instance &inst,
                                  const Span<int> indices,
                                  const int scale,
                                  MutableSpan<float3> positions,
-                                 MutableSpan<uint16_t> coverage)
+                                 MutableSpan<uint64_t> coverage)
 {
-  static_assert(BAKE_AA_SAMPLES_MAX * BAKE_AA_SAMPLES_MAX <= 16);
-  const uint full = (1u << (scale * scale)) - 1u;
+  static_assert(BAKE_AA_SAMPLES_MAX * BAKE_AA_SAMPLES_MAX <= 64);
+  const uint64_t full = UINT64_MAX >> (64 - scale * scale);
   const Span<int3> triangles = mesh.corner_tris();
   const Span<int> corners = mesh.corner_verts();
   const Span<float3> vertices = mesh.vert_positions();
@@ -339,7 +340,7 @@ static void bake_shadow_coverage(Instance &inst,
                               bvh.tree, center, &nearest, bvh.nearest_callback, &bvh) == -1)
         {
           if (inside(center)) {
-            coverage[index] = uint16_t(full);
+            coverage[index] = full;
           }
           continue;
         }
@@ -347,7 +348,7 @@ static void bake_shadow_coverage(Instance &inst,
           for (const int x : IndexRange(scale)) {
             const float2 offset = (float2(x, y) + 0.5f) / float(scale) - 0.5f;
             if (inside(center + local_dx * offset.x + local_dy * offset.y)) {
-              coverage[index] |= uint16_t(1u << (y * scale + x));
+              coverage[index] |= uint64_t(1) << (y * scale + x);
             }
           }
         }
@@ -359,7 +360,7 @@ static void bake_shadow_coverage(Instance &inst,
   /* Gather indirect light on the exposed side of partially covered texels. */
   threading::parallel_for(indices.index_range(), 512, [&](IndexRange range) {
     for (const int i : range) {
-      const uint mask = coverage[indices[i]];
+      const uint64_t mask = coverage[indices[i]];
       if (mask == 0 || mask == full) {
         continue;
       }
@@ -370,7 +371,7 @@ static void bake_shadow_coverage(Instance &inst,
       float2 offset(0.0f);
       int count = 0;
       for (const int j : IndexRange(scale * scale)) {
-        if (!(mask & (1u << j))) {
+        if (!(mask & (uint64_t(1) << j))) {
           offset += (float2(j % scale, j / scale) + 0.5f) / float(scale) - 0.5f;
           count++;
         }
@@ -390,7 +391,7 @@ static bool bake_material_draw(RenderEngine &engine,
                               const int2 extent,
                               const int channel,
                               const int pass_filter,
-                              MutableSpan<uint16_t> coverage)
+                              MutableSpan<uint64_t> coverage)
 {
   Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(object);
   if (mesh.active_uv_map_name().is_empty()) {
@@ -696,6 +697,16 @@ void bake_from_object(RenderEngine *engine,
   /* The GPU context is not guaranteed to be active on the thread running the bake. */
   DRW_render_context_enable(engine->re);
 
+  if (width > GPU_max_texture_size() / aa_samples || height > GPU_max_texture_size() / aa_samples ||
+      !GPU_is_safe_texture_size(width * aa_samples, height * aa_samples))
+  {
+    BKE_report(engine->reports,
+               RPT_ERROR,
+               "EEVEE bake: supersampled image exceeds GPU limits, reduce anti-aliasing or resolution");
+    DRW_render_context_disable(engine->re);
+    return;
+  }
+
   gpu::Shader *shader = nullptr;
   gpu::UniformBuf *ubo = nullptr;
   gpu::Batch *batch = nullptr;
@@ -767,7 +778,7 @@ void bake_from_object(RenderEngine *engine,
   GPU_matrix_identity_set();
 
   GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
-  Array<uint16_t> coverage(channel == BAKE_MATERIAL_SHADOW ? int64_t(width) * height : 0, 0);
+  Array<uint64_t> coverage(channel == BAKE_MATERIAL_SHADOW ? int64_t(width) * height : 0, 0);
   if (material_pass) {
     if (!bake_material_draw(*engine,
                             *object,
@@ -797,24 +808,34 @@ void bake_from_object(RenderEngine *engine,
   GPU_finish();
   GPU_offscreen_unbind(offscreen, false);
 
-  /* Resolve the super-sampled result down to the bake resolution. */
-  Array<float> readback(tex_width * tex_height * 4, 0.0f);
-  GPU_offscreen_read_color(offscreen, GPU_DATA_FLOAT, readback.data());
-
-  {
+  /* Read complete sample rows in strips. A single 64x readback of a 2K bake would require
+   * another 4 GiB of host memory in addition to the render target. */
+  constexpr int64_t readback_budget = 64 * 1024 * 1024;
+  const int64_t row_bytes = int64_t(tex_width) * aa_samples * sizeof(float4);
+  const int rows = std::clamp(int(readback_budget / row_bytes), 1, height);
+  Array<float> readback(int64_t(tex_width) * aa_samples * rows * 4);
+  for (int start = 0; start < height; start += rows) {
+    const int count = std::min(rows, height - start);
+    GPU_offscreen_read_color_region(offscreen,
+                                    GPU_DATA_FLOAT,
+                                    0,
+                                    start * aa_samples,
+                                    tex_width,
+                                    count * aa_samples,
+                                    readback.data());
     const float *pixels = readback.data();
     const int channels_num = targets->channels_num;
     const float sample_scale = 1.0f / float(aa_samples * aa_samples);
 
-    threading::parallel_for(IndexRange(height), 8, [&](const IndexRange y_range) {
+    threading::parallel_for(IndexRange(start, count), 8, [&](const IndexRange y_range) {
       for (const int y : y_range) {
         for (const int x : IndexRange(width)) {
           float4 accumulated = float4(0.0f);
           for (const int sy : IndexRange(aa_samples)) {
-            const int py = y * aa_samples + sy;
+            const int py = (y - start) * aa_samples + sy;
             for (const int sx : IndexRange(aa_samples)) {
               if (!coverage.is_empty() &&
-                  (coverage[y * width + x] & (1u << (sy * aa_samples + sx))))
+                  (coverage[y * width + x] & (uint64_t(1) << (sy * aa_samples + sx))))
               {
                 continue;
               }

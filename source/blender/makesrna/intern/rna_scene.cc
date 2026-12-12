@@ -8586,6 +8586,16 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   StructRNA *srna;
   PropertyRNA *prop;
 
+  /* Store the grid width so existing files and scripts keep their sampling density. */
+  static const EnumPropertyItem eevee_bake_antialiasing_items[] = {
+      {1, "NONE", 0, "None", "One sample per pixel"},
+      {2, "SSAA_4X", 0, "Supersampling 4x", "2 by 2 samples per pixel"},
+      {3, "SSAA_9X", 0, "Supersampling 9x", "3 by 3 samples per pixel"},
+      {4, "SSAA_16X", 0, "Supersampling 16x", "4 by 4 samples per pixel"},
+      {8, "SSAA_64X", 0, "Supersampling 64x", "8 by 8 samples per pixel, requires more GPU memory"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
   static const EnumPropertyItem eevee_bake_type_items[] = {
       {EEVEE_BAKE_COMBINED,
        "COMBINED",
@@ -8800,9 +8810,15 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Transmission", "Include light transmitted through the surface");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "bake_antialiasing", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "bake_aa_samples");
+  RNA_def_property_enum_items(prop, eevee_bake_antialiasing_items);
+  RNA_def_property_ui_text(prop, "Anti-Aliasing", "Number of UV samples averaged per baked pixel");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "bake_aa_samples", PROP_INT, PROP_NONE);
   RNA_def_property_int_sdna(prop, nullptr, "bake_aa_samples");
-  RNA_def_property_range(prop, 1, 4);
+  RNA_def_property_range(prop, 1, 8);
   RNA_def_property_ui_text(prop,
                            "Anti-Aliasing Samples",
                            "Super-sampling factor per axis: the mesh is rasterized in UV space "

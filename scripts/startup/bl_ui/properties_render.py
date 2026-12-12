@@ -1074,7 +1074,7 @@ class RENDER_PT_eevee_bake_output(RenderButtonsPanel, Panel):
         col = layout.column()
         col.prop(cbk, "margin")
         col.prop(cbk, "margin_type")
-        col.prop(eevee, "bake_aa_samples")
+        col.prop(eevee, "bake_antialiasing")
 
 
 # TODO(falk): To rename for 5.0
