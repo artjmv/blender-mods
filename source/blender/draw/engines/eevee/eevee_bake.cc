@@ -14,8 +14,8 @@
  * Rasterizing in UV space has two advantages over evaluating the data per pixel on the CPU:
  * - It is done by the GPU, so super-sampling for anti-aliasing is almost free: the target is
  *   rendered at `eevee_aa_samples` times the bake resolution and box filtered down on resolve.
- * - It reuses the regular GPU pipeline, so later passes (material albedo, lighting, AO) only need
- *   fragment shader variants and no change to the C++ side.
+ * - It reuses the regular EEVEE mesh material pipeline to evaluate surface normals while
+ *   keeping shading coordinates in their original spaces.
  *
  * The result is written in the layout every other engine uses:
  * `result[(image.offset + y * width + x) * channels_num + c]`, with the bottom row of the image at
@@ -36,15 +36,18 @@
 #include "BLI_string_ref.hh"
 #include "BLI_system.hh"
 #include "BLI_task.hh"
+#include "BLI_task_c.hh"
 #include "BLI_vector.hh"
 
 #include "BKE_attribute.hh"
+#include "BKE_material.hh"
 #include "BKE_mesh.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
 
 #include "GPU_batch.hh"
 #include "GPU_framebuffer.hh"
+#include "GPU_material.hh"
 #include "GPU_matrix.hh"
 #include "GPU_shader.hh"
 #include "GPU_state.hh"
@@ -53,6 +56,11 @@
 #include "GPU_vertex_buffer.hh"
 
 #include "DRW_engine.hh"
+#include "DRW_render.hh"
+#include "draw_cache.hh"
+#include "draw_cache_impl.hh"
+#include "draw_manager.hh"
+#include "draw_pass.hh"
 
 #include "RE_bake.h"
 #include "RE_engine.h"
@@ -60,13 +68,14 @@
 
 #include "eevee_bake.hh"
 #include "eevee_bake_shared.hh"
+#include "eevee_instance.hh"
+#include "eevee_shader.hh"
 
 namespace blender::eevee {
 
 /** Vertex layout shared with `eevee_bake.bsl.hh`. */
 struct BakeVert {
   float pos[3];
-  float nor[3];
   float uv[2];
 };
 
@@ -78,8 +87,6 @@ struct BakeVert {
 static int bake_shader_pass_get(const eScenePassType pass_type)
 {
   switch (pass_type) {
-    case SCE_PASS_NORMAL:
-      return BAKE_PASS_NORMAL;
     case SCE_PASS_POSITION:
       return BAKE_PASS_POSITION;
     case SCE_PASS_UV:
@@ -143,7 +150,7 @@ static bool bake_verts_build(const Mesh &mesh,
   const VArraySpan<int> material_indices = *attributes.lookup<int>("material_index",
                                                                    bke::AttrDomain::Face);
 
-  const int tris_num = poly_to_tri_count(mesh.faces_num, mesh.corners_num);
+  const int tris_num = math::poly_to_tri_count(mesh.faces_num, mesh.corners_num);
   if (tris_num == 0) {
     return true;
   }
@@ -155,14 +162,13 @@ static bool bake_verts_build(const Mesh &mesh,
   const Span<int> tri_faces = mesh.corner_tri_faces();
   const Span<float3> vert_positions = mesh.vert_positions();
   const Span<int> corner_verts = mesh.corner_verts();
-  const Span<float3> corner_normals = mesh.corner_normals();
 
   const float2 uv_min = float2(image.uv_offset[0], image.uv_offset[1]);
   const float2 uv_max = uv_min + float2(1.0f);
 
   const int materials_num = targets.materials_num;
 
-  auto face_image_get = [&](const int face_index) -> const Image * {
+  auto face_image_get = [&](const int face_index) -> const blender::Image * {
     if (materials_num == 0 || targets.material_to_image == nullptr) {
       return image.image;
     }
@@ -197,17 +203,111 @@ static bool bake_verts_build(const Mesh &mesh,
     for (int a = 0; a < 3; a++) {
       const int corner = tri[a];
       const float3 &pos = vert_positions[corner_verts[corner]];
-      const float3 &nor = corner_normals[corner];
       const float2 &uv = uv_map[corner];
 
       BakeVert vert = {};
       copy_v3_v3(vert.pos, pos);
-      copy_v3_v3(vert.nor, nor);
       copy_v2_v2(vert.uv, uv);
       verts.append(vert);
     }
   }
 
+  return true;
+}
+
+/** Draw mesh surface materials in the active UV map instead of camera space. */
+static bool bake_material_normals(RenderEngine &engine,
+                                  Object &object,
+                                  const BakeTargets &targets,
+                                  const BakeImage &image,
+                                  const int2 extent)
+{
+  Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(object);
+  if (mesh.active_uv_map_name().is_empty()) {
+    BKE_report(engine.reports, RPT_ERROR, "EEVEE bake: the mesh has no active UV map");
+    return false;
+  }
+
+  DRWContext draw_ctx(DRWContext::CUSTOM, engine.depsgraph, extent);
+  draw_ctx.acquire_data();
+
+  const int material_count = BKE_id_material_used_with_fallback_eval(mesh.id);
+  Array<const GPUMaterial *> materials(material_count, nullptr);
+  blender::Material *default_material = BKE_material_default_surface();
+  ShaderModule &shaders = *ShaderModule::module_get();
+  for (const int slot : materials.index_range()) {
+    if (targets.material_to_image && targets.materials_num > 0 &&
+        targets.material_to_image[std::min(slot, targets.materials_num - 1)] != image.image)
+    {
+      continue;
+    }
+    blender::Material *material = BKE_object_material_get_eval(&object, slot + 1);
+    if (material == nullptr || material->nodetree == nullptr) {
+      material = default_material;
+    }
+    GPUMaterial *gpumat = shaders.material_shader_get(material,
+                                                       material->nodetree,
+                                                       MAT_PIPE_BAKE_NORMAL,
+                                                       MAT_GEOM_MESH,
+                                                       false,
+                                                       nullptr);
+    if (GPU_material_status(gpumat) != GPU_MAT_SUCCESS) {
+      BKE_reportf(engine.reports,
+                  RPT_ERROR,
+                  "EEVEE bake: could not compile material \"%s\"",
+                  material->id.name + 2);
+      draw_ctx.release_data();
+      return false;
+    }
+    materials[slot] = gpumat;
+  }
+
+  {
+    draw::Manager manager;
+    manager.begin_sync();
+    const draw::ResourceHandleRange handle = manager.resource_handle(draw::ObjectRef(&object));
+    draw::View view("Bake normals");
+    view.sync(float4x4::identity(), float4x4::identity());
+
+    UniformDataModule uniforms;
+    uniforms.pipeline.ray_type = RAY_TYPE_CAMERA;
+    uniforms.push_update();
+    SamplingDataBuf sampling("Bake sampling");
+    static_cast<SamplingData &>(sampling) = {};
+    sampling.push_update();
+    UtilityTexture utility;
+
+    DRW_mesh_batch_cache_validate(mesh);
+    /* The texpaint request ensures the active UV layer is available even when the material
+     * itself does not read that layer. */
+    DRW_cache_mesh_surface_texpaint_get(&object);
+    const Span<draw::Batch *> batches = DRW_cache_object_surface_material_get(&object, materials);
+    TaskGraph *tasks = BLI_task_graph_create();
+    DRW_mesh_batch_cache_create_requested(
+        *tasks, object, mesh, *RE_GetScene(engine.re), false, false);
+    BLI_task_graph_work_and_wait(tasks);
+    BLI_task_graph_free(tasks);
+
+    draw::PassSimple pass("Bake material normals");
+    pass.init();
+    pass.state_set(DRW_STATE_WRITE_COLOR);
+    pass.bind_resources(uniforms);
+    pass.bind_ssbo(SAMPLING_BUF_SLOT, &sampling);
+    pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, utility);
+    for (const int slot : materials.index_range()) {
+      if (materials[slot] == nullptr || batches[slot] == nullptr) {
+        continue;
+      }
+      GPUMaterial *gpumat = const_cast<GPUMaterial *>(materials[slot]);
+      manager.register_layer_attributes(gpumat);
+      pass.material_set(manager, gpumat);
+      pass.push_constant("bake_uv_offset", float2(image.uv_offset[0], image.uv_offset[1]));
+      pass.draw(batches[slot], handle);
+    }
+    manager.end_sync();
+    manager.submit(pass, view);
+  }
+  draw_ctx.release_data();
   return true;
 }
 
@@ -226,8 +326,9 @@ void bake_from_object(RenderEngine *engine,
   }
 
   const eScenePassType scene_pass = eScenePassType(pass_type);
+  const bool material_normal = scene_pass == SCE_PASS_NORMAL;
   const int shader_pass = bake_shader_pass_get(scene_pass);
-  if (shader_pass == -1) {
+  if (!material_normal && shader_pass == -1) {
     BKE_reportf(engine->reports,
                 RPT_ERROR,
                 "EEVEE bake: the \"%s\" pass is not supported yet",
@@ -260,7 +361,7 @@ void bake_from_object(RenderEngine *engine,
   const BakeImage &image = targets->images[engine->bake.image_id];
 
   Vector<BakeVert> verts;
-  if (!bake_verts_build(*mesh, *targets, image, verts)) {
+  if (!material_normal && !bake_verts_build(*mesh, *targets, image, verts)) {
     BKE_reportf(engine->reports,
                 RPT_ERROR,
                 "EEVEE bake: object \"%s\" has no UV map to bake to",
@@ -269,7 +370,7 @@ void bake_from_object(RenderEngine *engine,
   }
 
   /* Nothing to bake into this image, it is already cleared. */
-  if (verts.is_empty()) {
+  if (!material_normal && verts.is_empty()) {
     return;
   }
 
@@ -289,33 +390,37 @@ void bake_from_object(RenderEngine *engine,
   /* The GPU context is not guaranteed to be active on the thread running the bake. */
   DRW_render_context_enable(engine->re);
 
-  gpu::Shader *shader = GPU_shader_create_from_info_name("eevee_bake_data");
-  if (shader == nullptr) {
-    BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the bake shader");
-    DRW_render_context_disable(engine->re);
-    return;
+  gpu::Shader *shader = nullptr;
+  gpu::UniformBuf *ubo = nullptr;
+  gpu::Batch *batch = nullptr;
+  if (!material_normal) {
+    shader = GPU_shader_create_from_info_name("eevee_bake_data");
+    if (shader == nullptr) {
+      BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the bake shader");
+      DRW_render_context_disable(engine->re);
+      return;
+    }
+
+    BakeUniform bake_uni = {};
+    bake_uni.model_matrix = float4x4(object->object_to_world());
+    bake_uni.uv_offset = float2(image.uv_offset[0], image.uv_offset[1]);
+    bake_uni.pass_type = shader_pass;
+
+    ubo = GPU_uniformbuf_create_ex(
+        sizeof(BakeUniform), &bake_uni, "eevee_bake_uniform");
+
+    GPUVertFormat format = {0};
+    GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+    GPU_vertformat_attr_add(&format, "uv", gpu::VertAttrType::SFLOAT_32_32);
+    gpu::VertBuf *vbo = GPU_vertbuf_create_with_format(format);
+    GPU_vertbuf_data_alloc(*vbo, uint(verts.size()));
+    for (const int i : verts.index_range()) {
+      GPU_vertbuf_vert_set(vbo, i, &verts[i]);
+    }
+    GPU_vertbuf_use(vbo);
+    batch = GPU_batch_create_ex(GPU_PRIM_TRIS, vbo, nullptr, GPU_BATCH_OWNS_VBO);
+
   }
-
-  BakeUniform bake_uni = {};
-  bake_uni.model_matrix = float4x4(object->object_to_world());
-  bake_uni.normal_matrix = math::transpose(math::invert(bake_uni.model_matrix));
-  bake_uni.uv_offset = float2(image.uv_offset[0], image.uv_offset[1]);
-  bake_uni.pass_type = shader_pass;
-
-  gpu::UniformBuf *ubo = GPU_uniformbuf_create_ex(
-      sizeof(BakeUniform), &bake_uni, "eevee_bake_uniform");
-
-  GPUVertFormat format = {0};
-  GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-  GPU_vertformat_attr_add(&format, "nor", gpu::VertAttrType::SFLOAT_32_32_32);
-  GPU_vertformat_attr_add(&format, "uv", gpu::VertAttrType::SFLOAT_32_32);
-  gpu::VertBuf *vbo = GPU_vertbuf_create_with_format(format);
-  GPU_vertbuf_data_alloc(*vbo, uint(verts.size()));
-  for (const int i : verts.index_range()) {
-    GPU_vertbuf_vert_set(vbo, i, &verts[i]);
-  }
-  GPU_vertbuf_use(vbo);
-  gpu::Batch *batch = GPU_batch_create_ex(GPU_PRIM_TRIS, vbo, nullptr, GPU_BATCH_OWNS_VBO);
 
   /* Render target, at the super-sampled resolution. */
   const int tex_width = width * aa_samples;
@@ -331,9 +436,11 @@ void bake_from_object(RenderEngine *engine,
                                                  err_out);
   if (offscreen == nullptr) {
     BKE_reportf(engine->reports, RPT_ERROR, "EEVEE bake: %s", err_out);
-    GPU_batch_discard(batch);
-    GPU_uniformbuf_free(ubo);
-    GPU_shader_free(shader);
+    if (batch) {
+      GPU_batch_discard(batch);
+      GPU_uniformbuf_free(ubo);
+      GPU_shader_free(shader);
+    }
     DRW_render_context_disable(engine->re);
     return;
   }
@@ -353,14 +460,25 @@ void bake_from_object(RenderEngine *engine,
   GPU_color_mask(true, true, true, true);
   GPU_matrix_identity_set();
 
-  GPU_batch_set_shader(batch, shader);
-  /* The uniform block location is resolved through the shader interface, as the slot number and
-   * the actual binding location are not guaranteed to match on every backend. */
-  const int ubo_binding = GPU_shader_get_ubo_binding(shader, "bake_uni");
-  if (ubo_binding >= 0) {
-    GPU_uniformbuf_bind(ubo, ubo_binding);
+  GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
+  if (material_normal) {
+    if (!bake_material_normals(*engine, *object, *targets, image, int2(tex_width, tex_height))) {
+      GPU_offscreen_unbind(offscreen, false);
+      GPU_offscreen_free(offscreen);
+      DRW_render_context_disable(engine->re);
+      return;
+    }
   }
-  GPU_batch_draw(batch);
+  else {
+    GPU_batch_set_shader(batch, shader);
+    /* The uniform block location is resolved through the shader interface, as the slot number and
+     * the actual binding location are not guaranteed to match on every backend. */
+    const int ubo_binding = GPU_shader_get_ubo_binding(shader, "bake_uni");
+    if (ubo_binding >= 0) {
+      GPU_uniformbuf_bind(ubo, ubo_binding);
+    }
+    GPU_batch_draw(batch);
+  }
   GPU_finish();
   GPU_offscreen_unbind(offscreen, false);
 
@@ -387,6 +505,10 @@ void bake_from_object(RenderEngine *engine,
             }
           }
           accumulated *= sample_scale;
+          if (material_normal && accumulated.w > 0.0f) {
+            const float3 normal = math::normalize(float3(accumulated.x, accumulated.y, accumulated.z));
+            accumulated = float4(normal, 1.0f);
+          }
 
           float *dst = result +
                        (image.offset + size_t(y) * size_t(width) + size_t(x)) * channels_num;
@@ -403,9 +525,11 @@ void bake_from_object(RenderEngine *engine,
   }
 
   GPU_offscreen_free(offscreen);
-  GPU_batch_discard(batch);
-  GPU_uniformbuf_free(ubo);
-  GPU_shader_free(shader);
+  if (batch) {
+    GPU_batch_discard(batch);
+    GPU_uniformbuf_free(ubo);
+    GPU_shader_free(shader);
+  }
 
   DRW_render_context_disable(engine->re);
 }

@@ -61,6 +61,8 @@ struct ShadingData {
   packed_float3 P;
   /** Surface Normal. Normalized, overridden by bump displacement. */
   packed_float3 N;
+  /** Weighted sum of BSDF normals before stochastic closure selection (texture bake only). */
+  packed_float3 bake_normal;
   /** Raw interpolated normal (non-normalized) data. */
   packed_float3 Ni;
   /** Geometric Normal. */
@@ -241,6 +243,9 @@ float scene_depth_get(KernelGlobals &kg, const ShadingData &sd)
 
 void closure_weights_reset(KernelGlobals &kg, ShadingData &sd, float closure_rand)
 {
+  if (kg.pipe.is_bake_normal) [[static_branch]] {
+    sd.bake_normal = float3(0.0f);
+  }
   sd.closure_bins[0].reset(closure_rand);
   if (kg.pipe.closure_bin_count > 1) [[static_branch]] {
     sd.closure_bins[1].reset(closure_rand);
@@ -288,6 +293,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse)
   if (kg.pipe.use_diffuse) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, diffuse);
+    if (kg.pipe.is_bake_normal) [[static_branch]] {
+      sd.bake_normal += cl.N * abs(average(cl.color));
+    }
     if (!kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1)
         [[static_branch]]
     {
@@ -307,6 +315,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureOrenNayar oren_n
   if (kg.pipe.use_diffuse) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, oren_nayar);
+    if (kg.pipe.is_bake_normal) [[static_branch]] {
+      sd.bake_normal += cl.N * abs(average(cl.color));
+    }
     cl.data.x = oren_nayar.roughness;
     if (!kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1)
         [[static_branch]]
@@ -327,6 +338,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSubsurface subsu
   if (kg.pipe.use_sss) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, subsurface);
+    if (kg.pipe.is_bake_normal) [[static_branch]] {
+      sd.bake_normal += cl.N * abs(average(cl.color));
+    }
     cl.data.rgb = subsurface.sss_radius;
     /* Transmission Closures are always in first bin. */
     closure_select(sd.closure_bins[0], cl);
@@ -339,6 +353,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureTranslucent tran
   if (kg.pipe.use_translucent) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, translucent);
+    if (kg.pipe.is_bake_normal) [[static_branch]] {
+      sd.bake_normal += cl.N * abs(average(cl.color));
+    }
     /* Transmission Closures are always in first bin. */
     closure_select(sd.closure_bins[0], cl);
   }
@@ -350,6 +367,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureReflection refle
   if (kg.pipe.use_reflection) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, reflection);
+    if (kg.pipe.is_bake_normal) [[static_branch]] {
+      sd.bake_normal += cl.N * abs(average(cl.color));
+    }
     cl.data.r = reflection.roughness;
     if (kg.pipe.use_clearcoat) [[static_branch]] {
       /* Alternate between two bins on a per closure basis.
@@ -407,6 +427,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureRefraction refra
   if (kg.pipe.use_refraction) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, refraction);
+    if (kg.pipe.is_bake_normal) [[static_branch]] {
+      sd.bake_normal += cl.N * abs(average(cl.color));
+    }
     cl.data.r = refraction.roughness;
     cl.data.g = refraction.ior;
     /* Transmission Closures are always in first bin. */
@@ -420,6 +443,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureThinRefraction r
   if (kg.pipe.use_refraction) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, refraction);
+    if (kg.pipe.is_bake_normal) [[static_branch]] {
+      sd.bake_normal += cl.N * abs(average(cl.color));
+    }
     cl.data.r = refraction.roughness;
     /* Transmission Closures are always in first bin. */
     closure_select(sd.closure_bins[0], cl);
@@ -526,6 +552,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSheen sheen)
   if (kg.pipe.use_diffuse) [[static_branch]] {
     ClosureUndetermined cl;
     closure_base_copy(cl, sheen);
+    if (kg.pipe.is_bake_normal) [[static_branch]] {
+      sd.bake_normal += cl.N * abs(average(cl.color));
+    }
     cl.data.x = sheen.roughness;
     if (!kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1)
         [[static_branch]]

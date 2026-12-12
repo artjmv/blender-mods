@@ -50,6 +50,8 @@ enum eMaterialPipeline {
 
   /* Pipeline for surfel capture. */
   MAT_PIPE_CAPTURE,
+  /* UV-space evaluation of mesh materials for texture baking. */
+  MAT_PIPE_BAKE_NORMAL,
 };
 
 /**

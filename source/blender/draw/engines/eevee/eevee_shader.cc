@@ -736,6 +736,7 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   const bool is_hybrid = pipeline_type == MAT_PIPE_DEFERRED &&
                          (use_shader_to_rgba || use_lighting_nodes);
 
+  info.compilation_constant(Type::bool_t, "is_bake_normal", pipeline_type == MAT_PIPE_BAKE_NORMAL);
   info.compilation_constant(Type::bool_t, "is_mesh", geometry_type == MAT_GEOM_MESH);
   info.compilation_constant(Type::bool_t, "is_curves", geometry_type == MAT_GEOM_CURVES);
   info.compilation_constant(Type::bool_t, "is_pointcloud", geometry_type == MAT_GEOM_POINTCLOUD);
@@ -857,6 +858,15 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
            * pipeline. */
           info.fragment_source("eevee_surf_volume.bsl.hh");
           info.fragment_function("eevee_surf_volume");
+          break;
+        case MAT_PIPE_BAKE_NORMAL:
+          pipeline_info_name = "eevee_surf_bake_normal_infos_";
+          info.name_ += "_bake_normal";
+          info.compilation_constant(Type::bool_t, "use_velocity", false);
+          info.compilation_constant(Type::bool_t, "use_lighting_nodes", false);
+          info.define("closure_to_rgba", "closure_to_rgba_bake_normal");
+          info.fragment_source("eevee_surf_bake_normal.bsl.hh");
+          info.fragment_function("eevee_surf_bake_normal");
           break;
         case MAT_PIPE_CAPTURE:
           pipeline_info_name = "eevee_surf_capture_infos_";
