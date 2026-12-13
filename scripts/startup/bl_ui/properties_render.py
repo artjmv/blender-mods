@@ -1006,30 +1006,33 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
         settings = context.scene.render.bake
         eevee = context.scene.eevee
         if eevee.bake_type == 'SHADOW':
-            layout.use_property_split = False
-            for lighting in ("direct", "indirect"):
-                prop = "use_shadow_bake_" + lighting
-                header, body = layout.panel("EEVEE_shadow_" + lighting, default_closed=False)
-                header.prop(eevee, prop)
-                if body:
-                    col = body.column(align=True)
-                    col.active = getattr(eevee, prop)
-                    col.prop(eevee, "use_shadow_bake_diffuse_" + lighting)
-                    col.prop(eevee, "use_shadow_bake_glossy_" + lighting)
-                    col.prop(eevee, "use_shadow_bake_transmission_" + lighting)
-                    if lighting == "indirect":
-                        col.separator()
-                        col.prop(eevee, "use_shadow_bake_environment")
-                        col.prop(eevee, "use_shadow_bake_emission")
+            col = layout.column(heading="Lighting", align=True)
+            col.prop(eevee, "use_shadow_bake_direct")
+            col.prop(eevee, "use_shadow_bake_indirect")
+            col.prop(eevee, "use_shadow_bake_albedo")
 
-            header, body = layout.panel("EEVEE_shadow_albedo", default_closed=True)
-            header.prop(eevee, "use_shadow_bake_albedo", text="Color (Albedo)")
-            if body:
-                col = body.column(align=True)
-                col.active = eevee.use_shadow_bake_albedo
-                col.prop(eevee, "use_shadow_bake_diffuse_color")
-                col.prop(eevee, "use_shadow_bake_glossy_color")
-                col.prop(eevee, "use_shadow_bake_transmission_color")
+            col = layout.column(heading="Direct", align=True)
+            col.active = eevee.use_shadow_bake_direct
+            col.prop(eevee, "use_shadow_bake_diffuse_direct")
+            col.prop(eevee, "use_shadow_bake_glossy_direct")
+            col.prop(eevee, "use_shadow_bake_transmission_direct")
+
+            col = layout.column(heading="Indirect", align=True)
+            col.active = eevee.use_shadow_bake_indirect
+            col.prop(eevee, "use_shadow_bake_diffuse_indirect")
+            col.prop(eevee, "use_shadow_bake_glossy_indirect")
+            col.prop(eevee, "use_shadow_bake_transmission_indirect")
+
+            col = layout.column(heading="Albedo", align=True)
+            col.active = eevee.use_shadow_bake_albedo
+            col.prop(eevee, "use_shadow_bake_diffuse_color")
+            col.prop(eevee, "use_shadow_bake_glossy_color")
+            col.prop(eevee, "use_shadow_bake_transmission_color")
+
+            col = layout.column(heading="Other", align=True)
+            col.active = eevee.use_shadow_bake_indirect
+            col.prop(eevee, "use_shadow_bake_emission")
+            col.prop(eevee, "use_shadow_bake_environment")
             return
 
         if eevee.bake_type == 'NORMAL':
