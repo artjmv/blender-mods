@@ -1014,34 +1014,53 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
             col.prop(settings, "use_pass_color")
             return
 
-        if eevee.bake_type == 'SHADOW':
+        if eevee.bake_type in {'COMBINED', 'SHADOW'}:
+            combined = eevee.bake_type == 'COMBINED'
+            prefix = "use_combined_bake_" if combined else "use_shadow_bake_"
+            direct = settings.use_pass_direct if combined else eevee.use_shadow_bake_direct
+            indirect = settings.use_pass_indirect if combined else eevee.use_shadow_bake_indirect
+            albedo = getattr(eevee, prefix + "albedo")
             col = layout.column(heading="Lighting", align=True)
-            col.prop(eevee, "use_shadow_bake_direct")
-            col.prop(eevee, "use_shadow_bake_indirect")
-            col.prop(eevee, "use_shadow_bake_albedo")
+            if combined:
+                col.prop(settings, "use_pass_direct")
+                col.prop(settings, "use_pass_indirect")
+            else:
+                col.prop(eevee, "use_shadow_bake_direct")
+                col.prop(eevee, "use_shadow_bake_indirect")
+            col.prop(eevee, prefix + "albedo")
 
-            col = layout.column(heading="Direct", align=True)
-            col.active = eevee.use_shadow_bake_direct
-            col.prop(eevee, "use_shadow_bake_diffuse_direct")
-            col.prop(eevee, "use_shadow_bake_glossy_direct")
-            col.prop(eevee, "use_shadow_bake_transmission_direct")
+            lobes = ("diffuse", "glossy", "transmission")
+            if combined:
+                col = layout.column(heading="Contributions", align=True)
+                for lobe in lobes:
+                    col.prop(settings, "use_pass_" + lobe)
+                col.prop(settings, "use_pass_emit")
 
-            col = layout.column(heading="Indirect", align=True)
-            col.active = eevee.use_shadow_bake_indirect
-            col.prop(eevee, "use_shadow_bake_diffuse_indirect")
-            col.prop(eevee, "use_shadow_bake_glossy_indirect")
-            col.prop(eevee, "use_shadow_bake_transmission_indirect")
-
-            col = layout.column(heading="Albedo", align=True)
-            col.active = eevee.use_shadow_bake_albedo
-            col.prop(eevee, "use_shadow_bake_diffuse_color")
-            col.prop(eevee, "use_shadow_bake_glossy_color")
-            col.prop(eevee, "use_shadow_bake_transmission_color")
+            for heading, suffix, active in (
+                    ("Direct", "_direct", direct),
+                    ("Indirect", "_indirect", indirect),
+                    ("Albedo", "_color", albedo and (direct or indirect)),
+            ):
+                col = layout.column(heading=heading, align=True)
+                col.active = active
+                for lobe in lobes:
+                    row = col.row(align=True)
+                    row.active = not combined or getattr(settings, "use_pass_" + lobe)
+                    row.prop(eevee, prefix + lobe + suffix)
 
             col = layout.column(heading="Other", align=True)
-            col.active = eevee.use_shadow_bake_indirect
-            col.prop(eevee, "use_shadow_bake_emission")
-            col.prop(eevee, "use_shadow_bake_environment")
+            col.active = direct or indirect
+            if combined:
+                col.prop(eevee, "use_combined_bake_lights")
+            col.prop(eevee, prefix + "emission")
+            col.prop(eevee, prefix + "environment")
+            if combined:
+                col = layout.column(heading="Shadows", align=True)
+                col.active = direct or indirect
+                row = col.row(align=True)
+                row.active = eevee.use_combined_bake_lights
+                row.prop(eevee, "use_combined_bake_light_shadows")
+                col.prop(eevee, "use_combined_bake_contact_shadows")
             return
 
         if eevee.bake_type == 'NORMAL':
@@ -1052,18 +1071,6 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
             sub.prop(settings, "normal_g", text="G", text_ctxt=i18n_contexts.color)
             sub.prop(settings, "normal_b", text="B", text_ctxt=i18n_contexts.color)
             return
-
-        col = layout.column(heading="Lighting", align=True)
-        col.prop(settings, "use_pass_direct")
-        col.prop(settings, "use_pass_indirect")
-
-        col = layout.column(heading="Contributions", align=True)
-        col.prop(settings, "use_pass_diffuse")
-        sub = col.column(align=True)
-        sub.active = settings.use_pass_direct or settings.use_pass_indirect
-        sub.prop(settings, "use_pass_glossy")
-        sub.prop(settings, "use_pass_transmission")
-        col.prop(settings, "use_pass_emit")
 
 
 class RENDER_PT_eevee_bake_selected_to_active(RenderButtonsPanel, Panel):

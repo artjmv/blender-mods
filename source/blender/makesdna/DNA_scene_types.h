@@ -2711,18 +2711,21 @@ enum FastGI_Method : char {
   FAST_GI_AO_ONLY = 1,
 };
 
-/** Additional exclusions in #SceneEEVEE::bake_shadow_exclude, above #eBakePassFilter. */
-enum eEEVEEShadowBakeFilter : int {
-  EEVEE_SHADOW_BAKE_ENVIRONMENT = 1 << 9,
-  EEVEE_SHADOW_BAKE_DIFFUSE_DIRECT = 1 << 10,
-  EEVEE_SHADOW_BAKE_GLOSSY_DIRECT = 1 << 11,
-  EEVEE_SHADOW_BAKE_TRANSMISSION_DIRECT = 1 << 12,
-  EEVEE_SHADOW_BAKE_DIFFUSE_INDIRECT = 1 << 13,
-  EEVEE_SHADOW_BAKE_GLOSSY_INDIRECT = 1 << 14,
-  EEVEE_SHADOW_BAKE_TRANSMISSION_INDIRECT = 1 << 15,
-  EEVEE_SHADOW_BAKE_DIFFUSE_COLOR = 1 << 16,
-  EEVEE_SHADOW_BAKE_GLOSSY_COLOR = 1 << 17,
-  EEVEE_SHADOW_BAKE_TRANSMISSION_COLOR = 1 << 18,
+/** Additional exclusions for Combined and Shadow, above #eBakePassFilter. */
+enum eEEVEEBakeFilter : int {
+  EEVEE_BAKE_EXCLUDE_ENVIRONMENT = 1 << 9,
+  EEVEE_BAKE_EXCLUDE_DIFFUSE_DIRECT = 1 << 10,
+  EEVEE_BAKE_EXCLUDE_GLOSSY_DIRECT = 1 << 11,
+  EEVEE_BAKE_EXCLUDE_TRANSMISSION_DIRECT = 1 << 12,
+  EEVEE_BAKE_EXCLUDE_DIFFUSE_INDIRECT = 1 << 13,
+  EEVEE_BAKE_EXCLUDE_GLOSSY_INDIRECT = 1 << 14,
+  EEVEE_BAKE_EXCLUDE_TRANSMISSION_INDIRECT = 1 << 15,
+  EEVEE_BAKE_EXCLUDE_DIFFUSE_COLOR = 1 << 16,
+  EEVEE_BAKE_EXCLUDE_GLOSSY_COLOR = 1 << 17,
+  EEVEE_BAKE_EXCLUDE_TRANSMISSION_COLOR = 1 << 18,
+  EEVEE_BAKE_EXCLUDE_LIGHTS = 1 << 19,
+  EEVEE_BAKE_EXCLUDE_LIGHT_SHADOWS = 1 << 20,
+  EEVEE_BAKE_EXCLUDE_CONTACT_SHADOWS = 1 << 21,
 };
 
 /** Passes supported by the native EEVEE bake. See #SceneEEVEE::bake_type. */
@@ -2818,11 +2821,12 @@ struct SceneEEVEE {
   eEEVEEBakeType bake_type = EEVEE_BAKE_NORMAL;
   /** Super-sampling factor per axis used by the bake. 1 disables anti-aliasing. */
   int bake_aa_samples = 2;
-  /** Disabled #eBakePassFilter and #eEEVEEShadowBakeFilter bits. Zero enables all contributions. */
+  /** Disabled #eBakePassFilter and #eEEVEEBakeFilter bits. Zero enables all contributions. */
   int bake_shadow_exclude = 0;
   /** AO rays per texel. Zero inherits the render sample budget. */
   int bake_ao_samples = 0;
-  char _pad_bake[4] = {};
+  /** Combined exclusions are independent of the shadow catcher settings. */
+  int bake_combined_exclude = 0;
 };
 
 struct SceneGpencil {

@@ -348,23 +348,28 @@ static bool bake_material_draw(RenderEngine &engine,
   const bool shadow = channel == BAKE_MATERIAL_SHADOW;
   const bool combined = channel == BAKE_MATERIAL_COMBINED;
   const bool lit = shadow || combined || surface_pass;
-  const int exclude = shadow ? RE_GetScene(engine.re)->eevee.bake_shadow_exclude : 0;
-  const bool world = !(exclude & EEVEE_SHADOW_BAKE_ENVIRONMENT);
-  const bool emission = !shadow || (pass_filter & R_BAKE_PASS_FILTER_EMIT);
+  const SceneEEVEE &eevee = RE_GetScene(engine.re)->eevee;
+  const int exclude = shadow ? eevee.bake_shadow_exclude :
+                      combined ? eevee.bake_combined_exclude : 0;
+  const bool world = !(exclude & EEVEE_BAKE_EXCLUDE_ENVIRONMENT);
+  /* The Combined EMIT pass controls the receiver, not illumination from other emitters. */
+  const bool emission = shadow ? (pass_filter & R_BAKE_PASS_FILTER_EMIT) != 0 :
+                                 !(exclude & R_BAKE_PASS_FILTER_EMIT);
+  const bool lights = !(exclude & EEVEE_BAKE_EXCLUDE_LIGHTS);
+  const bool contacts = !(exclude & EEVEE_BAKE_EXCLUDE_CONTACT_SHADOWS);
   if (shadow || combined) {
     SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
     SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_GLOSSY, BAKE_DIRECT_GLOSSY);
     SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_TRANSM, BAKE_DIRECT_TRANSMISSION);
   }
   /* Each group follows the diffuse, glossy, transmission order of the shader closure mask. */
-  const int direct_lobes = lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_DIRECT);
-  const int indirect_lobes = lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_INDIRECT);
-  const int color_lobes = (combined || (pass_filter & R_BAKE_PASS_FILTER_COLOR)) ?
-                              lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_COLOR) :
-                              0;
-  const bool direct = lit && (pass_filter & R_BAKE_PASS_FILTER_DIRECT) && (!shadow || direct_lobes);
-  const bool indirect = lit && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT) &&
-                        (!shadow || indirect_lobes);
+  const int direct_lobes = lobes & ~(exclude / EEVEE_BAKE_EXCLUDE_DIFFUSE_DIRECT);
+  const int indirect_lobes = lobes & ~(exclude / EEVEE_BAKE_EXCLUDE_DIFFUSE_INDIRECT);
+  const bool albedo = combined ? !(exclude & R_BAKE_PASS_FILTER_COLOR) :
+                                 (pass_filter & R_BAKE_PASS_FILTER_COLOR) != 0;
+  const int color_lobes = albedo ? lobes & ~(exclude / EEVEE_BAKE_EXCLUDE_DIFFUSE_COLOR) : 0;
+  const bool direct = lit && (pass_filter & R_BAKE_PASS_FILTER_DIRECT) && direct_lobes;
+  const bool indirect = lit && (pass_filter & R_BAKE_PASS_FILTER_INDIRECT) && indirect_lobes;
   if (shadow && !direct && !indirect) {
     BKE_report(engine.reports, RPT_ERROR, "Shadow requires an enabled lighting contribution");
     draw_ctx.release_data();
@@ -372,7 +377,7 @@ static bool bake_material_draw(RenderEngine &engine,
   }
   /* Combined must use the same per-sample contact mask and visibility-filtered gather
    * as its individual lighting passes. Leave unlit material outputs untouched. */
-  if (direct || indirect) {
+  if (contacts && (direct || indirect)) {
     coverage.reinitialize(int64_t(image.width) * image.height);
     coverage.fill(0);
   }
@@ -381,6 +386,8 @@ static bool bake_material_draw(RenderEngine &engine,
   int contributions = (direct ? direct_lobes : 0) |
                       ((indirect ? indirect_lobes : 0) << BAKE_INDIRECT_SHIFT) |
                       (color_lobes << BAKE_COLOR_SHIFT);
+  SET_FLAG_FROM_TEST(contributions, !lights, BAKE_SKIP_LIGHTS);
+  SET_FLAG_FROM_TEST(contributions, exclude & EEVEE_BAKE_EXCLUDE_LIGHT_SHADOWS, BAKE_UNSHADOWED);
   const bool capture = indirect || (direct && (world || emission));
   draw::Texture irradiance_tx("Bake irradiance");
   std::unique_ptr<Instance> lighting;
@@ -467,7 +474,7 @@ static bool bake_material_draw(RenderEngine &engine,
   }
   SET_FLAG_FROM_TEST(contributions, world, BAKE_WORLD_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_SURFEL_LIGHTING);
-  SET_FLAG_FROM_TEST(contributions, direct, BAKE_DIRECT_LIGHTING);
+  SET_FLAG_FROM_TEST(contributions, direct && lights, BAKE_DIRECT_LIGHTING);
   SET_FLAG_FROM_TEST(
       contributions, combined && (pass_filter & R_BAKE_PASS_FILTER_EMIT), BAKE_COMBINED_EMISSION);
   const int shader_channel = surface_pass && (direct || indirect) ? BAKE_MATERIAL_COMBINED :

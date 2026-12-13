@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "eevee_bake_shared.hh"
 #include "eevee_closure.bsl.hh"
 #include "eevee_light_eval.bsl.hh"
 #include "eevee_surfel.bsl.hh"
@@ -35,9 +36,15 @@ void eval_light([[resource_table]] EvalLight &srt,
 
   Surfel surfel = surfels.surfel_buf[index];
 
+  bool unshadowed = false;
   if (surfels.capture_info_buf.capture_texture) {
     /* Capture uses the same emission on both sides of double-sided surfaces. */
     srt.bake_emission_buf[index] = surfel.radiance_direct.front;
+    const int mask = surfels.capture_info_buf.bake_contributions;
+    if ((mask & BAKE_SKIP_LIGHTS) != 0) {
+      return;
+    }
+    unshadowed = (mask & BAKE_UNSHADOWED) != 0;
   }
 
   /* There is no view dependent effect as we evaluate everything using diffuse. */
@@ -64,8 +71,8 @@ void eval_light([[resource_table]] EvalLight &srt,
   lights.eval_reflection(ctx, 1.0f);
 
   if (surfels.capture_info_buf.capture_indirect) {
-    surfels.surfel_buf[index].radiance_direct.front.rgb += ctx.stack.cl[0].light_shadowed *
-                                                           surfel.albedo_front;
+    float3 light = unshadowed ? ctx.stack.cl[0].light_unshadowed : ctx.stack.cl[0].light_shadowed;
+    surfels.surfel_buf[index].radiance_direct.front.rgb += light * surfel.albedo_front;
   }
 
   BsdfClosure cl_transmit;
@@ -77,8 +84,8 @@ void eval_light([[resource_table]] EvalLight &srt,
   lights.eval_reflection(ctx, 1.0f);
 
   if (surfels.capture_info_buf.capture_indirect) {
-    surfels.surfel_buf[index].radiance_direct.back.rgb += ctx.stack.cl[0].light_shadowed *
-                                                          surfel.albedo_back;
+    float3 light = unshadowed ? ctx.stack.cl[0].light_unshadowed : ctx.stack.cl[0].light_shadowed;
+    surfels.surfel_buf[index].radiance_direct.back.rgb += light * surfel.albedo_back;
   }
 }
 

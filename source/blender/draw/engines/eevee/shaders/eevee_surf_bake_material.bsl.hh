@@ -130,7 +130,9 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
                 if ((contributions & lobe) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
                   bool albedo = (colors & lobe) != 0;
                   float3 weight = (albedo ? cl.color : float3(1.0f)) / float(samples);
-                  value += weight * ctx.stack.cl[i].light_shadowed;
+                  const bool unshadowed = (contributions & BAKE_UNSHADOWED) != 0;
+                  value += weight * (unshadowed ? ctx.stack.cl[i].light_unshadowed :
+                                                 ctx.stack.cl[i].light_shadowed);
                   if (shadow) {
                     reference += weight * ctx.stack.cl[i].light_unshadowed;
                   }

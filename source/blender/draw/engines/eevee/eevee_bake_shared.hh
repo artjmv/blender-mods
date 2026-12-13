@@ -57,6 +57,8 @@ static constexpr int BAKE_WORLD_LIGHTING = 1 << 6;
 static constexpr int BAKE_INDIRECT_SHIFT = 7;
 static constexpr int BAKE_COLOR_SHIFT = 10;
 static constexpr int BAKE_VIEW_CAMERA = 1 << 13;
+static constexpr int BAKE_SKIP_LIGHTS = 1 << 14;
+static constexpr int BAKE_UNSHADOWED = 1 << 15;
 
 /** Incident buffer layout per receiver. The optional reference follows the scene layers. */
 static constexpr int BAKE_REFLECTION_LAYER = 3;
