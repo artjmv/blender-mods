@@ -58,6 +58,22 @@ float World::sun_threshold()
   return sun_threshold;
 }
 
+bool World::sync_bake(draw::Batch *batch)
+{
+  blender::World *world = DEG_get_evaluated(inst_.depsgraph, inst_.view_layer->world_override);
+  if (!world) {
+    world = (inst_.view_layer->layflag & SCE_LAY_SKY) ? scene_world_get() : default_world_get();
+  }
+  bNodeTree *tree = world->nodetree ? world->nodetree : default_world_get()->nodetree;
+  GPUMaterial *material = inst_.shaders.world_shader_get(world, tree, MAT_PIPE_BAKE_MATERIAL, false);
+  if (GPU_material_status(material) != GPU_MAT_SUCCESS) {
+    return false;
+  }
+  inst_.manager->register_layer_attributes(material);
+  inst_.pipelines.world.sync(material, batch);
+  return true;
+}
+
 void World::sync()
 {
   bool has_update = false;

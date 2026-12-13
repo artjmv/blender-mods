@@ -10,21 +10,37 @@
 
 #include "draw_model.bsl.hh"
 #include "draw_view.bsl.hh"
+#include "eevee_pipeline.bsl.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_surf_common.bsl.hh"
 #include "eevee_uniform.bsl.hh"
 
 namespace eevee {
 
-[[vertex]] [[clip_control]] void geom_world([[resource_table]] const Uniform & /*uni*/,
-                                            [[resource_table]] const draw::View &views,
-                                            [[resource_table]] const draw::Model & /*models*/,
-                                            [[out]] VertOutCommon &interp,
-                                            [[vertex_id]] const int vert_id,
-                                            [[position]] float4 &out_position)
+struct BakeWorldVertIn {
+  [[attribute(0)]] float3 pos;
+  [[attribute(1)]] float2 uv;
+};
+
+[[vertex]] [[clip_control]] void geom_world(
+    [[resource_table]] const PipelineConstants &pipe,
+    [[in, condition(is_bake_material)]] const BakeWorldVertIn &bake,
+    [[resource_table]] const Uniform & /*uni*/,
+    [[resource_table]] const draw::View &views,
+    [[resource_table]] const draw::Model & /*models*/,
+    [[out]] VertOutCommon &interp,
+    [[vertex_id]] const int vert_id,
+    [[position]] float4 &out_position)
 {
   /* (W)Intel drivers require all varying iface to be written to inside the Vertex shader. */
   interp.resource_id_raw = 0u;
+
+  if (pipe.is_bake_material) [[static_branch]] {
+    interp.P = bake.pos;
+    interp.N = float3(1.0f);
+    out_position = float4(bake.uv * 2.0f - 1.0f, 0.5f, 1.0f);
+    return;
+  }
 
   /* Full-screen triangle. */
   int v = vert_id % 3;

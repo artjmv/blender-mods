@@ -91,7 +91,7 @@ void BackgroundPipeline::render(View &view, Framebuffer &combined_fb)
 /** \name World Probe Pipeline
  * \{ */
 
-void WorldPipeline::sync(GPUMaterial *gpumat)
+void WorldPipeline::sync(GPUMaterial *gpumat, draw::Batch *bake_batch)
 {
   const int2 extent(1);
   constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_WRITE |
@@ -126,9 +126,15 @@ void WorldPipeline::sync(GPUMaterial *gpumat)
   pass.bind_resources(inst_.cryptomatte);
   pass.bind_resources(inst_.uniform_data);
   pass.bind_resources(inst_.sampling);
-  pass.bind_resources(inst_.sphere_probes);
-  pass.bind_resources(inst_.volume_probes);
-  pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+  if (bake_batch) {
+    /* The UV variant returns before background blur and never allocates probes. */
+    pass.draw(bake_batch);
+  }
+  else {
+    pass.bind_resources(inst_.sphere_probes);
+    pass.bind_resources(inst_.volume_probes);
+    pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+  }
 
   /* Split the rendering of the world in two passes. */
   use_lightpath_node_ = GPU_material_flag_get(gpumat, GPU_MATFLAG_IS_DIFFUSE_OR_GLOSSY_RAY_FLAG);

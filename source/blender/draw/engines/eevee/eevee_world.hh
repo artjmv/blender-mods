@@ -64,6 +64,8 @@ class World {
 
   /* Setup and request the background shader. */
   void sync();
+  /** Evaluate the world surface directly in UV space without a probe capture. */
+  bool sync_bake(draw::Batch *batch);
 
   bool has_volume() const
   {

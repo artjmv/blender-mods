@@ -78,7 +78,7 @@ class WorldPipeline {
  public:
   WorldPipeline(Instance &inst) : inst_(inst) {};
 
-  void sync(GPUMaterial *gpumat);
+  void sync(GPUMaterial *gpumat, draw::Batch *bake_batch = nullptr);
   void render(View &view);
 
   /* NOTE: Is valid after WorldPipeline::sync. */

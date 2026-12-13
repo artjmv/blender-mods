@@ -230,6 +230,60 @@ static bool bake_verts_build(const Mesh &mesh,
   return true;
 }
 
+static gpu::Batch *bake_batch_create(const Span<BakeVert> verts)
+{
+  GPUVertFormat format = {0};
+  GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+  GPU_vertformat_attr_add(&format, "uv", gpu::VertAttrType::SFLOAT_32_32);
+  GPU_vertformat_attr_add(&format, "nor", gpu::VertAttrType::SFLOAT_32_32_32);
+  gpu::VertBuf *vbo = GPU_vertbuf_create_with_format(format);
+  GPU_vertbuf_data_alloc(*vbo, uint(verts.size()));
+  for (const int i : verts.index_range()) {
+    GPU_vertbuf_vert_set(vbo, i, &verts[i]);
+  }
+  GPU_vertbuf_use(vbo);
+  return GPU_batch_create_ex(GPU_PRIM_TRIS, vbo, nullptr, GPU_BATCH_OWNS_VBO);
+}
+
+static bool bake_environment_draw(RenderEngine &engine,
+                                  const Object &object,
+                                  const BakeImage &image,
+                                  const int2 extent,
+                                  MutableSpan<BakeVert> verts)
+{
+  /* Reuse the data pass's tile clipping and material-to-image selection. */
+  const float2 offset(image.uv_offset[0], image.uv_offset[1]);
+  for (BakeVert &vert : verts) {
+    copy_v3_v3(vert.pos, math::transform_point(object.object_to_world(), float3(vert.pos)));
+    copy_v2_v2(vert.uv, float2(vert.uv) - offset);
+  }
+  DRWContext draw_ctx(DRWContext::CUSTOM, engine.depsgraph, extent);
+  draw_ctx.acquire_data();
+  bool ready;
+  {
+    draw::Batch batch(bake_batch_create(verts));
+    auto inst = std::make_unique<Instance>();
+    inst->draw_ctx = &draw_ctx;
+    inst->init_light_bake(engine.depsgraph, DRW_manager_get());
+    inst->manager->begin_sync();
+    ready = inst->world.sync_bake(&batch);
+    inst->manager->end_sync();
+    if (ready) {
+      inst->uniform_data.pipeline.ray_type = RAY_TYPE_CAMERA;
+      inst->uniform_data.push_update();
+      inst->sampling.step();
+      draw::View view("Bake environment");
+      view.sync(float4x4::identity(), float4x4::identity());
+      inst->pipelines.world.render(view);
+    }
+  }
+  draw_ctx.release_data();
+  if (!ready) {
+    BKE_report(engine.reports, RPT_ERROR, "EEVEE bake: failed to compile the world shader");
+  }
+  return ready;
+}
+
 static int bake_material_channel_get(const eScenePassType pass_type)
 {
   switch (pass_type) {
@@ -537,7 +591,8 @@ void bake_from_object(RenderEngine *engine,
   const int channel = bake_material_channel_get(scene_pass);
   const bool material_pass = channel >= 0;
   const int shader_pass = bake_shader_pass_get(scene_pass);
-  if (!material_pass && shader_pass == -1) {
+  const bool environment = scene_pass == SCE_PASS_ENVIRONMENT;
+  if (!material_pass && !environment && shader_pass == -1) {
     BKE_reportf(engine->reports,
                 RPT_ERROR,
                 "EEVEE bake: the \"%s\" pass is not supported yet",
@@ -628,7 +683,7 @@ void bake_from_object(RenderEngine *engine,
   int rays_per_fragment = 1;
   std::unique_ptr<gpu::StorageBuf, decltype(&GPU_storagebuf_free)> ao_buf(
       nullptr, GPU_storagebuf_free);
-  if (!material_pass) {
+  if (!material_pass && !environment) {
     shader = GPU_shader_create_from_info_name(ao ? "eevee_bake_ao" : "eevee_bake_data");
     if (shader == nullptr) {
       BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the bake shader");
@@ -663,18 +718,7 @@ void bake_from_object(RenderEngine *engine,
     ubo = GPU_uniformbuf_create_ex(
         sizeof(BakeUniform), &bake_uni, "eevee_bake_uniform");
 
-    GPUVertFormat format = {0};
-    GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
-    GPU_vertformat_attr_add(&format, "uv", gpu::VertAttrType::SFLOAT_32_32);
-    GPU_vertformat_attr_add(&format, "nor", gpu::VertAttrType::SFLOAT_32_32_32);
-    gpu::VertBuf *vbo = GPU_vertbuf_create_with_format(format);
-    GPU_vertbuf_data_alloc(*vbo, uint(verts.size()));
-    for (const int i : verts.index_range()) {
-      GPU_vertbuf_vert_set(vbo, i, &verts[i]);
-    }
-    GPU_vertbuf_use(vbo);
-    batch = GPU_batch_create_ex(GPU_PRIM_TRIS, vbo, nullptr, GPU_BATCH_OWNS_VBO);
-
+    batch = bake_batch_create(verts);
   }
 
   /* Render target, at the super-sampled resolution. */
@@ -718,16 +762,14 @@ void bake_from_object(RenderEngine *engine,
 
   GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
   Array<uint64_t> coverage;
-  if (material_pass) {
-    if (!bake_material_draw(*engine,
-                            *object,
-                            *targets,
-                            image,
-                            int2(tex_width, tex_height),
-                            channel,
-                            pass_filter,
-                            coverage))
-    {
+  if (material_pass || environment) {
+    const int2 extent(tex_width, tex_height);
+    const bool success =
+        environment ?
+            bake_environment_draw(*engine, *object, image, extent, verts) :
+            bake_material_draw(
+                *engine, *object, *targets, image, extent, channel, pass_filter, coverage);
+    if (!success) {
       GPU_offscreen_unbind(offscreen, false);
       GPU_offscreen_free(offscreen);
       DRW_render_context_disable(engine->re);
