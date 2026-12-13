@@ -1360,7 +1360,7 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
                                            MutableSpan<float4> irradiance)
 {
   const bool shadow_reference = channel == BAKE_MATERIAL_SHADOW;
-  const bool filter_contacts = shadow_reference || channel == BAKE_MATERIAL_TRANSMISSION;
+  const bool filter_contacts = bake_channel_needs_contact_filter(channel);
   /* Direct light and emission seed propagation, not the indirect output itself. */
   capture_info_buf_ = CaptureInfoData{};
   capture_info_buf_.capture_indirect = true;

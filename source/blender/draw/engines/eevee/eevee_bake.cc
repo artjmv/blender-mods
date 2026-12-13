@@ -938,11 +938,9 @@ void bake_from_object(RenderEngine *engine,
   GPU_matrix_identity_set();
 
   GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
-  /* A receiver inside an opaque caster cannot see transmitted light. Keep raw material
-   * color independent of the surrounding geometry. */
-  const bool contact = channel == BAKE_MATERIAL_SHADOW ||
-                       (channel == BAKE_MATERIAL_TRANSMISSION &&
-                        (pass_filter & (R_BAKE_PASS_FILTER_DIRECT | R_BAKE_PASS_FILTER_INDIRECT)));
+  /* Keep raw material color independent of occluders. */
+  const bool contact = bake_channel_needs_contact_filter(channel) &&
+                       (pass_filter & (R_BAKE_PASS_FILTER_DIRECT | R_BAKE_PASS_FILTER_INDIRECT));
   Array<uint64_t> coverage(contact ? int64_t(width) * height : 0, 0);
   if (material_pass) {
     if (!bake_material_draw(*engine,
