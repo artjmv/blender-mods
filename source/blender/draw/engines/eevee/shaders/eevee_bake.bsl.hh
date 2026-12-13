@@ -127,7 +127,7 @@ void ao_frag([[resource_table]] const Resources &srt,
   P += Ng * max(1e-6f, reduce_max(abs(P)) * 1e-6f);
   float3x3 basis = from_up_axis(N);
   int samples = srt.bake_uni.ao_samples;
-  float2 jitter = random::interleaved_gradient_2d(frag_co.xy, float2(0.0f, 1.0f), float2(0.0f));
+  float2 jitter = random::pcg_3d(float3(frag_co.xy, 0.0f)).xy;
   int visible = 0;
   for (int i = 0; i < samples; i++) {
     float2 xi = fract(random::hammersley_2d(i, samples) + jitter);
