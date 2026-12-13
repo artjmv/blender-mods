@@ -75,12 +75,5 @@ struct BakeUniform {
 };
 
 #ifndef GPU_SHADER
-/** Lit passes that need both solid coverage and visibility-aware surfel filtering. */
-inline bool bake_channel_needs_contact_filter(const int channel)
-{
-  return channel == BAKE_MATERIAL_SHADOW || channel == BAKE_MATERIAL_DIFFUSE ||
-         channel == BAKE_MATERIAL_GLOSSY || channel == BAKE_MATERIAL_TRANSMISSION;
-}
-
 }  // namespace blender::eevee
 #endif

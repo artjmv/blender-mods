@@ -19,6 +19,7 @@ namespace blender::eevee {
 using math::AxisSigned;
 using math::CartesianBasis;
 
+struct BakeIndirectOptions;
 class Instance;
 class CapturePipeline;
 class ShadowModule;
@@ -163,9 +164,7 @@ class IrradianceBake {
   bool texture_bake_indirect(Span<float3> positions,
                              Span<float3> normals,
                              Span<int> indices,
-                             int channel,
-                             bool world,
-                             bool emission,
+                             const BakeIndirectOptions &options,
                              MutableSpan<float4> irradiance);
 
   void sync();
