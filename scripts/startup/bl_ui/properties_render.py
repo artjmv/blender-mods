@@ -971,7 +971,7 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         bake.type = bake_type
         bake.use_selected_to_active = False
         if bake_type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
-            bake.pass_filter = {'COLOR'}
+            bake.pass_filter = settings.pass_filter & {'DIRECT', 'INDIRECT', 'COLOR'}
         elif bake_type == 'COMBINED':
             bake.pass_filter = settings.pass_filter - {'COLOR'}
 
@@ -997,7 +997,9 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.engine in cls.COMPAT_ENGINES and context.scene.eevee.bake_type in {'COMBINED', 'NORMAL', 'SHADOW'}
+        return context.engine in cls.COMPAT_ENGINES and context.scene.eevee.bake_type in {
+            'COMBINED', 'NORMAL', 'SHADOW', 'DIFFUSE', 'GLOSSY', 'TRANSMISSION',
+        }
 
     def draw(self, context):
         layout = self.layout
@@ -1005,6 +1007,13 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
         layout.use_property_decorate = False
         settings = context.scene.render.bake
         eevee = context.scene.eevee
+        if eevee.bake_type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
+            col = layout.column(heading="Contributions", align=True)
+            col.prop(settings, "use_pass_direct")
+            col.prop(settings, "use_pass_indirect")
+            col.prop(settings, "use_pass_color")
+            return
+
         if eevee.bake_type == 'SHADOW':
             col = layout.column(heading="Lighting", align=True)
             col.prop(eevee, "use_shadow_bake_direct")

@@ -8668,9 +8668,9 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {EEVEE_BAKE_UV, "UV", 0, "UV", "Bake the UV coordinates"},
       {EEVEE_BAKE_ROUGHNESS, "ROUGHNESS", 0, "Roughness", "Bake the material roughness"},
       {EEVEE_BAKE_EMIT, "EMIT", 0, "Emission", "Bake the surface emission"},
-      {EEVEE_BAKE_DIFFUSE, "DIFFUSE", 0, "Diffuse", "Bake diffuse color without lighting"},
-      {EEVEE_BAKE_GLOSSY, "GLOSSY", 0, "Glossy", "Bake glossy color without lighting"},
-      {EEVEE_BAKE_TRANSMISSION, "TRANSMISSION", 0, "Transmission", "Bake transmission color without lighting"},
+      {EEVEE_BAKE_DIFFUSE, "DIFFUSE", 0, "Diffuse", "Bake diffuse lighting or material color"},
+      {EEVEE_BAKE_GLOSSY, "GLOSSY", 0, "Glossy", "Bake glossy lighting or material color"},
+      {EEVEE_BAKE_TRANSMISSION, "TRANSMISSION", 0, "Transmission", "Bake transmission lighting or material color"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 

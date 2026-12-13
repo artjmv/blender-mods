@@ -506,19 +506,36 @@ static bool bake_material_draw(RenderEngine &engine,
   DRWContext draw_ctx(DRWContext::CUSTOM, engine.depsgraph, extent);
   draw_ctx.acquire_data();
 
+  /* The pass selects the closure, independently of the Combined contribution switches.
+   * With no lighting selected, keep the material-only shader for the raw color pass. */
+  int lobes = 0;
+  switch (channel) {
+    case BAKE_MATERIAL_DIFFUSE:
+      lobes = BAKE_DIRECT_DIFFUSE;
+      break;
+    case BAKE_MATERIAL_GLOSSY:
+      lobes = BAKE_DIRECT_GLOSSY;
+      break;
+    case BAKE_MATERIAL_TRANSMISSION:
+      lobes = BAKE_DIRECT_TRANSMISSION;
+      break;
+  }
+  const bool surface_pass = lobes != 0;
   const bool shadow = channel == BAKE_MATERIAL_SHADOW;
-  const bool lit = shadow || channel == BAKE_MATERIAL_COMBINED;
+  const bool combined = channel == BAKE_MATERIAL_COMBINED;
+  const bool lit = shadow || combined || surface_pass;
   const int exclude = shadow ? RE_GetScene(engine.re)->eevee.bake_shadow_exclude : 0;
   const bool world = !(exclude & EEVEE_SHADOW_BAKE_ENVIRONMENT);
   const bool emission = !shadow || (pass_filter & R_BAKE_PASS_FILTER_EMIT);
-  int lobes = 0;
-  SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
-  SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_GLOSSY, BAKE_DIRECT_GLOSSY);
-  SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_TRANSM, BAKE_DIRECT_TRANSMISSION);
+  if (shadow || combined) {
+    SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_DIFFUSE, BAKE_DIRECT_DIFFUSE);
+    SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_GLOSSY, BAKE_DIRECT_GLOSSY);
+    SET_FLAG_FROM_TEST(lobes, pass_filter & R_BAKE_PASS_FILTER_TRANSM, BAKE_DIRECT_TRANSMISSION);
+  }
   /* Each group follows the diffuse, glossy, transmission order of the shader closure mask. */
   const int direct_lobes = lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_DIRECT);
   const int indirect_lobes = lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_INDIRECT);
-  const int color_lobes = (!shadow || (pass_filter & R_BAKE_PASS_FILTER_COLOR)) ?
+  const int color_lobes = (combined || (pass_filter & R_BAKE_PASS_FILTER_COLOR)) ?
                               lobes & ~(exclude / EEVEE_SHADOW_BAKE_DIFFUSE_COLOR) :
                               0;
   const bool direct = lit && (pass_filter & R_BAKE_PASS_FILTER_DIRECT) && (!shadow || direct_lobes);
@@ -614,7 +631,10 @@ static bool bake_material_draw(RenderEngine &engine,
   SET_FLAG_FROM_TEST(contributions, world, BAKE_WORLD_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_INDIRECT_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, direct, BAKE_DIRECT_LIGHTING);
-  SET_FLAG_FROM_TEST(contributions, pass_filter & R_BAKE_PASS_FILTER_EMIT, BAKE_COMBINED_EMISSION);
+  SET_FLAG_FROM_TEST(
+      contributions, combined && (pass_filter & R_BAKE_PASS_FILTER_EMIT), BAKE_COMBINED_EMISSION);
+  const int shader_channel = surface_pass && (direct || indirect) ? BAKE_MATERIAL_COMBINED :
+                                                                  channel;
 
   const int material_count = BKE_id_material_used_with_fallback_eval(mesh.id);
   Array<const GPUMaterial *> materials(material_count, nullptr);
@@ -707,7 +727,7 @@ static bool bake_material_draw(RenderEngine &engine,
         world_coord = float4(area.offset.x, area.offset.y, area.scale, area.layer);
       }
       pass.push_constant("bake_world_coord", world_coord);
-      pass.push_constant("bake_channel", channel);
+      pass.push_constant("bake_channel", shader_channel);
       pass.push_constant("bake_contributions", contributions);
       pass.push_constant("bake_uv_offset", float2(image.uv_offset[0], image.uv_offset[1]));
       pass.draw(batches[slot], handle);
@@ -752,14 +772,6 @@ void bake_from_object(RenderEngine *engine,
                         R_BAKE_PASS_FILTER_TRANSM))))
   {
     BKE_report(engine->reports, RPT_ERROR, "Shadow requires lighting and a surface contribution");
-    return;
-  }
-
-  if (ELEM(channel, BAKE_MATERIAL_DIFFUSE, BAKE_MATERIAL_GLOSSY, BAKE_MATERIAL_TRANSMISSION) &&
-      (!(pass_filter & R_BAKE_PASS_FILTER_COLOR) ||
-       (pass_filter & (R_BAKE_PASS_FILTER_DIRECT | R_BAKE_PASS_FILTER_INDIRECT))))
-  {
-    BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: only the Color contribution is supported");
     return;
   }
 
