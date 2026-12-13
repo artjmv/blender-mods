@@ -15,12 +15,13 @@
 namespace eevee::surfel {
 
 struct EvalLight {
+  [[storage(BAKE_EMISSION_BUF_SLOT, write)]] float4 (&bake_emission_buf)[];
   /* WORKAROUND: Disables culling in lighting evaluation function. */
   [[compilation_constant]] bool light_iter_force_no_culling;
 };
 
 [[compute, local_size(SURFEL_GROUP_SIZE)]]
-void eval_light([[resource_table]] EvalLight & /*srt*/,
+void eval_light([[resource_table]] EvalLight &srt,
                 [[resource_table]] LightEvalIterator &lights,
                 [[resource_table]] const Uniform &uni,
                 [[resource_table]] const UtilityTexture &util_tx,
@@ -33,6 +34,11 @@ void eval_light([[resource_table]] EvalLight & /*srt*/,
   }
 
   Surfel surfel = surfels.surfel_buf[index];
+
+  if (surfels.capture_info_buf.capture_texture) {
+    /* Capture uses the same emission on both sides of double-sided surfaces. */
+    srt.bake_emission_buf[index] = surfel.radiance_direct.front;
+  }
 
   /* There is no view dependent effect as we evaluate everything using diffuse. */
   float3 V = surfel.normal;

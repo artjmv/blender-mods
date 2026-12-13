@@ -307,6 +307,7 @@
 #define SURFEL_BUF_SLOT 4
 /* Only during surface capture. */
 #define CAPTURE_BUF_SLOT 5
+#define BAKE_EMISSION_BUF_SLOT 7
 /* Only during shadow rendering. */
 #define SHADOW_RENDER_MAP_BUF_SLOT 3
 #define SHADOW_PAGE_INFO_SLOT 4

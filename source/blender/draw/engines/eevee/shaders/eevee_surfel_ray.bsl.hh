@@ -6,6 +6,7 @@
 
 #include "draw_shader_shared.hh"
 #include "draw_view.bsl.hh"
+#include "eevee_bake_shared.hh"
 #include "eevee_lightprobe_sphere.bsl.hh"
 #include "eevee_surfel.bsl.hh"
 
@@ -16,29 +17,64 @@ float avg_albedo(float3 albedo)
   return saturate(dot(albedo, float3(1.0f / 3.0f)));
 }
 
+float bake_lobe_weight(float facing)
+{
+  return square(square(square(square(square(clamp(facing, -1.0f, 1.0f))))));
+}
+
 struct SurfelRay {
   [[resource_table]] LightprobeSphereRenderData lp_spheres;
   [[resource_table]] SurfelData surfels;
 
+  [[storage(BAKE_EMISSION_BUF_SLOT, read)]] const float4 (&bake_emission_buf)[];
   [[storage(0, read_write)]] float4 (&incident_buf)[];
   [[push_constant]] const int radiance_src;
   [[push_constant]] const int radiance_dst;
 
-  void radiance_transfer(Surfel &surfel, float3 in_radiance, float in_visibility, float3 L, int index)
+  int incident_offset(int index) const
+  {
+    return index * (surfels.capture_info_buf.capture_shadow_reference ? BAKE_SHADOW_LAYERS :
+                                                                        BAKE_SCENE_LAYERS);
+  }
+
+  /* Match Cycles film_write_emission: an emitter or the world reached at the first
+   * bounce is direct. Only light scattered by the sender belongs to indirect.
+   * Propagation below always uses the full sum, independent of the output filters. */
+  void bake_incident(
+      int index, float3 L, float NL, float3 direct, float3 indirect, float ray_cosine)
+  {
+    int mask = surfels.capture_info_buf.bake_contributions;
+    int bounced = mask >> BAKE_INDIRECT_SHIFT;
+    int base = incident_offset(index);
+    if (NL > 0.0f) {
+      float3 light = ((mask & BAKE_DIRECT_DIFFUSE) != 0) ? direct : float3(0.0f);
+      if ((bounced & BAKE_DIRECT_DIFFUSE) != 0) {
+        light += indirect;
+      }
+      float3 energy = light * (2.0f / surfels.capture_info_buf.sample_count);
+      incident_buf[base + 0] += float4(L * energy.r, 0.0f);
+      incident_buf[base + 1] += float4(L * energy.g, 0.0f);
+      incident_buf[base + 2] += float4(L * energy.b, 0.0f);
+    }
+    if (ray_cosine != 0.0f) {
+      /* Approximate scene hits with the same narrow normal-axis lobe as world visibility.
+       * EEVEE surfels contain diffuse outgoing radiance, not a full specular path. */
+      int lobe = ray_cosine > 0.0f ? BAKE_DIRECT_GLOSSY : BAKE_DIRECT_TRANSMISSION;
+      int layer = ray_cosine > 0.0f ? BAKE_REFLECTION_LAYER : BAKE_REFRACTION_LAYER;
+      float3 light = ((mask & lobe) != 0) ? direct : float3(0.0f);
+      if ((bounced & lobe) != 0) {
+        light += indirect;
+      }
+      incident_buf[base + layer] += float4(light * bake_lobe_weight(ray_cosine), 0.0f);
+    }
+  }
+
+  void radiance_transfer(Surfel &surfel, float3 in_radiance, float in_visibility, float3 L)
   {
     /* Clamped brightness. */
     float luma = max(1e-8f, reduce_max(in_radiance));
     in_radiance *= 1.0f - max(0.0f, luma - surfels.capture_info_buf.clamp_indirect) / luma;
-
     float NL = dot(surfel.normal, L);
-    if (surfels.capture_info_buf.capture_texture && NL > 0.0f) {
-      /* Integrate incident radiance before albedo. Retain direction so the UV pass can apply
-       * the material normal instead of the capture triangle's geometric normal. */
-      float3 energy = in_radiance * (2.0f / surfels.capture_info_buf.sample_count);
-      incident_buf[index * 3 + 0] += float4(L * energy.r, 0.0f);
-      incident_buf[index * 3 + 1] += float4(L * energy.g, 0.0f);
-      incident_buf[index * 3 + 2] += float4(L * energy.b, 0.0f);
-    }
     /* Lambertian BSDF. Albedo applied later depending on which side of the surfel was hit. */
     constexpr float bsdf = M_1_PI;
     /* From "Global Illumination using Parallel Global Ray-Bundles"
@@ -69,7 +105,8 @@ struct SurfelRay {
     surfel.radiance_indirect[radiance_dst] = radiance;
   }
 
-  void radiance_transfer_surfel(Surfel &receiver, Surfel sender, int index)
+  void radiance_transfer_surfel(
+      Surfel &receiver, Surfel sender, int index, int sender_index, float3 ray)
   {
     float3 L = safe_normalize(sender.position - receiver.position);
     bool front_facing = dot(-L, sender.normal) > 0.0f;
@@ -78,14 +115,16 @@ struct SurfelRay {
     SurfelRadiance sender_radiance_indirect = sender.radiance_indirect[radiance_src];
     if (front_facing) {
       radiance_vis = sender.radiance_direct.front;
-      float weight = surfels.capture_info_buf.capture_texture ? 1.0f :
-                                                               sender_radiance_indirect.front_weight;
+      float weight = surfels.capture_info_buf.capture_texture ?
+                         1.0f :
+                         sender_radiance_indirect.front_weight;
       radiance_vis += sender_radiance_indirect.front * weight;
     }
     else {
       radiance_vis = sender.radiance_direct.back;
-      float weight = surfels.capture_info_buf.capture_texture ? 1.0f :
-                                                               sender_radiance_indirect.back_weight;
+      float weight = surfels.capture_info_buf.capture_texture ?
+                         1.0f :
+                         sender_radiance_indirect.back_weight;
       radiance_vis += sender_radiance_indirect.back * weight;
     }
 
@@ -93,7 +132,20 @@ struct SurfelRay {
       radiance_vis.rgb = float3(0.0f);
     }
 
-    radiance_transfer(receiver, radiance_vis.rgb, radiance_vis.a, L, index);
+    if (surfels.capture_info_buf.capture_texture) {
+      float3 emission = (front_facing || sender.double_sided) ?
+                            bake_emission_buf[sender_index].rgb :
+                            float3(0.0f);
+      /* Normalize scene hits and misses with the same ray direction. The vector between
+       * surfel centers can deviate considerably at contact and amplify grazing samples. */
+      bake_incident(index,
+                    L,
+                    dot(receiver.normal, L),
+                    emission,
+                    radiance_vis.rgb - emission,
+                    dot(receiver.normal, ray));
+    }
+    radiance_transfer(receiver, radiance_vis.rgb, radiance_vis.a, L);
   }
 
   void radiance_transfer_world(Surfel &receiver, float3 L, int index)
@@ -110,7 +162,10 @@ struct SurfelRay {
       visibility = 1.0f;
     }
 
-    radiance_transfer(receiver, radiance, visibility, L, index);
+    if (surfels.capture_info_buf.capture_texture) {
+      bake_incident(index, L, dot(receiver.normal, L), radiance, float3(0.0f), 0.0f);
+    }
+    radiance_transfer(receiver, radiance, visibility, L);
   }
 };
 
@@ -144,14 +199,16 @@ void ray_main([[resource_table]] SurfelRay &srt,
      * in the unused fourth components, with a shared normalization for both lobes. */
     float facing = dot(surfel.normal, sky_L);
     /* Restrict occlusion to a narrow lobe about the above-surface bake axis. */
-    float weight = square(square(square(square(square(facing)))));
+    float weight = bake_lobe_weight(facing);
+    int base = srt.incident_offset(surfel_index);
     bool front_open = (facing > 0.0f) ? (surfel.prev < 0) : (surfel.next < 0);
     bool back_open = (facing > 0.0f) ? (surfel.next < 0) : (surfel.prev < 0);
-    srt.incident_buf[surfel_index * 3 + 0].w += front_open ? weight : 0.0f;
-    srt.incident_buf[surfel_index * 3 + 1].w += back_open ? weight : 0.0f;
-    srt.incident_buf[surfel_index * 3 + 2].w += weight;
+    srt.incident_buf[base + 0].w += front_open ? weight : 0.0f;
+    srt.incident_buf[base + 1].w += back_open ? weight : 0.0f;
+    srt.incident_buf[base + 2].w += weight;
 
     if (surfels.capture_info_buf.capture_shadow_reference &&
+        (surfels.capture_info_buf.bake_contributions & BAKE_DIRECT_DIFFUSE) != 0 &&
         surfels.capture_info_buf.capture_world_indirect)
     {
       /* Use the same directions for the unobstructed world and the scene to cancel noise. */
@@ -159,7 +216,7 @@ void ray_main([[resource_table]] SurfelRay &srt,
       SphereProbeUvArea area = surfels.capture_info_buf.world_atlas_coord;
       float3 world = srt.lp_spheres.sample_probe(L, 0.0f, area).rgb;
       float3 energy = world * (2.0f / surfels.capture_info_buf.sample_count);
-      int offset = (int(surfels.capture_info_buf.surfel_len) + surfel_index) * 3;
+      int offset = base + BAKE_SCENE_LAYERS;
       srt.incident_buf[offset + 0] += float4(L * energy.r, 0.0f);
       srt.incident_buf[offset + 1] += float4(L * energy.g, 0.0f);
       srt.incident_buf[offset + 2] += float4(L * energy.b, 0.0f);
@@ -170,7 +227,7 @@ void ray_main([[resource_table]] SurfelRay &srt,
   }
   if (surfel.next > -1) {
     Surfel surfel_next = surfels.surfel_buf[surfel.next];
-    srt.radiance_transfer_surfel(surfel, surfel_next, surfel_index);
+    srt.radiance_transfer_surfel(surfel, surfel_next, surfel_index, surfel.next, -sky_L);
   }
   else {
     srt.radiance_transfer_world(surfel, -sky_L, surfel_index);
@@ -178,7 +235,7 @@ void ray_main([[resource_table]] SurfelRay &srt,
 
   if (surfel.prev > -1) {
     Surfel surfel_prev = surfels.surfel_buf[surfel.prev];
-    srt.radiance_transfer_surfel(surfel, surfel_prev, surfel_index);
+    srt.radiance_transfer_surfel(surfel, surfel_prev, surfel_index, surfel.prev, sky_L);
   }
   else {
     srt.radiance_transfer_world(surfel, sky_L, surfel_index);

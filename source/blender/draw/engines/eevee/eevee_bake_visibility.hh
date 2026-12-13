@@ -11,6 +11,8 @@
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 
+#include "eevee_bake_shared.hh"
+
 namespace blender {
 struct BakePixel;
 struct Depsgraph;
@@ -30,11 +32,11 @@ struct BakeIndirectOptions {
   bool filter_contacts;
   bool world;
   bool emission;
+  int contributions;
 
   int layer_count() const
   {
-    /* Three moments for incident light and optionally three for the unoccluded reference. */
-    return shadow_reference ? 6 : 3;
+    return shadow_reference ? BAKE_SHADOW_LAYERS : BAKE_SCENE_LAYERS;
   }
 };
 

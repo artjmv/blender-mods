@@ -252,7 +252,8 @@ struct CaptureInfoData {
   float clamp_direct;
   float clamp_indirect;
   bool32_t capture_shadow_reference;
-  float _pad2;
+  /** First-hit and bounced closure masks for UV baking only. */
+  int bake_contributions;
   /** Minimum distance between a grid sample and a surface. Used to compute virtual offset. */
   float min_distance_to_surface;
   /** Maximum world scale offset an irradiance grid sample can be baked with. */

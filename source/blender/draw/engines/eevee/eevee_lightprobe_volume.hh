@@ -49,6 +49,8 @@ class IrradianceBake {
   SurfelBuf surfels_buf_;
   /** First moment of incoming light by color channel, for UV shading normals. */
   draw::StorageArrayBuffer<float4, 16> incident_buf_ = {"incident_buf_"};
+  /** Preserve first-hit emission separately from the illuminated surfel. */
+  draw::StorageArrayBuffer<float4, 16> bake_emission_buf_ = {"bake_emission_buf_"};
   /** Capture state. */
   CaptureInfoBuf capture_info_buf_;
   /** Framebuffer. */

@@ -121,11 +121,21 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
           if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
             ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
             int contribution = bake_contribution(cl);
-            if ((indirect & contribution) != 0 && cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
-              if ((contributions & BAKE_INDIRECT_LIGHTING) != 0 &&
-                  (contributions & BAKE_WORLD_LIGHTING) != 0 && contribution != BAKE_DIRECT_DIFFUSE)
-              {
-                /* Match the forward shader's dominant reflection or refraction direction. */
+            if ((contributions & BAKE_SURFEL_LIGHTING) != 0 &&
+                ((contributions | indirect) & contribution) != 0 &&
+                contribution != BAKE_DIRECT_DIFFUSE && cl.weight() > CLOSURE_WEIGHT_CUTOFF)
+            {
+              int2 pixel = int2(frag_co.xy) / bake.bake_sample_scale;
+              bool transmit = contribution == BAKE_DIRECT_TRANSMISSION;
+              int layer = transmit ? BAKE_REFRACTION_LAYER : BAKE_REFLECTION_LAYER;
+              float total = texelFetch(bake.bake_irradiance_tx, int3(pixel, 2), 0).w;
+              float3 light = float3(0.0f);
+              if (total > 0.0f) {
+                light = texelFetch(bake.bake_irradiance_tx, int3(pixel, layer), 0).rgb / total;
+              }
+              float3 weight = (colors & contribution) != 0 ? cl.color : float3(1.0f);
+              if ((contributions & BAKE_WORLD_LIGHTING) != 0 && (contributions & contribution) != 0) {
+                /* The first hit is the world, even though it is sampled from a probe. */
                 LightProbeRay ray = bxdf_lightprobe_ray(
                     util_tx, BsdfClosure::make(cl), sd.P, sd.N, thickness);
                 float lod = lightprobe::sphere::roughness_to_lod(ray.perceptual_roughness);
@@ -133,19 +143,15 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
                 area.offset = bake.bake_world_coord.xy;
                 area.scale = bake.bake_world_coord.z;
                 area.layer = bake.bake_world_coord.w;
-                int2 pixel = int2(frag_co.xy) / bake.bake_sample_scale;
-                int side = (contribution == BAKE_DIRECT_TRANSMISSION) ? 1 : 0;
-                float open = texelFetch(bake.bake_irradiance_tx, int3(pixel, side), 0).w;
-                float total = texelFetch(bake.bake_irradiance_tx, int3(pixel, 2), 0).w;
+                float open = texelFetch(bake.bake_irradiance_tx, int3(pixel, transmit ? 1 : 0), 0).w;
                 float visibility = (total > 0.0f) ? saturate(open / total) : 1.0f;
                 float3 world = kg.bake_spheres.sample_probe(ray.dominant_direction, lod, area).rgb;
-                bool albedo = (colors & contribution) != 0;
-                float3 reflected = (albedo ? cl.color : float3(1.0f)) * world;
-                value += reflected * visibility;
+                light += world * visibility;
                 if (shadow) {
-                  reference += reflected;
+                  reference += weight * world;
                 }
               }
+              value += weight * light;
             }
           }
         }
@@ -155,8 +161,8 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
           value = sd.emission;
         }
       }
-      if ((bake.bake_contributions & BAKE_INDIRECT_LIGHTING) != 0 &&
-          (indirect & BAKE_DIRECT_DIFFUSE) != 0)
+      if ((bake.bake_contributions & BAKE_SURFEL_LIGHTING) != 0 &&
+          ((bake.bake_contributions | indirect) & BAKE_DIRECT_DIFFUSE) != 0)
       {
         int2 pixel = int2(frag_co.xy) / bake.bake_sample_scale;
         const float3 N = dot(sd.bake_normal, sd.bake_normal) > 0.0f ? normalize(sd.bake_normal) :
@@ -167,7 +173,7 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
           float3 moment = texelFetch(bake.bake_irradiance_tx, int3(pixel, c), 0).xyz;
           incoming[c] = max(0.0f, dot(moment, N));
           if (shadow) {
-            float3 sky = texelFetch(bake.bake_irradiance_tx, int3(pixel, c + 3), 0).xyz;
+            float3 sky = texelFetch(bake.bake_irradiance_tx, int3(pixel, c + BAKE_SCENE_LAYERS), 0).xyz;
             unobstructed[c] = max(0.0f, dot(sky, N));
           }
         }

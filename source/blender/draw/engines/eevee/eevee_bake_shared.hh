@@ -50,12 +50,18 @@ static constexpr int BAKE_DIRECT_DIFFUSE = 1 << 0;
 static constexpr int BAKE_DIRECT_GLOSSY = 1 << 1;
 static constexpr int BAKE_DIRECT_TRANSMISSION = 1 << 2;
 static constexpr int BAKE_COMBINED_EMISSION = 1 << 3;
-static constexpr int BAKE_INDIRECT_LIGHTING = 1 << 4;
+static constexpr int BAKE_SURFEL_LIGHTING = 1 << 4;
 static constexpr int BAKE_DIRECT_LIGHTING = 1 << 5;
 static constexpr int BAKE_WORLD_LIGHTING = 1 << 6;
 /** Three-bit closure masks for direct light (bits 0-2), indirect light and material color. */
 static constexpr int BAKE_INDIRECT_SHIFT = 7;
 static constexpr int BAKE_COLOR_SHIFT = 10;
+
+/** Incident buffer layout per receiver. The optional reference follows the scene layers. */
+static constexpr int BAKE_REFLECTION_LAYER = 3;
+static constexpr int BAKE_REFRACTION_LAYER = 4;
+static constexpr int BAKE_SCENE_LAYERS = 5;
+static constexpr int BAKE_SHADOW_LAYERS = BAKE_SCENE_LAYERS + 3;
 
 /** Maximum super-sampling factor per axis. */
 static constexpr int BAKE_AA_SAMPLES_MAX = 8;

@@ -388,7 +388,7 @@ void bake_gather_irradiance(Depsgraph *depsgraph,
   const int64_t stride = irradiance.size() / layers;
   threading::parallel_for(positions.index_range(), 512, [&](IndexRange range) {
     for (const int i : range) {
-      float4 moment[6];
+      float4 moment[BAKE_SHADOW_LAYERS];
       std::fill_n(moment, layers, float4(0.0f));
       float weight_sum = 0.0f;
       tree.foreach_in_radius(positions[i], radius, [&](const int j, const float distance_sq) {
@@ -408,8 +408,7 @@ void bake_gather_irradiance(Depsgraph *depsgraph,
           weight *= confidence[j];
         }
         for (int c = 0; c < layers; c++) {
-          const int64_t offset = c < 3 ? 0 : surfels.size() * 3;
-          moment[c] += incident[offset + j * 3 + c % 3] * weight;
+          moment[c] += incident[int64_t(j) * layers + c] * weight;
         }
         weight_sum += weight;
       });

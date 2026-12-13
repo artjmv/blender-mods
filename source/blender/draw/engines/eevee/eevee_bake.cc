@@ -318,6 +318,12 @@ static bool bake_material_draw(RenderEngine &engine,
     coverage.reinitialize(int64_t(image.width) * image.height);
     coverage.fill(0);
   }
+  /* Mask each lobe before capture. A ray reaching the world or an emitter directly is
+   * direct light even though EEVEE evaluates it with the probe pipeline. */
+  int contributions = (direct ? direct_lobes : 0) |
+                      ((indirect ? indirect_lobes : 0) << BAKE_INDIRECT_SHIFT) |
+                      (color_lobes << BAKE_COLOR_SHIFT);
+  const bool capture = indirect || (direct && (world || emission));
   draw::Texture irradiance_tx("Bake irradiance");
   std::unique_ptr<Instance> lighting;
   if (direct || indirect) {
@@ -341,13 +347,13 @@ static bool bake_material_draw(RenderEngine &engine,
                               vertices[corner_verts[tri[1]]] * v +
                               vertices[corner_verts[tri[2]]] * (1.0f - u - v);
       positions.append(math::transform_point(object.object_to_world(), position));
-      if (indirect) {
+      if (capture) {
         const float3 e1 = vertices[corner_verts[tri[1]]] - vertices[corner_verts[tri[0]]];
         const float3 e2 = vertices[corner_verts[tri[2]]] - vertices[corner_verts[tri[0]]];
         const float3x3 transform(object.object_to_world());
         normals.append(math::normalize(math::cross(transform * e1, transform * e2)));
       }
-      if (indirect || !coverage.is_empty()) {
+      if (capture || !coverage.is_empty()) {
         indices.append(int(i));
       }
     }
@@ -355,7 +361,7 @@ static bool bake_material_draw(RenderEngine &engine,
       lighting = std::make_unique<Instance>();
       lighting->draw_ctx = &draw_ctx;
       lighting->init_light_bake(engine.depsgraph, DRW_manager_get());
-      lighting->volume_probes.bake.texture_bake_receivers_sync(positions, indirect);
+      lighting->volume_probes.bake.texture_bake_receivers_sync(positions, capture);
       lighting->render_sync();
       while (lighting->materials.queued_shaders_count > 0) {
         GPU_pass_cache_wait_for_all();
@@ -366,9 +372,10 @@ static bool bake_material_draw(RenderEngine &engine,
             *lighting, object, mesh, pixels, indices, extent.x / image.width, positions, coverage);
       }
       lighting->sampling.step();
-      if (indirect) {
+      if (capture) {
         gpu::FrameBuffer *target = GPU_framebuffer_active_get();
-        const BakeIndirectOptions options{shadow, !coverage.is_empty(), world, emission};
+        const BakeIndirectOptions options{
+            shadow, !coverage.is_empty(), world, emission, contributions};
         const int layers = options.layer_count();
         Array<float4> irradiance(layers * int64_t(image.width) * image.height, float4(0.0f));
         lighting->uniform_data.push_update();
@@ -400,10 +407,8 @@ static bool bake_material_draw(RenderEngine &engine,
     irradiance_tx.ensure_2d_array(gpu::TextureFormat::SFLOAT_32_32_32_32, int2(1), 3);
     irradiance_tx.clear(float4(0.0f));
   }
-  int contributions = direct_lobes | (indirect_lobes << BAKE_INDIRECT_SHIFT) |
-                      (color_lobes << BAKE_COLOR_SHIFT);
   SET_FLAG_FROM_TEST(contributions, world, BAKE_WORLD_LIGHTING);
-  SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_INDIRECT_LIGHTING);
+  SET_FLAG_FROM_TEST(contributions, has_irradiance, BAKE_SURFEL_LIGHTING);
   SET_FLAG_FROM_TEST(contributions, direct, BAKE_DIRECT_LIGHTING);
   SET_FLAG_FROM_TEST(
       contributions, combined && (pass_filter & R_BAKE_PASS_FILTER_EMIT), BAKE_COMBINED_EMISSION);

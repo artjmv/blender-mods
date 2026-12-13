@@ -782,6 +782,7 @@ void IrradianceBake::sync()
     pass.init();
     /* Apply lights contribution to scene surfel representation. */
     pass.shader_set(inst_.shaders.static_shader_get(SURFEL_LIGHT));
+    pass.bind_ssbo(BAKE_EMISSION_BUF_SLOT, &bake_emission_buf_);
     pass.bind_ssbo(SURFEL_BUF_SLOT, &surfels_buf_);
     pass.bind_ssbo(CAPTURE_BUF_SLOT, &capture_info_buf_);
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
@@ -882,6 +883,7 @@ void IrradianceBake::sync()
       PassSimple::Sub &sub = pass.sub("RayEval");
       sub.shader_set(inst_.shaders.static_shader_get(SURFEL_RAY));
       sub.bind_ssbo(0, &incident_buf_);
+      sub.bind_ssbo(BAKE_EMISSION_BUF_SLOT, &bake_emission_buf_);
       sub.bind_ssbo(SURFEL_BUF_SLOT, &surfels_buf_);
       sub.bind_ssbo(CAPTURE_BUF_SLOT, &capture_info_buf_);
       sub.bind_resources(inst_.sphere_probes);
@@ -1272,16 +1274,18 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   /* Rays escaping the scene must sample the captured world, including environment maps. */
   capture_info_buf_.capture_texture = true;
   capture_info_buf_.capture_shadow_reference = options.shadow_reference;
+  capture_info_buf_.bake_contributions = options.contributions;
   capture_info_buf_.capture_world_indirect = options.world;
   const SphereProbeData &world_data = inst_.light_probes.world_sphere_;
   capture_info_buf_.world_atlas_coord = world_data.atlas_coord;
-  capture_scene_surfels(float4x4::identity(), "Combined Indirect", true);
+  capture_scene_surfels(float4x4::identity(), "Bake Surface Lighting", true);
   if (do_break_ || capture_info_buf_.surfel_len == 0) {
     return false;
   }
   const int layers = options.layer_count();
   incident_buf_.resize(int64_t(capture_info_buf_.surfel_len) * layers);
   incident_buf_.clear_to_zero();
+  bake_emission_buf_.resize(capture_info_buf_.surfel_len);
   surfels_lights_eval();
   inst_.sampling.init_bake_samples(inst_.scene->eevee.taa_render_samples);
   while (!inst_.sampling.finished()) {
