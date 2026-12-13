@@ -22,6 +22,7 @@
  * `y == 0` (uv `v == 0.0`).
  */
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -58,6 +59,7 @@
 #include "GPU_pass.hh"
 #include "GPU_shader.hh"
 #include "GPU_state.hh"
+#include "GPU_storage_buffer.hh"
 #include "GPU_texture.hh"
 #include "GPU_uniform_buffer.hh"
 #include "GPU_vertex_buffer.hh"
@@ -84,7 +86,85 @@ namespace blender::eevee {
 struct BakeVert {
   float pos[3];
   float uv[2];
+  float nor[3];
 };
+
+struct BakeAOTriangle {
+  float3 a, b, c;
+};
+
+/** Emit nodes in traversal order so the GPU needs neither recursion nor a per-ray stack. */
+static void bake_ao_build_nodes(MutableSpan<BakeAOTriangle> tris, Vector<BakeAONode> &nodes)
+{
+  const int index = nodes.size();
+  nodes.append(BakeAONode{});
+  if (tris.size() == 1) {
+    const BakeAOTriangle &tri = tris.first();
+    nodes[index].origin = tri.a;
+    nodes[index].edge_or_max = float4(tri.b - tri.a, 0.0f);
+    nodes[index].edge = float4(tri.c - tri.a, 0.0f);
+    return;
+  }
+  float3 lower(FLT_MAX), upper(-FLT_MAX);
+  for (const BakeAOTriangle &tri : tris) {
+    lower = math::min(lower, math::min(tri.a, math::min(tri.b, tri.c)));
+    upper = math::max(upper, math::max(tri.a, math::max(tri.b, tri.c)));
+  }
+  const float3 extent = upper - lower;
+  const int axis = math::dominant_axis(extent);
+  const int mid = tris.size() / 2;
+  const auto compare = [axis](const BakeAOTriangle &a, const BakeAOTriangle &b) {
+    return a.a[axis] + a.b[axis] + a.c[axis] < b.a[axis] + b.b[axis] + b.c[axis];
+  };
+  std::nth_element(tris.begin(), tris.begin() + mid, tris.end(), compare);
+  bake_ao_build_nodes(tris.take_front(mid), nodes);
+  bake_ao_build_nodes(tris.drop_front(mid), nodes);
+  nodes[index].origin = lower;
+  nodes[index].edge_or_max = float4(upper, 0.0f);
+  nodes[index].escape = nodes.size();
+}
+
+static gpu::StorageBuf *bake_ao_scene(Depsgraph *depsgraph, BakeUniform &uniform)
+{
+  Vector<BakeAOTriangle> triangles;
+  DEGObjectIterSettings settings = {};
+  settings.depsgraph = depsgraph;
+  settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS;
+  DEG_OBJECT_ITER_BEGIN (&settings, ob) {
+    if (ob->type != OB_MESH || (ob->visibility_flag & OB_HIDE_SHADOW)) {
+      continue;
+    }
+    const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
+    if (!mesh) {
+      continue;
+    }
+    const Span<float3> vertices = mesh->vert_positions();
+    const Span<int> corners = mesh->corner_verts();
+    const auto world = [&](const int corner) {
+      return math::transform_point(ob->object_to_world(), vertices[corners[corner]]);
+    };
+    for (const int3 tri : mesh->corner_tris()) {
+      triangles.append({world(tri.x), world(tri.y), world(tri.z)});
+    }
+  }
+  DEG_OBJECT_ITER_END;
+  const int64_t count = triangles.is_empty() ? 0 : triangles.size() * 2 - 1;
+  if (count > INT_MAX || count * sizeof(BakeAONode) > GPU_max_storage_buffer_size()) {
+    return nullptr;
+  }
+  Vector<BakeAONode> nodes;
+  nodes.reserve(count);
+  if (count != 0) {
+    bake_ao_build_nodes(triangles, nodes);
+  }
+  else {
+    /* Keep a valid binding even if no object casts shadows. */
+    nodes.append(BakeAONode{});
+  }
+  uniform.ao_node_count = int(count);
+  return GPU_storagebuf_create_ex(nodes.size() * sizeof(BakeAONode),
+                                  nodes.data(), GPU_USAGE_STATIC, "Bake AO geometry");
+}
 
 /**
  * Convert a bake pass type to the pass handled by the bake shader.
@@ -94,6 +174,8 @@ struct BakeVert {
 static int bake_shader_pass_get(const eScenePassType pass_type)
 {
   switch (pass_type) {
+    case SCE_PASS_AO:
+      return BAKE_PASS_AO;
     case SCE_PASS_POSITION:
       return BAKE_PASS_POSITION;
     case SCE_PASS_UV:
@@ -144,6 +226,7 @@ static bool bake_is_projected(const BakePixel pixel_array[], const size_t pixels
 static bool bake_verts_build(const Mesh &mesh,
                              const BakeTargets &targets,
                              const BakeImage &image,
+                             const float3x3 *normal_matrix,
                              Vector<BakeVert> &verts)
 {
   const bke::AttributeAccessor attributes = mesh.attributes();
@@ -166,6 +249,7 @@ static bool bake_verts_build(const Mesh &mesh,
   bke::mesh::corner_tris_calc(
       mesh.vert_positions(), mesh.faces(), mesh.corner_verts(), corner_tris);
 
+  const Span<float3> normals = normal_matrix ? mesh.corner_normals() : Span<float3>();
   const Span<int> tri_faces = mesh.corner_tri_faces();
   const Span<float3> vert_positions = mesh.vert_positions();
   const Span<int> corner_verts = mesh.corner_verts();
@@ -215,6 +299,9 @@ static bool bake_verts_build(const Mesh &mesh,
       BakeVert vert = {};
       copy_v3_v3(vert.pos, pos);
       copy_v2_v2(vert.uv, uv);
+      if (normal_matrix) {
+        copy_v3_v3(vert.nor, math::normalize(*normal_matrix * normals[corner]));
+      }
       verts.append(vert);
     }
   }
@@ -700,7 +787,11 @@ void bake_from_object(RenderEngine *engine,
   const BakeImage &image = targets->images[engine->bake.image_id];
 
   Vector<BakeVert> verts;
-  if (!material_pass && !bake_verts_build(*mesh, *targets, image, verts)) {
+  const bool ao = shader_pass == BAKE_PASS_AO;
+  const float3x3 normal_matrix = math::transpose(float3x3(object->world_to_object()));
+  if (!material_pass &&
+      !bake_verts_build(*mesh, *targets, image, ao ? &normal_matrix : nullptr, verts))
+  {
     BKE_reportf(engine->reports,
                 RPT_ERROR,
                 "EEVEE bake: object \"%s\" has no UV map to bake to",
@@ -742,8 +833,10 @@ void bake_from_object(RenderEngine *engine,
   gpu::Shader *shader = nullptr;
   gpu::UniformBuf *ubo = nullptr;
   gpu::Batch *batch = nullptr;
+  std::unique_ptr<gpu::StorageBuf, decltype(&GPU_storagebuf_free)> ao_buf(
+      nullptr, GPU_storagebuf_free);
   if (!material_pass) {
-    shader = GPU_shader_create_from_info_name("eevee_bake_data");
+    shader = GPU_shader_create_from_info_name(ao ? "eevee_bake_ao" : "eevee_bake_data");
     if (shader == nullptr) {
       BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the bake shader");
       DRW_render_context_disable(engine->re);
@@ -754,6 +847,20 @@ void bake_from_object(RenderEngine *engine,
     bake_uni.model_matrix = float4x4(object->object_to_world());
     bake_uni.uv_offset = float2(image.uv_offset[0], image.uv_offset[1]);
     bake_uni.pass_type = shader_pass;
+    if (ao) {
+      /* Distribute the render sample budget over the subpixels, at least one ray each. */
+      const int grid = aa_samples * aa_samples;
+      bake_uni.ao_samples = 1 + (scene->eevee.taa_render_samples - 1) / grid;
+      const float distance = scene->eevee.fast_gi_distance;
+      bake_uni.ao_distance = distance > 0.0f ? distance : FLT_MAX;
+      ao_buf.reset(bake_ao_scene(engine->depsgraph, bake_uni));
+      if (!ao_buf) {
+        BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: AO geometry exceeds GPU buffer limits");
+        GPU_shader_free(shader);
+        DRW_render_context_disable(engine->re);
+        return;
+      }
+    }
 
     ubo = GPU_uniformbuf_create_ex(
         sizeof(BakeUniform), &bake_uni, "eevee_bake_uniform");
@@ -761,6 +868,7 @@ void bake_from_object(RenderEngine *engine,
     GPUVertFormat format = {0};
     GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
     GPU_vertformat_attr_add(&format, "uv", gpu::VertAttrType::SFLOAT_32_32);
+    GPU_vertformat_attr_add(&format, "nor", gpu::VertAttrType::SFLOAT_32_32_32);
     gpu::VertBuf *vbo = GPU_vertbuf_create_with_format(format);
     GPU_vertbuf_data_alloc(*vbo, uint(verts.size()));
     for (const int i : verts.index_range()) {
@@ -784,6 +892,7 @@ void bake_from_object(RenderEngine *engine,
                                                  true,
                                                  err_out);
   if (offscreen == nullptr) {
+    ao_buf.reset();
     BKE_reportf(engine->reports, RPT_ERROR, "EEVEE bake: %s", err_out);
     if (batch) {
       GPU_batch_discard(batch);
@@ -835,7 +944,14 @@ void bake_from_object(RenderEngine *engine,
     if (ubo_binding >= 0) {
       GPU_uniformbuf_bind(ubo, ubo_binding);
     }
+    if (ao_buf) {
+      GPU_storagebuf_bind(ao_buf.get(), GPU_shader_get_ssbo_binding(shader, "ao_nodes"));
+    }
     GPU_batch_draw(batch);
+    if (ao_buf) {
+      GPU_storagebuf_unbind(ao_buf.get());
+      ao_buf.reset();
+    }
   }
   GPU_finish();
   GPU_offscreen_unbind(offscreen, false);

@@ -980,6 +980,10 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         row.enabled = False
         row.prop(settings, "use_multires")
         layout.prop(scene.eevee, "bake_type")
+        if bake_type == 'AO':
+            col = layout.column(align=True)
+            col.prop(scene.eevee, "fast_gi_distance", text="Distance")
+            col.prop(scene.eevee, "taa_render_samples", text="Render Samples")
         if bake_type == 'COMBINED':
             row = layout.row()
             row.enabled = False

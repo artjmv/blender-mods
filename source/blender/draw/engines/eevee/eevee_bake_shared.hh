@@ -25,6 +25,16 @@ namespace blender::eevee {
  */
 static constexpr int BAKE_PASS_POSITION = 1;
 static constexpr int BAKE_PASS_UV = 2;
+static constexpr int BAKE_PASS_AO = 3;
+
+/** Depth-first traversal. Internal nodes store bounds and the first node after the subtree.
+ * Leaves store a triangle origin and its two edges. */
+struct BakeAONode {
+  packed_float3 origin;
+  int escape;
+  float4 edge_or_max;
+  float4 edge;
+};
 
 /* Material bake channel selectors shared by the draw pass and the fragment shader. */
 static constexpr int BAKE_MATERIAL_NORMAL = 0;
@@ -57,7 +67,10 @@ struct BakeUniform {
   float2 uv_offset;
   /** One of the `BAKE_PASS_*` constants. */
   int pass_type;
-  int _pad;
+  int ao_samples;
+  float ao_distance;
+  int ao_node_count;
+  int2 _pad;
 };
 
 #ifndef GPU_SHADER

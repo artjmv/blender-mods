@@ -8646,6 +8646,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
        0,
        "Combined",
        "Bake direct lighting, diffuse interreflection and emission"},
+      {EEVEE_BAKE_AO, "AO", 0, "Ambient Occlusion", "Bake cosine-weighted hemisphere visibility"},
       {EEVEE_BAKE_SHADOW, "SHADOW", 0, "Shadow", "Bake the ratio of scene lighting to unobstructed lighting"},
       {EEVEE_BAKE_NORMAL, "NORMAL", 0, "Normal", "Bake the world space normals"},
       {EEVEE_BAKE_POSITION, "POSITION", 0, "Position", "Bake the world space positions"},

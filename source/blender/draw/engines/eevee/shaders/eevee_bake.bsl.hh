@@ -14,6 +14,9 @@
 #pragma once
 
 #include "eevee_bake_shared.hh"
+#include "gpu_shader_math_matrix_construct.bsl.hh"
+#include "gpu_shader_math_vector_reduce.bsl.hh"
+#include "gpu_shader_sampling.bsl.hh"
 
 namespace eevee::bake {
 
@@ -22,11 +25,13 @@ struct VertIn {
   [[attribute(0)]] float3 pos;
   /** Bake UV, in the [0..1] range of the whole UDIM grid. */
   [[attribute(1)]] float2 uv;
+  [[attribute(2)]] float3 nor;
 };
 
 struct VertOut {
   [[smooth]] float3 world_position;
   [[smooth]] float2 uv;
+  [[smooth]] float3 world_normal;
 };
 
 struct Resources {
@@ -48,6 +53,7 @@ void data_vert([[resource_table]] const Resources &srt,
 
   v_out.world_position = world_position.xyz;
   v_out.uv = vert_in.uv;
+  v_out.world_normal = vert_in.nor;
 
   /* UV space is the clip space of the bake target. */
   float2 uv_local = vert_in.uv - srt.bake_uni.uv_offset;
@@ -69,5 +75,74 @@ void data_frag([[resource_table]] const Resources &srt,
 }
 
 PipelineGraphic data(data_vert, data_frag);
+
+struct AOResources {
+  [[storage(0, read)]] const BakeAONode (&ao_nodes)[];
+
+  bool occluded(float3 P, float3 D, float max_distance, int count) const
+  {
+    float3 inv = 1.0f / mix(D, float3(1e-20f), lessThan(abs(D), float3(1e-20f)));
+    int i = 0;
+    while (i < count) {
+      BakeAONode node = ao_nodes[i];
+      if (node.escape != 0) {
+        float3 a = (float3(node.origin) - P) * inv;
+        float3 b = (node.edge_or_max.xyz - P) * inv;
+        float near_t = max(0.0f, reduce_max(min(a, b)));
+        float far_t = min(max_distance, reduce_min(max(a, b)));
+        i = (near_t <= far_t) ? i + 1 : node.escape;
+        continue;
+      }
+      i++;
+      /* Two-sided ray-triangle intersection. Stop at the first blocker. */
+      float3 p = cross(D, node.edge.xyz);
+      float det = dot(node.edge_or_max.xyz, p);
+      if (det == 0.0f) {
+        continue;
+      }
+      float3 delta = P - float3(node.origin);
+      float3 q = cross(delta, node.edge_or_max.xyz);
+      float u = dot(delta, p) / det;
+      float v = dot(D, q) / det;
+      float t = dot(node.edge.xyz, q) / det;
+      if (u >= 0.0f && v >= 0.0f && u + v <= 1.0f && t > 0.0f && t < max_distance) {
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+[[fragment]]
+void ao_frag([[resource_table]] const Resources &srt,
+             [[resource_table]] const AOResources &scene,
+             [[in]] const VertOut &v_out,
+             [[frag_coord]] const float4 frag_co,
+             [[out]] FragOut &frag_out)
+{
+  float3 N = normalize(v_out.world_normal);
+  float3 P = v_out.world_position;
+  float3 Ng = normalize(cross(gpu_dfdx(P), gpu_dfdy(P)));
+  Ng = dot(Ng, N) < 0.0f ? -Ng : Ng;
+  P += Ng * max(1e-6f, reduce_max(abs(P)) * 1e-6f);
+  float3x3 basis = from_up_axis(N);
+  int samples = srt.bake_uni.ao_samples;
+  float2 jitter = random::interleaved_gradient_2d(frag_co.xy, float2(0.0f, 1.0f), float2(0.0f));
+  int visible = 0;
+  for (int i = 0; i < samples; i++) {
+    float2 xi = fract(random::hammersley_2d(i, samples) + jitter);
+    /* Avoid exactly tangent rays at the origin of the sequence. */
+    xi.x = max(xi.x, 1e-7f);
+    float3 D = basis * sample_cos_hemisphere(xi);
+    if (dot(D, Ng) > 0.0f &&
+        !scene.occluded(P, D, srt.bake_uni.ao_distance, srt.bake_uni.ao_node_count))
+    {
+      visible++;
+    }
+  }
+  frag_out.result = float4(float3(float(visible) / float(samples)), 1.0f);
+}
+
+PipelineGraphic ao(data_vert, ao_frag);
 
 }  // namespace eevee::bake

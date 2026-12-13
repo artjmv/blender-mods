@@ -2737,6 +2737,7 @@ enum eEEVEEBakeType : int {
   EEVEE_BAKE_TRANSMISSION = 7,
   EEVEE_BAKE_COMBINED = 8,
   EEVEE_BAKE_SHADOW = 9,
+  EEVEE_BAKE_AO = 10,
 };
 
 struct SceneEEVEE {
