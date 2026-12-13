@@ -370,8 +370,9 @@ static bool bake_material_draw(RenderEngine &engine,
     draw_ctx.release_data();
     return false;
   }
-  /* Only individual lighting passes and Shadow mask opaque intersections. */
-  if ((surface_pass || shadow) && (direct || indirect)) {
+  /* Combined must use the same per-sample contact mask and visibility-filtered gather
+   * as its individual lighting passes. Leave unlit material outputs untouched. */
+  if (direct || indirect) {
     coverage.reinitialize(int64_t(image.width) * image.height);
     coverage.fill(0);
   }
