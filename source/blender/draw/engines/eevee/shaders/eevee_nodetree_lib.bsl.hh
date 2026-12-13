@@ -63,6 +63,7 @@ struct ShadingData {
   packed_float3 N;
   /** Weighted sum of BSDF normals before stochastic closure selection (texture bake only). */
   packed_float3 bake_normal;
+  packed_float3 bake_view;
   packed_float3 bake_diffuse;
   packed_float3 bake_glossy;
   packed_float3 bake_transmission;
@@ -1127,8 +1128,13 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
     coords.incoming = -P;
   }
   else {
-    coords.reflect = -reflect(view.world_incident_vector(P), N);
-    coords.incoming = view.world_incident_vector(P);
+    if (kg.pipe.is_bake_material) [[static_branch]] {
+      coords.incoming = sd.bake_view;
+    }
+    else {
+      coords.incoming = view.world_incident_vector(P);
+    }
+    coords.reflect = -reflect(coords.incoming, N);
   }
   return coords;
 }

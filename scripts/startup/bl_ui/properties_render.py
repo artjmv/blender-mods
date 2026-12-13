@@ -975,7 +975,7 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         elif bake_type == 'COMBINED':
             bake.pass_filter = settings.pass_filter - {'COLOR'}
 
-        # EEVEE currently only supports baking from above the active surface.
+        # Multires baking is not available in EEVEE.
         row = layout.row()
         row.enabled = False
         row.prop(settings, "use_multires")
@@ -984,9 +984,9 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
             col = layout.column(align=True)
             col.prop(scene.eevee, "fast_gi_distance", text="Distance")
             col.prop(scene.eevee, "bake_ao_samples")
-        if bake_type == 'COMBINED':
+        if bake_type in {'COMBINED', 'DIFFUSE', 'GLOSSY', 'TRANSMISSION', 'EMIT', 'SHADOW'}:
             row = layout.row()
-            row.enabled = False
+            row.active = scene.camera is not None
             row.prop(settings, "view_from")
 
 

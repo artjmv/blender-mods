@@ -42,10 +42,13 @@
 #include "BLI_vector.hh"
 
 #include "BKE_attribute.hh"
+#include "BKE_camera.h"
 #include "BKE_material.hh"
 #include "BKE_mesh.hh"
 #include "BKE_object.hh"
 #include "BKE_report.hh"
+
+#include "DEG_depsgraph_query.hh"
 
 #include "GPU_batch.hh"
 #include "GPU_capabilities.hh"
@@ -503,7 +506,27 @@ static bool bake_material_draw(RenderEngine &engine,
     manager.begin_sync();
     const draw::ResourceHandleRange handle = manager.resource_handle(draw::ObjectRef(&object));
     draw::View view("Bake material");
-    view.sync(float4x4::identity(), float4x4::identity());
+    const Scene &scene = *DEG_get_evaluated_scene(engine.depsgraph);
+    const Object *camera = scene.camera;
+    if (camera && scene.r.bake.view_from == R_BAKE_VIEW_FROM_ACTIVE_CAMERA &&
+        !ELEM(channel, BAKE_MATERIAL_NORMAL, BAKE_MATERIAL_ROUGHNESS))
+    {
+      /* Only shading uses this view. Rasterization stays in UV space, including texels
+       * outside the camera frustum. */
+      CameraParams params;
+      BKE_camera_params_init(&params);
+      BKE_camera_params_from_object(&params, camera);
+      BKE_camera_params_compute_viewplane(
+          &params, scene.r.xsch, scene.r.ysch, scene.r.xasp, scene.r.yasp);
+      BKE_camera_params_compute_matrix(&params);
+      float4x4 camera_to_world = camera->object_to_world();
+      camera_to_world.view<3, 3>() = math::normalize(float3x3(camera_to_world));
+      view.sync(math::invert(camera_to_world), float4x4(params.winmat));
+      contributions |= BAKE_VIEW_CAMERA;
+    }
+    else {
+      view.sync(float4x4::identity(), float4x4::identity());
+    }
 
     UniformDataModule uniforms;
     uniforms.pipeline.ray_type = RAY_TYPE_CAMERA;

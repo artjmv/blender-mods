@@ -45,6 +45,25 @@ struct SurfaceBakeMaterialFragOut {
   [[frag_color(0)]] float4 color;
 };
 
+/* Match Cycles init_from_bake: keep grazing rays above the smooth normal and blend
+ * back-facing texels toward Above Surface, without crossing the geometric normal. */
+float3 bake_view_direction(const ShadingData &sd, const ViewMatrices view)
+{
+  float3 V = view.is_perspective() ? safe_normalize(view.position() - sd.P) : view.forward();
+  const float NV = dot(sd.N, V);
+  if (NV <= 0.2f) {
+    V = normalize(V + sd.N * (0.2f - NV));
+  }
+  if (NV <= 0.0f) {
+    V = normalize(mix(V, float3(sd.N), saturate(-NV)));
+  }
+  const float NgV = dot(sd.Ng, V);
+  if (NgV <= 1e-5f) {
+    V = normalize(V + sd.Ng * (1e-5f - NgV));
+  }
+  return V;
+}
+
 [[fragment]]
 void surf_bake_material([[resource_table]] KernelGlobals &kg,
                         [[resource_table]] const PipelineConstants &pipe,
@@ -67,6 +86,9 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
     barycentric_co = bary_co;
   }
   init_globals_mesh(interp, sd, barycentric_co);
+  const float3 V = (bake.bake_contributions & BAKE_VIEW_CAMERA) != 0 ?
+                       bake_view_direction(sd, views.get(0)) : float3(sd.N);
+  sd.bake_view = V;
   nodetree_surface(kg, sd, 0.0f);
   float3 value = float3(0.0f);
   switch (bake.bake_channel) {
@@ -100,7 +122,7 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
             /* Vary blue noise without moving the UV receiver. */
             float2 noise_co = frag_co.xy + float2(17.0f, 29.0f) * float(sample_id);
             light::EvalCtx<false> ctx;
-            forward_direct_light_eval(kg, sd, resource_id, thickness, noise_co, sd.N, 0.0f, ctx);
+            forward_direct_light_eval(kg, sd, resource_id, thickness, noise_co, V, 0.0f, ctx);
             for (uint i = 0u; i < 3; i++) [[unroll]] {
               if (kg.light_eval.inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
                 ClosureUndetermined cl = sd.closure_get_resolved(pipe, uchar(i), 1.0f);
@@ -128,6 +150,8 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
               int2 pixel = int2(frag_co.xy) / bake.bake_sample_scale;
               bool transmit = contribution == BAKE_DIRECT_TRANSMISSION;
               int layer = transmit ? BAKE_REFRACTION_LAYER : BAKE_REFLECTION_LAYER;
+              /* Surfel hits and visibility still approximate a normal-axis lobe. The
+               * World lookup itself follows the view-dependent EEVEE closure ray. */
               float total = texelFetch(bake.bake_irradiance_tx, int3(pixel, 2), 0).w;
               float3 light = float3(0.0f);
               if (total > 0.0f) {
@@ -137,7 +161,7 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
               if ((contributions & BAKE_WORLD_LIGHTING) != 0 && (contributions & contribution) != 0) {
                 /* The first hit is the world, even though it is sampled from a probe. */
                 LightProbeRay ray = bxdf_lightprobe_ray(
-                    util_tx, BsdfClosure::make(cl), sd.P, sd.N, thickness);
+                    util_tx, BsdfClosure::make(cl), sd.P, V, thickness);
                 float lod = lightprobe::sphere::roughness_to_lod(ray.perceptual_roughness);
                 SphereProbeUvArea area;
                 area.offset = bake.bake_world_coord.xy;
