@@ -14,6 +14,7 @@
 #pragma once
 
 #include "eevee_bake_shared.hh"
+#include "eevee_defines.hh"
 #include "gpu_shader_math_matrix_construct.bsl.hh"
 #include "gpu_shader_math_vector_reduce.bsl.hh"
 #include "gpu_shader_sampling.bsl.hh"
@@ -78,6 +79,7 @@ PipelineGraphic data(data_vert, data_frag);
 
 struct AOResources {
   [[storage(0, read)]] const BakeAONode (&ao_nodes)[];
+  [[storage(1, read)]] const float4 (&ao_noise)[];
 
   bool occluded(float3 P, float3 D, float max_distance, int count) const
   {
@@ -127,12 +129,22 @@ void ao_frag([[resource_table]] const Resources &srt,
   P += Ng * max(1e-6f, reduce_max(abs(P)) * 1e-6f);
   float3x3 basis = from_up_axis(N);
   int samples = srt.bake_uni.ao_samples;
-  float2 jitter = random::pcg_3d(float3(frag_co.xy, 0.0f)).xy;
+  /* Share one low-discrepancy sequence across the entire output texel, even when each
+   * subpixel only receives one ray. Rotate it with EEVEE's blue noise at output resolution. */
+  int axis = srt.bake_uni.ao_grid_size;
+  int grid = axis * axis;
+  int2 pixel = int2(frag_co.xy) / axis;
+  int2 sub = int2(frag_co.xy) - pixel * axis;
+  int2 coord = pixel % int2(UTIL_TEX_SIZE);
+  float4 noise = scene.ao_noise[coord.y * UTIL_TEX_SIZE + coord.x];
+  int offset = sub.y * axis + sub.x + int(noise.z * float(grid));
   int visible = 0;
   for (int i = 0; i < samples; i++) {
-    float2 xi = fract(random::hammersley_2d(i, samples) + jitter);
-    /* Avoid exactly tangent rays at the origin of the sequence. */
-    xi.x = max(xi.x, 1e-7f);
+    /* Cycle the assignment to avoid locking each subpixel to one azimuth. */
+    int index = i * grid + (offset + i) % grid;
+    float2 xi = random::hammersley_2d(index, samples * grid);
+    xi.x += (noise.x + 0.5f / 256.0f) / float(samples * grid);
+    xi.y = fract(xi.y + noise.y);
     float3 D = basis * sample_cos_hemisphere(xi);
     if (dot(D, Ng) > 0.0f &&
         !scene.occluded(P, D, srt.bake_uni.ao_distance, srt.bake_uni.ao_node_count))

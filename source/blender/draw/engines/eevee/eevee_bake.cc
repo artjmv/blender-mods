@@ -78,6 +78,7 @@
 #include "eevee_bake.hh"
 #include "eevee_bake_shared.hh"
 #include "eevee_instance.hh"
+#include "eevee_lut.hh"
 #include "eevee_shader.hh"
 
 namespace blender::eevee {
@@ -833,6 +834,7 @@ void bake_from_object(RenderEngine *engine,
   gpu::Shader *shader = nullptr;
   gpu::UniformBuf *ubo = nullptr;
   gpu::Batch *batch = nullptr;
+  int rays_per_fragment = 1;
   std::unique_ptr<gpu::StorageBuf, decltype(&GPU_storagebuf_free)> ao_buf(
       nullptr, GPU_storagebuf_free);
   if (!material_pass) {
@@ -853,7 +855,9 @@ void bake_from_object(RenderEngine *engine,
       const int samples = eevee.bake_ao_samples > 0 ? eevee.bake_ao_samples :
                                                      eevee.taa_render_samples;
       const int grid = aa_samples * aa_samples;
-      bake_uni.ao_samples = 1 + (samples - 1) / grid;
+      rays_per_fragment = 1 + (samples - 1) / grid;
+      bake_uni.ao_samples = rays_per_fragment;
+      bake_uni.ao_grid_size = aa_samples;
       const float distance = scene->eevee.fast_gi_distance;
       bake_uni.ao_distance = distance > 0.0f ? distance : FLT_MAX;
       ao_buf.reset(bake_ao_scene(engine->depsgraph, bake_uni));
@@ -948,12 +952,31 @@ void bake_from_object(RenderEngine *engine,
       GPU_uniformbuf_bind(ubo, ubo_binding);
     }
     if (ao_buf) {
+      gpu::StorageBuf *noise = GPU_storagebuf_create_ex(
+          sizeof(lut::blue_noise), lut::blue_noise, GPU_USAGE_STATIC, "Bake AO blue noise");
+      GPU_storagebuf_bind(noise, GPU_shader_get_ssbo_binding(shader, "ao_noise"));
       GPU_storagebuf_bind(ao_buf.get(), GPU_shader_get_ssbo_binding(shader, "ao_nodes"));
-    }
-    GPU_batch_draw(batch);
-    if (ao_buf) {
+
+      /* Bound the duration of individual draws at high sample counts. Scissoring keeps UV
+       * derivatives and the noise sequence continuous across strips. */
+      constexpr int ray_budget = 16 * 1024 * 1024;
+      const int rows = std::max(1, ray_budget / rays_per_fragment / tex_width);
+      GPU_scissor_test(true);
+      for (int y = 0; y < tex_height; y += rows) {
+        GPU_scissor(0, y, tex_width, std::min(rows, tex_height - y));
+        GPU_batch_draw(batch);
+        if (y + rows < tex_height) {
+          GPU_flush();
+        }
+      }
+      GPU_scissor_test(false);
+      GPU_storagebuf_unbind(noise);
+      GPU_storagebuf_free(noise);
       GPU_storagebuf_unbind(ao_buf.get());
       ao_buf.reset();
+    }
+    else {
+      GPU_batch_draw(batch);
     }
   }
   GPU_finish();

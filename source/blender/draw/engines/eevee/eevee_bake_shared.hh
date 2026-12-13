@@ -70,7 +70,8 @@ struct BakeUniform {
   int ao_samples;
   float ao_distance;
   int ao_node_count;
-  int2 _pad;
+  int ao_grid_size;
+  int _pad;
 };
 
 #ifndef GPU_SHADER

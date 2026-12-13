@@ -8640,6 +8640,9 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {256, "256", 0, "256 Samples", ""},
       {512, "512", 0, "512 Samples", ""},
       {1024, "1024", 0, "1024 Samples", ""},
+      {2048, "2048", 0, "2048 Samples", ""},
+      {4096, "4096", 0, "4096 Samples", ""},
+      {8192, "8192", 0, "8192 Samples", ""},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
