@@ -969,7 +969,7 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         bake_type = scene.eevee.bake_type
         bake = layout.operator("object.bake", icon='RENDER_STILL')
         bake.type = bake_type
-        bake.use_selected_to_active = False
+        bake.use_selected_to_active = settings.use_selected_to_active
         if bake_type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
             bake.pass_filter = settings.pass_filter & {'DIRECT', 'INDIRECT', 'COLOR'}
         elif bake_type == 'COMBINED':
@@ -1084,11 +1084,29 @@ class RENDER_PT_eevee_bake_selected_to_active(RenderButtonsPanel, Panel):
         return context.engine in cls.COMPAT_ENGINES
 
     def draw_header(self, context):
-        self.layout.enabled = False
         self.layout.prop(context.scene.render.bake, "use_selected_to_active", text="")
 
     def draw(self, context):
-        self.layout.label(text="Not supported by EEVEE", icon='INFO')
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False  # No animation.
+
+        cbk = context.scene.render.bake
+
+        layout.active = cbk.use_selected_to_active
+        col = layout.column()
+
+        col.prop(cbk, "use_cage", text="Cage")
+        if cbk.use_cage:
+            col.prop(cbk, "cage_object")
+            col = layout.column()
+            col.prop(cbk, "cage_extrusion")
+            col.active = cbk.cage_object is None
+        else:
+            col.prop(cbk, "cage_extrusion", text="Extrusion")
+
+        col = layout.column()
+        col.prop(cbk, "max_ray_distance")
 
 
 class RENDER_PT_eevee_bake_output(RenderButtonsPanel, Panel):

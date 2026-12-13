@@ -787,6 +787,7 @@ bool RE_bake_engine(Render *re,
                     BakeTargets *targets,
                     const eScenePassType pass_type,
                     const int pass_filter,
+                    const bool is_projected,
                     float result[])
 {
   RenderEngineType *type = RE_engines_find(re->r.engine);
@@ -825,6 +826,7 @@ bool RE_bake_engine(Render *re,
     engine->bake.pixels = pixel_array;
     engine->bake.result = result;
     engine->bake.object_id = object_id;
+    engine->bake.is_projected = is_projected;
 
     for (int i = 0; i < targets->images.size(); i++) {
       const BakeImage *image = &targets->images[i];

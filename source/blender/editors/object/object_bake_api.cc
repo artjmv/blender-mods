@@ -1681,6 +1681,7 @@ static bool bake(const BakeAPIRender *bkr,
                           &targets,
                           bkr->pass_type,
                           bkr->pass_filter,
+                          true,
                           targets.result);
       if (!ok) {
         BKE_reportf(
@@ -1702,6 +1703,7 @@ static bool bake(const BakeAPIRender *bkr,
                           &targets,
                           bkr->pass_type,
                           bkr->pass_filter,
+                          false,
                           targets.result);
     }
     else {

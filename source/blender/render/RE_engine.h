@@ -171,6 +171,9 @@ struct RenderEngine {
     float *result;
     int image_id;
     int object_id;
+    /** True when baking selected to active: #pixels holds projection hits on the source meshes
+     * instead of the shading points of the baked object itself. */
+    bool is_projected;
   } bake;
 
   /* Depsgraph */

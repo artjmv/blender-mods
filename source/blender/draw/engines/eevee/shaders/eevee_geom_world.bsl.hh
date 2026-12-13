@@ -20,6 +20,8 @@ namespace eevee {
 struct BakeWorldVertIn {
   [[attribute(0)]] float3 pos;
   [[attribute(1)]] float2 uv;
+  /* Rasterized texel. Same as `uv` unless baking selected to active. */
+  [[attribute(3)]] float2 clip;
 };
 
 [[vertex]] [[clip_control]] void geom_world(
@@ -38,7 +40,7 @@ struct BakeWorldVertIn {
   if (pipe.is_bake_material) [[static_branch]] {
     interp.P = bake.pos;
     interp.N = float3(1.0f);
-    out_position = float4(bake.uv * 2.0f - 1.0f, 0.5f, 1.0f);
+    out_position = float4(bake.clip * 2.0f - 1.0f, 0.5f, 1.0f);
     return;
   }
 

@@ -75,6 +75,14 @@ struct BakeHighPolyData {
 
 bool RE_bake_has_engine(const struct Render *re);
 
+/**
+ * Bake one pass of \a object into \a targets.
+ *
+ * \param object_id: index of \a object in the array of source objects, used by the render engine
+ *                   to select the pixels of \a pixel_array that belong to it.
+ * \param is_projected: whether \a pixel_array holds projection hits on the selected source meshes
+ *                      (selected to active) instead of shading points of \a object itself.
+ */
 bool RE_bake_engine(struct Render *re,
                     struct Depsgraph *depsgraph,
                     struct Object *object,
@@ -83,6 +91,7 @@ bool RE_bake_engine(struct Render *re,
                     BakeTargets *targets,
                     eScenePassType pass_type,
                     int pass_filter,
+                    bool is_projected,
                     float result[]);
 
 /* `bake.cc` */

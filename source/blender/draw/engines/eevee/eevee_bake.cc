@@ -53,6 +53,7 @@
 #include "GPU_batch.hh"
 #include "GPU_capabilities.hh"
 #include "GPU_framebuffer.hh"
+#include "GPU_index_buffer.hh"
 #include "GPU_material.hh"
 #include "GPU_matrix.hh"
 #include "GPU_pass.hh"
@@ -88,6 +89,8 @@ struct BakeVert {
   float pos[3];
   float uv[2];
   float nor[3];
+  /** Rasterized texel in UV space. Equals `uv` unless baking selected to active. */
+  float clip[2];
 };
 
 /**
@@ -129,16 +132,16 @@ static const char *bake_pass_name_get(const eScenePassType pass_type)
   }
 }
 
-static bool bake_is_projected(const BakePixel pixel_array[], const size_t pixels_num)
+/** Is this pixel a projection hit on the source object currently being baked? */
+static bool bake_pixel_is_hit(const BakePixel &pixel,
+                              const int object_id,
+                              const int triangles_num)
 {
-  /* Selected to active baking resolves the shading point on another object, which needs ray
-   * casting against the selected meshes. Detect it from the populated pixel array. */
-  for (size_t i = 0; i < pixels_num; i++) {
-    if (pixel_array[i].object_id != 0) {
-      return true;
-    }
-  }
-  return false;
+  /* Pixels that the projection never wrote keep uninitialized values (*#BakePixel arrays are not
+   * zeroed), so all the fields have to be validated, not only the object id. */
+  return pixel.object_id == object_id && pixel.primitive_id >= 0 &&
+         pixel.primitive_id < triangles_num && !pixel.is_margin && pixel.uv[0] >= -1e-3f &&
+         pixel.uv[1] >= -1e-3f && (pixel.uv[0] + pixel.uv[1]) <= 1.0f + 1e-3f;
 }
 
 /**
@@ -223,6 +226,7 @@ static bool bake_verts_build(const Mesh &mesh,
       BakeVert vert = {};
       copy_v3_v3(vert.pos, pos);
       copy_v2_v2(vert.uv, uv);
+      copy_v2_v2(vert.clip, uv);
       if (normal_matrix) {
         copy_v3_v3(vert.nor, math::normalize(*normal_matrix * normals[corner]));
       }
@@ -233,19 +237,154 @@ static bool bake_verts_build(const Mesh &mesh,
   return true;
 }
 
-static gpu::Batch *bake_batch_create(const Span<BakeVert> verts)
+static gpu::Batch *bake_batch_create(const Span<BakeVert> verts,
+                                     const Span<uint> indices = {})
 {
   GPUVertFormat format = {0};
   GPU_vertformat_attr_add(&format, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
   GPU_vertformat_attr_add(&format, "uv", gpu::VertAttrType::SFLOAT_32_32);
   GPU_vertformat_attr_add(&format, "nor", gpu::VertAttrType::SFLOAT_32_32_32);
+  GPU_vertformat_attr_add(&format, "clip", gpu::VertAttrType::SFLOAT_32_32);
   gpu::VertBuf *vbo = GPU_vertbuf_create_with_format(format);
   GPU_vertbuf_data_alloc(*vbo, uint(verts.size()));
   for (const int i : verts.index_range()) {
     GPU_vertbuf_vert_set(vbo, i, &verts[i]);
   }
   GPU_vertbuf_use(vbo);
-  return GPU_batch_create_ex(GPU_PRIM_TRIS, vbo, nullptr, GPU_BATCH_OWNS_VBO);
+  gpu::IndexBuf *ibo = nullptr;
+  if (!indices.is_empty()) {
+    const int tris_num = int(indices.size()) / 3;
+    GPUIndexBufBuilder builder;
+    GPU_indexbuf_init(&builder, GPU_PRIM_TRIS, uint(tris_num), uint(verts.size()));
+    for (const int tri : IndexRange(tris_num)) {
+      GPU_indexbuf_add_tri_verts(
+          &builder, indices[tri * 3 + 0], indices[tri * 3 + 1], indices[tri * 3 + 2]);
+    }
+    ibo = GPU_indexbuf_build(&builder);
+  }
+  return GPU_batch_create_ex(GPU_PRIM_TRIS,
+                             vbo,
+                             ibo,
+                             GPUBatchFlag(GPU_BATCH_OWNS_VBO |
+                                          (ibo != nullptr ? GPU_BATCH_OWNS_INDEX : 0)));
+}
+
+/**
+ * Selected to active: the shared projection (`RE_bake_pixels_populate_from_objects`) stores, for
+ * every texel of the destination, the triangle and the barycentric coordinate of the *source* mesh
+ * surface point that the projection ray hit. Only the target of the bake owns the texel, and the
+ * shaded surface is the source.
+ *
+ * Rasterizing the source UV layout would shade other surface points and write other texels, and a
+ * mesh triangle cannot carry the per texel shading coordinates since they are not affine over the
+ * destination island (the ray does not follow the destination parametrization). Emit one quad per
+ * hit texel instead: it covers exactly its texel of the destination layout and carries the shading
+ * data of its projected point, which reproduces what Cycles evaluates in
+ * `kernel/integrator/init_from_bake.h` at the interpolated `(primitive, u, v)` of the source.
+ *
+ * The quad is given a small extent inside the surface tangent plane so that screen space
+ * derivatives stay valid (the AO pass derives the geometric normal from them), while the shading
+ * position, normal and UV remain the ones of the projected point.
+ */
+struct BakeSurfels {
+  Vector<BakeVert> verts;
+  Vector<uint> indices;
+};
+
+static void bake_surfels_build(const Object &object,
+                               const Mesh &mesh,
+                               const BakeImage &image,
+                               const BakePixel *pixels,
+                               const int object_id,
+                               BakeSurfels &surfels)
+{
+  const Span<int3> triangles = mesh.corner_tris();
+  const int triangles_num = int(triangles.size());
+  if (triangles_num == 0) {
+    return;
+  }
+  const Span<int> corner_verts = mesh.corner_verts();
+  const Span<float3> positions = mesh.vert_positions();
+  const Span<float3> corner_normals = mesh.corner_normals();
+  const bke::AttributeAccessor attributes = mesh.attributes();
+  const StringRefNull uv_map_name = mesh.active_uv_map_name();
+  const VArraySpan<float2> uv_map = *attributes.lookup<float2>(uv_map_name,
+                                                              bke::AttrDomain::Corner);
+
+  const float3x3 normal_matrix = math::transpose(float3x3(object.world_to_object()));
+  const float2 tile(image.uv_offset[0], image.uv_offset[1]);
+  const float2 texel_size(1.0f / image.width, 1.0f / image.height);
+
+  for (const int64_t i : IndexRange(int64_t(image.width) * image.height)) {
+    const BakePixel &pixel = pixels[i];
+    if (!bake_pixel_is_hit(pixel, object_id, triangles_num)) {
+      continue;
+    }
+
+    const int3 tri = triangles[pixel.primitive_id];
+    const float u = pixel.uv[0];
+    const float v = pixel.uv[1];
+    const float w = 1.0f - u - v;
+    const float3 p0 = positions[corner_verts[tri[0]]];
+    const float3 p1 = positions[corner_verts[tri[1]]];
+    const float3 p2 = positions[corner_verts[tri[2]]];
+    const float3 position = p0 * u + p1 * v + p2 * w;
+
+    const float3 n0 = corner_normals[tri[0]];
+    const float3 n1 = corner_normals[tri[1]];
+    const float3 n2 = corner_normals[tri[2]];
+    float3 normal = n0 * u + n1 * v + n2 * w;
+    if (math::length_squared(normal) < 1e-20f) {
+      normal = math::cross(p1 - p0, p2 - p0);
+    }
+    if (math::length_squared(normal) < 1e-20f) {
+      continue;
+    }
+    normal = math::normalize(normal);
+
+    /* Surface UV of the projected point, which is what the UV pass outputs. */
+    const float2 uv = uv_map.is_empty() ? float2(0.0f) :
+                                          uv_map[tri[0]] * u + uv_map[tri[1]] * v +
+                                              uv_map[tri[2]] * w;
+
+    /* Small quad in the tangent plane, used to keep the derivatives non-zero. */
+    const float3x3 basis = math::from_up_axis<float3x3>(normal);
+    const float edge = math::max(math::length(p1 - p0),
+                                math::max(math::length(p2 - p0), math::length(p2 - p1)));
+    const float size = math::max(edge * 1e-3f, 1e-6f);
+    const float3 axis_x = basis * float3(size, 0.0f, 0.0f);
+    const float3 axis_y = basis * float3(0.0f, size, 0.0f);
+
+    const int x = int(i % image.width);
+    const int y = int(i / image.width);
+    const float2 uv_min = tile + float2(x, y) * texel_size;
+    const float2 uv_max = uv_min + texel_size;
+
+    const float3 corners[4] = {position - axis_x - axis_y,
+                               position + axis_x - axis_y,
+                               position + axis_x + axis_y,
+                               position - axis_x + axis_y};
+    const float2 clip[4] = {uv_min,
+                             float2(uv_max.x, uv_min.y),
+                             uv_max,
+                             float2(uv_min.x, uv_max.y)};
+
+    const uint base = uint(surfels.verts.size());
+    for (int c = 0; c < 4; c++) {
+      BakeVert vert = {};
+      copy_v3_v3(vert.pos, corners[c]);
+      copy_v2_v2(vert.uv, uv);
+      copy_v3_v3(vert.nor, math::normalize(normal_matrix * normal));
+      copy_v2_v2(vert.clip, clip[c]);
+      surfels.verts.append(vert);
+    }
+    surfels.indices.append(base + 0);
+    surfels.indices.append(base + 1);
+    surfels.indices.append(base + 2);
+    surfels.indices.append(base + 0);
+    surfels.indices.append(base + 2);
+    surfels.indices.append(base + 3);
+  }
 }
 
 static bool bake_environment_draw(RenderEngine &engine,
@@ -258,7 +397,7 @@ static bool bake_environment_draw(RenderEngine &engine,
   const float2 offset(image.uv_offset[0], image.uv_offset[1]);
   for (BakeVert &vert : verts) {
     copy_v3_v3(vert.pos, math::transform_point(object.object_to_world(), float3(vert.pos)));
-    copy_v2_v2(vert.uv, float2(vert.uv) - offset);
+    copy_v2_v2(vert.clip, float2(vert.clip) - offset);
   }
   DRWContext draw_ctx(DRWContext::CUSTOM, engine.depsgraph, extent);
   draw_ctx.acquire_data();
@@ -645,14 +784,6 @@ void bake_from_object(RenderEngine *engine,
     return;
   }
 
-  if (bake_is_projected(engine->bake.pixels, targets->pixels_num)) {
-    BKE_report(engine->reports,
-               RPT_ERROR,
-               "EEVEE bake: baking selected to active needs ray casting between the high and low "
-               "resolution meshes, which is not supported yet");
-    return;
-  }
-
   Mesh *mesh = BKE_object_get_evaluated_mesh(object);
   if (mesh == nullptr) {
     BKE_reportf(engine->reports,
@@ -664,17 +795,46 @@ void bake_from_object(RenderEngine *engine,
 
   const BakeImage &image = targets->images[engine->bake.image_id];
 
-  Vector<BakeVert> verts;
+  const bool projected = engine->bake.is_projected;
   const bool ao = shader_pass == BAKE_PASS_AO;
-  const float3x3 normal_matrix = math::transpose(float3x3(object->world_to_object()));
-  if (!material_pass &&
-      !bake_verts_build(*mesh, *targets, image, ao ? &normal_matrix : nullptr, verts))
-  {
+
+  if (projected && material_pass) {
+    /* The material pipelines evaluate the node tree at the rasterized surface point, so a
+     * projected bake has to rasterize the *source* surface into the destination layout. Its
+     * shading coordinates are per texel and not expressible by a mesh triangle (see
+     * `bake_surfels_build`), so the material evaluation has to happen on a per texel proxy mesh
+     * that this bake does not build yet. Report it instead of writing a wrong result. */
     BKE_reportf(engine->reports,
                 RPT_ERROR,
-                "EEVEE bake: object \"%s\" has no UV map to bake to",
-                object->id.name + 2);
+                "EEVEE bake: the \"%s\" pass does not support baking selected to active yet",
+                bake_pass_name_get(scene_pass));
     return;
+  }
+
+  Vector<BakeVert> verts;
+  Vector<uint> indices;
+  if (projected) {
+    BakeSurfels surfels;
+    bake_surfels_build(*object,
+                        *mesh,
+                        image,
+                        engine->bake.pixels + image.offset,
+                        engine->bake.object_id,
+                        surfels);
+    verts = std::move(surfels.verts);
+    indices = std::move(surfels.indices);
+  }
+  else {
+    const float3x3 normal_matrix = math::transpose(float3x3(object->world_to_object()));
+    if (!material_pass &&
+        !bake_verts_build(*mesh, *targets, image, ao ? &normal_matrix : nullptr, verts))
+    {
+      BKE_reportf(engine->reports,
+                  RPT_ERROR,
+                  "EEVEE bake: object \"%s\" has no UV map to bake to",
+                  object->id.name + 2);
+      return;
+    }
   }
 
   /* Nothing to bake into this image, it is already cleared. */
@@ -749,7 +909,7 @@ void bake_from_object(RenderEngine *engine,
     ubo = GPU_uniformbuf_create_ex(
         sizeof(BakeUniform), &bake_uni, "eevee_bake_uniform");
 
-    batch = bake_batch_create(verts);
+    batch = bake_batch_create(verts, indices);
   }
 
   /* Render target, at the super-sampled resolution. */
@@ -848,6 +1008,13 @@ void bake_from_object(RenderEngine *engine,
 
   /* Read complete sample rows in strips. A single 64x readback of a 2K bake would require
    * another 4 GiB of host memory in addition to the render target. */
+  /* Selected to active writes only the texels whose projection ray reached the source object that
+   * is being baked: the other texels of the same images belong to other sources, to misses, or
+   * were never covered by the active object, and must keep the value another source wrote. */
+  const Span<BakePixel> image_pixels(engine->bake.pixels + image.offset,
+                                    int64_t(width) * int64_t(height));
+  const int triangles_num = int(mesh->corner_tris().size());
+
   constexpr int64_t readback_budget = 64 * 1024 * 1024;
   const int64_t row_bytes = int64_t(tex_width) * aa_samples * sizeof(float4);
   const int rows = std::clamp(int(readback_budget / row_bytes), 1, height);
@@ -868,6 +1035,13 @@ void bake_from_object(RenderEngine *engine,
     threading::parallel_for(IndexRange(start, count), 8, [&](const IndexRange y_range) {
       for (const int y : y_range) {
         for (const int x : IndexRange(width)) {
+          if (projected &&
+              !bake_pixel_is_hit(image_pixels[y * width + x],
+                                 engine->bake.object_id,
+                                 triangles_num))
+          {
+            continue;
+          }
           float4 accumulated = float4(0.0f);
           for (const int sy : IndexRange(aa_samples)) {
             const int py = (y - start) * aa_samples + sy;

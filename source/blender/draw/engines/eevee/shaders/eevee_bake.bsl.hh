@@ -27,6 +27,10 @@ struct VertIn {
   /** Bake UV, in the [0..1] range of the whole UDIM grid. */
   [[attribute(1)]] float2 uv;
   [[attribute(2)]] float3 nor;
+  /** Rasterized texel, in the [0..1] range of the whole UDIM grid. It is the shading UV unless
+   * baking selected to active, where the shaded surface is the source mesh while the rasterized
+   * layout is the one of the bake target. */
+  [[attribute(3)]] float2 clip;
 };
 
 struct VertOut {
@@ -57,7 +61,7 @@ void data_vert([[resource_table]] const Resources &srt,
   v_out.world_normal = vert_in.nor;
 
   /* UV space is the clip space of the bake target. */
-  float2 uv_local = vert_in.uv - srt.bake_uni.uv_offset;
+  float2 uv_local = vert_in.clip - srt.bake_uni.uv_offset;
   out_position = float4(uv_local * 2.0f - 1.0f, 0.0f, 1.0f);
 }
 
