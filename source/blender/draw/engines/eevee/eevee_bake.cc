@@ -574,7 +574,7 @@ static bool bake_material_draw(RenderEngine &engine,
         const float3x3 transform(object.object_to_world());
         normals.append(math::normalize(math::cross(transform * e1, transform * e2)));
       }
-      if (indirect || shadow) {
+      if (indirect || !coverage.is_empty()) {
         indices.append(int(i));
       }
     }
@@ -588,7 +588,7 @@ static bool bake_material_draw(RenderEngine &engine,
         GPU_pass_cache_wait_for_all();
         lighting->render_sync();
       }
-      if (shadow) {
+      if (!coverage.is_empty()) {
         bake_shadow_coverage(
             *lighting, object, mesh, pixels, indices, extent.x / image.width, positions, coverage);
       }
@@ -599,7 +599,7 @@ static bool bake_material_draw(RenderEngine &engine,
         Array<float4> irradiance(layers * int64_t(image.width) * image.height, float4(0.0f));
         lighting->uniform_data.push_update();
         const bool ok = lighting->volume_probes.bake.texture_bake_indirect(
-            positions, normals, indices, shadow, world, emission, irradiance);
+            positions, normals, indices, channel, world, emission, irradiance);
         GPU_framebuffer_bind(target);
         GPU_framebuffer_viewport_set(target, 0, 0, extent.x, extent.y);
         if (!ok) {
@@ -938,7 +938,12 @@ void bake_from_object(RenderEngine *engine,
   GPU_matrix_identity_set();
 
   GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
-  Array<uint64_t> coverage(channel == BAKE_MATERIAL_SHADOW ? int64_t(width) * height : 0, 0);
+  /* A receiver inside an opaque caster cannot see transmitted light. Keep raw material
+   * color independent of the surrounding geometry. */
+  const bool contact = channel == BAKE_MATERIAL_SHADOW ||
+                       (channel == BAKE_MATERIAL_TRANSMISSION &&
+                        (pass_filter & (R_BAKE_PASS_FILTER_DIRECT | R_BAKE_PASS_FILTER_INDIRECT)));
+  Array<uint64_t> coverage(contact ? int64_t(width) * height : 0, 0);
   if (material_pass) {
     if (!bake_material_draw(*engine,
                             *object,

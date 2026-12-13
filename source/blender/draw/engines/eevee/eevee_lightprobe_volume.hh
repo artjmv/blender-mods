@@ -163,7 +163,7 @@ class IrradianceBake {
   bool texture_bake_indirect(Span<float3> positions,
                              Span<float3> normals,
                              Span<int> indices,
-                             bool shadow_reference,
+                             int channel,
                              bool world,
                              bool emission,
                              MutableSpan<float4> irradiance);

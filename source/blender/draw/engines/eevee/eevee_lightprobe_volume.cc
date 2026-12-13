@@ -25,6 +25,7 @@
 #include "GPU_debug.hh"
 
 #include "eevee_debug_shared.hh"
+#include "eevee_bake_shared.hh"
 #include "eevee_instance.hh"
 #include "eevee_lightprobe_volume.hh"
 
@@ -1265,7 +1266,7 @@ void IrradianceBake::capture_scene_surfels(const float4x4 &capture_transform,
 
 /** Only filter incident light between mutually visible receivers. Normal and plane tests alone
  * cannot distinguish two points on the same floor separated by an intersecting wall. */
-class ShadowBakeVisibility {
+class TextureBakeVisibility {
   struct Triangle {
     float3 a, b, c;
   };
@@ -1353,11 +1354,13 @@ class ShadowBakeVisibility {
 bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
                                            const Span<float3> normals,
                                            const Span<int> indices,
-                                           const bool shadow_reference,
+                                           const int channel,
                                            const bool world,
                                            const bool emission,
                                            MutableSpan<float4> irradiance)
 {
+  const bool shadow_reference = channel == BAKE_MATERIAL_SHADOW;
+  const bool filter_contacts = shadow_reference || channel == BAKE_MATERIAL_TRANSMISSION;
   /* Direct light and emission seed propagation, not the indirect output itself. */
   capture_info_buf_ = CaptureInfoData{};
   capture_info_buf_.capture_indirect = true;
@@ -1396,9 +1399,9 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   }
   const KDTree<float3> tree(points);
   const float radius = 1.8f / surfel_density_;
-  ShadowBakeVisibility visibility;
+  TextureBakeVisibility visibility;
   Array<float> confidence;
-  if (shadow_reference) {
+  if (filter_contacts) {
     visibility.build(inst_.depsgraph, positions, radius);
     /* Ray lists cover a cell diagonal to prevent leaks. Samples closer than this to a wall
      * can share a list with the wall even for escaping rays. Prefer unambiguous neighbors,
@@ -1432,11 +1435,11 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
         }
         /* Lift both endpoints off the receiver to avoid self-intersections. */
         const float3 bias = normals[i] * (radius * 0.001f);
-        if (shadow_reference && visibility.blocked(positions[i] + bias, points[j] + bias)) {
+        if (filter_contacts && visibility.blocked(positions[i] + bias, points[j] + bias)) {
           return;
         }
         float weight = math::square(1.0f - distance_sq / math::square(radius));
-        if (shadow_reference) {
+        if (filter_contacts) {
           weight *= confidence[j];
         }
         for (int c = 0; c < layers; c++) {
