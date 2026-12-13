@@ -2819,6 +2819,9 @@ struct SceneEEVEE {
   int bake_aa_samples = 2;
   /** Disabled #eBakePassFilter and #eEEVEEShadowBakeFilter bits. Zero enables all contributions. */
   int bake_shadow_exclude = 0;
+  /** AO rays per texel. Zero inherits the render sample budget. */
+  int bake_ao_samples = 0;
+  char _pad_bake[4] = {};
 };
 
 struct SceneGpencil {

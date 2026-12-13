@@ -848,9 +848,12 @@ void bake_from_object(RenderEngine *engine,
     bake_uni.uv_offset = float2(image.uv_offset[0], image.uv_offset[1]);
     bake_uni.pass_type = shader_pass;
     if (ao) {
-      /* Distribute the render sample budget over the subpixels, at least one ray each. */
+      /* Distribute the AO budget over the subpixels, at least one ray each. */
+      const SceneEEVEE &eevee = scene->eevee;
+      const int samples = eevee.bake_ao_samples > 0 ? eevee.bake_ao_samples :
+                                                     eevee.taa_render_samples;
       const int grid = aa_samples * aa_samples;
-      bake_uni.ao_samples = 1 + (scene->eevee.taa_render_samples - 1) / grid;
+      bake_uni.ao_samples = 1 + (samples - 1) / grid;
       const float distance = scene->eevee.fast_gi_distance;
       bake_uni.ao_distance = distance > 0.0f ? distance : FLT_MAX;
       ao_buf.reset(bake_ao_scene(engine->depsgraph, bake_uni));

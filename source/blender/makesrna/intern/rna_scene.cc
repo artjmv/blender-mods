@@ -8631,6 +8631,18 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   PropertyRNA *prop;
 
   /* Store the grid width so existing files and scripts keep their sampling density. */
+  static const EnumPropertyItem eevee_bake_ao_samples_items[] = {
+      {0, "RENDER", 0, "Use Render Samples", "Use the scene render sample count"},
+      {16, "16", 0, "16 Samples", ""},
+      {32, "32", 0, "32 Samples", ""},
+      {64, "64", 0, "64 Samples", ""},
+      {128, "128", 0, "128 Samples", ""},
+      {256, "256", 0, "256 Samples", ""},
+      {512, "512", 0, "512 Samples", ""},
+      {1024, "1024", 0, "1024 Samples", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
   static const EnumPropertyItem eevee_bake_antialiasing_items[] = {
       {1, "NONE", 0, "None", "One sample per pixel"},
       {2, "SSAA_4X", 0, "Supersampling 4x", "2 by 2 samples per pixel"},
@@ -8931,6 +8943,14 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_boolean_negative_sdna(
       prop, nullptr, "bake_shadow_exclude", EEVEE_SHADOW_BAKE_TRANSMISSION_COLOR);
   RNA_def_property_ui_text(prop, "Transmission", "Weight the transmission contribution by its material color");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_ao_samples", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, eevee_bake_ao_samples_items);
+  RNA_def_property_ui_text(prop,
+                           "Samples",
+                           "Ambient occlusion rays per texel, rounded up to a multiple of the "
+                           "anti-aliasing sample count");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "bake_antialiasing", PROP_ENUM, PROP_NONE);
