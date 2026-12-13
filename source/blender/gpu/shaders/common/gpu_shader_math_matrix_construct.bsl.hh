@@ -353,8 +353,9 @@ float3x3 from_up_axis(float3 up)
 float3x3 from_incident_vector(float3 up, float3 forward)
 {
   float cos_theta = dot(up, forward);
-  if (cos_theta > 0.999999f) {
-    /* Mostly for orthographic view and surfel light eval. */
+  if (abs(cos_theta) > 0.999999f) {
+    /* The tangent also vanishes for anti-parallel directions, e.g. transmission at normal
+     * incidence. Use a stable basis for both poles. */
     return from_up_axis(up);
   }
 
