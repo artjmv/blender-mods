@@ -252,7 +252,7 @@ void Camera::sync()
                 film_offset.y + film_extent.y);
 
   Bounds<float2> uv_region = {float2(0.0f), float2(display_extent)};
-  if (inst_.drw_view) {
+  if (inst_.drw_view && inst_.rv3d) {
     float2 uv_scale = float4(inst_.rv3d->runtime->viewcamtexcofac).xy();
     float2 uv_bias = float4(inst_.rv3d->runtime->viewcamtexcofac).zw();
     /* UV region inside the display extent reference frame. */

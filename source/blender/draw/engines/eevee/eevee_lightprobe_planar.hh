@@ -8,8 +8,10 @@
 
 #pragma once
 
+#include <optional>
+
 #include "eevee_defines.hh"
-#include "eevee_lightprobe_shared.hh"
+#include "eevee_lightprobe.hh"
 #include "eevee_uniform_shared.hh"
 
 #include "draw_pass.hh"
@@ -58,6 +60,7 @@ class PlanarProbeModule {
 
   /** Viewport data display drawing. */
   bool do_display_draw_ = false;
+  std::optional<PlanarProbe> bake_probe_;
   PlanarProbeDisplayDataBuf display_data_buf_;
   PassSimple viewport_display_ps_ = {"PlanarProbeModule.Viewport Display"};
 
@@ -68,6 +71,9 @@ class PlanarProbeModule {
   void end_sync();
 
   void set_view(const draw::View &main_view, int2 main_view_extent);
+
+  /** Temporary reflection view for a planar bake receiver; never added to the scene. */
+  void set_bake_plane(const float4x4 &plane_to_world);
 
   void viewport_draw(View &view, gpu::FrameBuffer *view_fb);
 

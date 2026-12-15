@@ -25,6 +25,8 @@ struct BakeUVVertIn {
 
 struct BakeUV {
   [[push_constant]] float2 bake_uv_offset;
+  [[push_constant]] int bake_projected;
+  [[storage(BAKE_HIT_BUF_SLOT, read)]] const float4 (&bake_hits)[];
 };
 
 [[vertex]] [[clip_control]] void geom_mesh(
@@ -43,6 +45,8 @@ struct BakeUV {
     [[in, condition(is_bake_material)]] const BakeUVVertIn &bake_vert,
     [[resource_table, condition(is_bake_material)]] const BakeUV &bake,
     [[out]] VertOutCommon &interp,
+    [[out, condition(is_bake_material)]] BakeHitOut &hit,
+    [[clip_distance, condition(is_bake_material)]] float (&bake_clip)[4],
     [[out, condition(is_shadow_pipe)]] VertOutShadow &shadow_iface,
     [[out, condition(is_shadow_pipe)]] VertOutShadowClipping &shadow_clip,
     [[out, condition(use_clip_plane)]] VertOutClipPlane &clip_interp,
@@ -70,6 +74,7 @@ struct BakeUV {
   }
 
   init_interface(interp, id.raw_id);
+  interp.mesh_corner = uint(vert_id);
 
   interp.P = obj.point_object_to_world(vert_in.pos);
   interp.N = normalize(obj.normal_object_to_world(vert_in.nor));
@@ -95,6 +100,26 @@ struct BakeUV {
   attrib_load(MeshVertex{vert_in.pos, to_float3x3(obj.model_inverse), lP_orco});
 
   if (pipe.is_bake_material) [[static_branch]] {
+    hit.pixel = float2(-1.0f);
+    bake_clip[0] = bake_clip[1] = bake_clip[2] = bake_clip[3] = 1.0f;
+    if (bake.bake_projected != 0) {
+      float4 a = bake.bake_hits[inst_index * 3];
+      float4 b = bake.bake_hits[inst_index * 3 + 1];
+      float4 c = bake.bake_hits[inst_index * 3 + 2];
+      float2 clip = vert_id == floatBitsToInt(a.z) ? a.xy :
+                    vert_id == floatBitsToInt(b.z) ? b.xy : c.xy;
+      hit.pixel = float2(a.w, b.w);
+      /* Keep the whole derivative quad on the same projected primitive. Only the hit lane
+       * writes color after evaluating the material. */
+      float2 quad_center = floor(hit.pixel * 0.5f) * 2.0f + 1.0f;
+      float2 delta = (clip + 1.0f) * c.zw - quad_center;
+      bake_clip[0] = 1.0f + delta.x;
+      bake_clip[1] = 1.0f - delta.x;
+      bake_clip[2] = 1.0f + delta.y;
+      bake_clip[3] = 1.0f - delta.y;
+      out_position = float4(clip, 0.5f, 1.0f);
+      return;
+    }
     out_position = float4((bake_vert.au - bake.bake_uv_offset) * 2.0f - 1.0f, 0.5f, 1.0f);
     return;
   }

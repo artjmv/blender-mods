@@ -60,6 +60,7 @@ void PlanarProbeModule::init()
     update_probes_ = DEG_id_type_any_exists(inst_.depsgraph, ID_LP);
   }
 
+  update_probes_ |= bake_probe_.has_value();
   do_display_draw_ = false;
 
   eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ;
@@ -80,11 +81,30 @@ void PlanarProbeModule::end_sync()
   }
 }
 
+void PlanarProbeModule::set_bake_plane(const float4x4 &plane_to_world)
+{
+  PlanarProbe &probe = bake_probe_.emplace();
+  probe.plane_to_world = plane_to_world;
+  probe.world_to_plane = math::invert(plane_to_world);
+  /* Exclude coplanar geometry in the reflected view, including the receiver itself. */
+  probe.clipping_offset = math::length(plane_to_world.z_axis());
+}
+
 void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_extent)
 {
   GBuffer &gbuf = inst_.gbuffer;
 
-  const int64_t num_probes = inst_.light_probes.planar_map_.size();
+  Vector<PlanarProbe *, PLANAR_PROBE_MAX> probes;
+  if (bake_probe_) {
+    probes.append(&*bake_probe_);
+  }
+  for (PlanarProbe &probe : inst_.light_probes.planar_map_.values()) {
+    if (probes.size() == PLANAR_PROBE_MAX) {
+      break;
+    }
+    probes.append(&probe);
+  }
+  const int num_probes = int(probes.size());
 
   /* TODO resolution percentage. */
   int2 extent = main_view_extent;
@@ -110,11 +130,8 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
 
   int resource_index = 0;
   int display_index = 0;
-  for (PlanarProbe &probe : inst_.light_probes.planar_map_.values()) {
-    if (resource_index == PLANAR_PROBE_MAX) {
-      break;
-    }
-
+  for (PlanarProbe *item : probes) {
+    PlanarProbe &probe = *item;
     PlanarResources &res = resources_[resource_index];
 
     /* TODO Cull out of view planars. */

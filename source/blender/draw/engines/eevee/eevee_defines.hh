@@ -308,6 +308,10 @@
 /* Only during surface capture. */
 #define CAPTURE_BUF_SLOT 5
 #define BAKE_EMISSION_BUF_SLOT 7
+#define BAKE_HIT_BUF_SLOT 7
+#define BAKE_WORLD_SH_BUF_SLOT 4
+/* Free in the bake material pipeline: DRW reserves 8..11 for attributes, infos and models. */
+#define BAKE_TRACE_BUF_SLOT 5
 /* Only during shadow rendering. */
 #define SHADOW_RENDER_MAP_BUF_SLOT 3
 #define SHADOW_PAGE_INFO_SLOT 4

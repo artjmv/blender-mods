@@ -12,8 +12,16 @@
 #include "BKE_lightprobe.h"
 
 #include "GPU_capabilities.hh"
+#include "GPU_context.hh"
+#include "GPU_state.hh"
 
 #include "GPU_debug.hh"
+
+#include "BLI_kdtree_new.hh"
+#include "BLI_path_utils.hh"
+#include "BLI_time.hh"
+#include "DRW_engine.hh"
+#include "RE_engine.h"
 
 #include "eevee_bake_visibility.hh"
 #include "eevee_debug_shared.hh"
@@ -1261,8 +1269,54 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
                                            const Span<float3> normals,
                                            const Span<int> indices,
                                            const BakeIndirectOptions &options,
+                                           std::shared_ptr<void> *window_cache,
                                            MutableSpan<float4> irradiance)
 {
+  /* Scene propagation is independent of the UV window. Only retain host arrays: the draw
+   * context, world atlas and shadow receivers belong to the current invocation. */
+  struct SceneLighting {
+    Array<Surfel> surfels;
+    Array<float4> incident;
+    float density;
+    Array<float4> radiance_cache;
+    Array<uint> radiance_grid;
+    /* Scene-only acceleration structure for the per-window receiver gather. `tree` references
+     * `tree_points`, so the point array must stay alive next to it. */
+    Array<float3> tree_points;
+    std::unique_ptr<KDTree<float3>> tree;
+  };
+  const bool stats = BLI_getenv("BLENDER_EEVEE_BAKE_STATS") != nullptr;
+  if (window_cache && *window_cache) {
+    const auto &cache = *static_cast<const SceneLighting *>(window_cache->get());
+    const double t0 = BLI_time_now_seconds();
+    inst_.capture_view.render_world();
+    const double t_world = BLI_time_now_seconds();
+    texture_bake_render_shadows();
+    const double t_shadows = BLI_time_now_seconds();
+    if (options.surface_cache) {
+      bake_cache_data_ = cache.radiance_cache;
+      bake_grid_data_ = cache.radiance_grid;
+    }
+    bake_gather_irradiance(inst_.depsgraph,
+                           options,
+                           positions,
+                           normals,
+                           indices,
+                           cache.surfels,
+                           cache.incident,
+                           cache.density,
+                           irradiance,
+                           cache.tree.get());
+    if (stats) {
+      const double t1 = BLI_time_now_seconds();
+      printf("Bake indirect cached surfels=%d world_ms=%.2f shadows_ms=%.2f gather_ms=%.2f\n",
+             int(cache.surfels.size()),
+             (t_world - t0) * 1e3,
+             (t_shadows - t_world) * 1e3,
+             (t1 - t_shadows) * 1e3);
+    }
+    return true;
+  }
   /* Direct light and emission seed propagation, not the indirect output itself. */
   capture_info_buf_ = CaptureInfoData{};
   capture_info_buf_.capture_indirect = true;
@@ -1270,6 +1324,7 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   capture_info_buf_.clamp_direct = 1e20f;
   capture_info_buf_.clamp_indirect = 1e20f;
   clip_distance_ = FLT_MAX;
+  const double t0 = BLI_time_now_seconds();
   inst_.capture_view.render_world();
   /* Rays escaping the scene must sample the captured world, including environment maps. */
   capture_info_buf_.capture_texture = true;
@@ -1278,7 +1333,9 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   capture_info_buf_.capture_world_indirect = options.world;
   const SphereProbeData &world_data = inst_.light_probes.world_sphere_;
   capture_info_buf_.world_atlas_coord = world_data.atlas_coord;
+  const double t_world = BLI_time_now_seconds();
   capture_scene_surfels(float4x4::identity(), "Bake Surface Lighting", true);
+  const double t_surfels = BLI_time_now_seconds();
   if (do_break_ || capture_info_buf_.surfel_len == 0) {
     return false;
   }
@@ -1287,17 +1344,77 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
   incident_buf_.clear_to_zero();
   bake_emission_buf_.resize(capture_info_buf_.surfel_len);
   surfels_lights_eval();
-  inst_.sampling.init_bake_samples(inst_.scene->eevee.taa_render_samples);
+  const double t_lights = BLI_time_now_seconds();
+  /* Keep the incident-light estimate in the Shadow ratio independent of render sampling. */
+  inst_.sampling.init_bake_samples(options.shadow_reference ? options.ambient_samples :
+                                                             options.propagation_samples);
+  const bool interactive = options.render && !BLI_thread_is_main();
+  double last_yield = BLI_time_now_seconds();
   while (!inst_.sampling.finished()) {
+    if (options.render && RE_engine_test_break(options.render)) {
+      return false;
+    }
     inst_.sampling.step();
     raylists_build();
     propagate_light();
+    if (interactive && BLI_time_now_seconds() - last_yield >= 0.1) {
+      /* Let the window draw progress and process Escape while the surfels converge.
+       * Finish the queued sample first so the other context and the present do not block. */
+      GPU_finish();
+      GPU_render_step();
+      DRW_render_context_disable(options.render->re);
+      DRW_render_context_enable(options.render->re);
+      last_yield = BLI_time_now_seconds();
+      GPU_render_step();
+    }
   }
+  const double t_propagate = BLI_time_now_seconds();
   GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
   surfels_buf_.read();
   incident_buf_.read();
+  const double t_read = BLI_time_now_seconds();
   const Span<Surfel> surfels(surfels_buf_.data(), capture_info_buf_.surfel_len);
   const Span<float4> incident(incident_buf_.data(), surfels.size() * layers);
+  if (options.surface_cache) {
+    /* The emission copy is only needed to classify the first-hit emitter separately from the
+     * light a reflected surface scatters. */
+    bake_emission_buf_.read();
+    bake_radiance_cache_build(surfels,
+                              Span<float4>(bake_emission_buf_.data(), surfels.size()),
+                              radiance_src_,
+                              surfel_density_,
+                              bake_cache_data_,
+                              bake_grid_data_);
+  }
+  /* The scene surfels and their k-d tree do not depend on the UV window: keep both in the
+   * per-operation cache so multi-window Selected to Active does not rebuild them. */
+  std::shared_ptr<SceneLighting> scene_lighting;
+  if (window_cache) {
+    scene_lighting = std::make_shared<SceneLighting>();
+    scene_lighting->surfels = Array<Surfel>(surfels);
+    scene_lighting->incident = Array<float4>(incident);
+    scene_lighting->density = surfel_density_;
+    scene_lighting->radiance_cache = Array<float4>(bake_cache_data_);
+    scene_lighting->radiance_grid = Array<uint>(bake_grid_data_);
+    scene_lighting->tree_points.reinitialize(surfels.size());
+    for (const int i : surfels.index_range()) {
+      scene_lighting->tree_points[i] = surfels[i].position;
+    }
+    scene_lighting->tree = std::make_unique<KDTree<float3>>(
+        scene_lighting->tree_points.as_span());
+  }
+  if (interactive) {
+    GPU_finish();
+    GPU_render_step();
+    DRW_render_context_disable(options.render->re);
+    DRW_render_context_enable(options.render->re);
+    RE_engine_update_progress(options.render, 0.5f);
+    GPU_render_step();
+  }
+  if (window_cache) {
+    *window_cache = scene_lighting;
+  }
+  const double t_cache = BLI_time_now_seconds();
   bake_gather_irradiance(inst_.depsgraph,
                          options,
                          positions,
@@ -1306,12 +1423,27 @@ bool IrradianceBake::texture_bake_indirect(const Span<float3> positions,
                          surfels,
                          incident,
                          surfel_density_,
-                         irradiance);
+                         irradiance,
+                         scene_lighting ? scene_lighting->tree.get() : nullptr);
+  if (stats) {
+    const double t_end = BLI_time_now_seconds();
+    printf("Bake indirect full surfels=%d world_ms=%.2f capture_ms=%.2f lights_ms=%.2f "
+           "propagate_ms=%.2f readback_ms=%.2f cache_ms=%.2f gather_ms=%.2f\n",
+           int(surfels.size()),
+           (t_world - t0) * 1e3,
+           (t_surfels - t_world) * 1e3,
+           (t_lights - t_surfels) * 1e3,
+           (t_propagate - t_lights) * 1e3,
+           (t_read - t_propagate) * 1e3,
+           (t_cache - t_read) * 1e3,
+           (t_end - t_cache) * 1e3);
+  }
   return true;
 }
 
 void IrradianceBake::texture_bake_receivers_sync(const Span<float3> positions,
-                                                 const bool capture_scene)
+                                                 const bool capture_scene,
+                                                 const int resolution)
 {
   /* A full scene capture will supply the shadow receivers. Avoid allocating an additional
    * Surfel per output pixel, which would take several GiB on a 4K texture. */
@@ -1320,12 +1452,18 @@ void IrradianceBake::texture_bake_receivers_sync(const Span<float3> positions,
     lower = math::min(lower, position);
     upper = math::max(upper, position);
   }
+  /* The helper view covers the scene, not the UV image. Estimate a subpixel from the
+   * receiver bounds so local lights do not select the coarsest virtual shadow pages. */
+  shadow_texel_size_ = resolution > 0 ? math::reduce_max(upper - lower) / resolution : 0.0f;
   if (!capture_scene) {
     surfels_buf_.resize(positions.size());
-    for (const int64_t i : positions.index_range()) {
-      surfels_buf_[i] = {};
-      surfels_buf_[i].position = positions[i];
-    }
+    threading::parallel_for(positions.index_range(), 1024, [&](IndexRange range) {
+      for (const int64_t i : range) {
+        Surfel surfel = {};
+        surfel.position = positions[i];
+        surfels_buf_[i] = surfel;
+      }
+    });
     surfels_buf_.push_update();
     capture_info_buf_ = CaptureInfoData{};
     capture_info_buf_.surfel_len = uint(positions.size());
@@ -1347,6 +1485,9 @@ void IrradianceBake::texture_bake_render_shadows()
   inst_.render_buffers.acquire(int2(1));
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
   inst_.shadows.set_view(view_z_, int2(1));
+  if (shadow_texel_size_ > 0.0f) {
+    inst_.uniform_data.data.shadow.film_pixel_radius = shadow_texel_size_;
+  }
   inst_.uniform_data.push_update();
   inst_.lights.set_view(view_z_, int2(1));
   inst_.shadows.render(view_z_, int2(1));
@@ -1360,6 +1501,9 @@ void IrradianceBake::surfels_lights_eval()
   inst_.render_buffers.acquire(int2(1));
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
   inst_.shadows.set_view(view_z_, grid_pixel_extent_.xy());
+  if (shadow_texel_size_ > 0.0f) {
+    inst_.uniform_data.data.shadow.film_pixel_radius = shadow_texel_size_;
+  }
   inst_.uniform_data.data.push_update();
   inst_.lights.set_view(view_z_, grid_pixel_extent_.xy());
   inst_.shadows.render(view_z_, grid_pixel_extent_.xy());

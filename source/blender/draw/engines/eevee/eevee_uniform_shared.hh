@@ -95,8 +95,12 @@ struct PipelineInfoData {
   /* True if the pipeline can use the raycast node.
    * The value is valid only if `MAT_RAYCAST` is defined. */
   bool32_t can_raycast;
-  bool32_t _pad1;
-  bool32_t _pad2;
+  /* Zero outside the main view of an experimental texture bake. */
+  uint bake_resource_id;
+  bool32_t bake_above_surface;
+  /* The oblique bake camera locates surfaces but does not define their BSDF view vector. */
+  bool32_t bake_oblique_view;
+  int _pad0, _pad1, _pad2;
 };
 
 /* Combines data from several modules to avoid wasting binding slots. */

@@ -36,6 +36,9 @@ void Sampling::init(const Scene *scene)
   uint64_t render_sample_count = (inst_.view_layer->samples > 0) ? inst_.view_layer->samples :
                                                                    scene->eevee.taa_render_samples;
 
+  if (inst_.bake_view_samples > 0) {
+    render_sample_count = inst_.bake_view_samples;
+  }
   sample_count_ = inst_.is_viewport() ? scene->eevee.taa_samples : render_sample_count;
   time_limit_ = scene->eevee.time_limit;
 

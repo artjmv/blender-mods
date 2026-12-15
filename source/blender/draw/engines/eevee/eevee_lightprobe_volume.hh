@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "DNA_lightprobe_types.h"
 
 #include "BLI_math_quaternion_types.hh"
@@ -51,6 +53,9 @@ class IrradianceBake {
   draw::StorageArrayBuffer<float4, 16> incident_buf_ = {"incident_buf_"};
   /** Preserve first-hit emission separately from the illuminated surfel. */
   draw::StorageArrayBuffer<float4, 16> bake_emission_buf_ = {"bake_emission_buf_"};
+  /** Host copies of the specular radiance cache built from the captured surfels. */
+  Array<float4> bake_cache_data_;
+  Array<uint> bake_grid_data_;
   /** Capture state. */
   CaptureInfoBuf capture_info_buf_;
   /** Framebuffer. */
@@ -126,6 +131,8 @@ class IrradianceBake {
   float4 scene_bound_sphere_;
   /* Surfel per unit distance in world space. */
   float surfel_density_ = 1.0f;
+  /** World-space footprint for local shadow map LOD in the UV Shadow pass. */
+  float shadow_texel_size_ = 0.0f;
   /**
    * Minimum distance a grid sample point should have with a surface.
    * In minimum grid sample spacing.
@@ -160,14 +167,26 @@ class IrradianceBake {
 
   void init(const Object &probe_object);
   /** Supply world-space receivers for the shadow pass of a UV bake. */
-  void texture_bake_receivers_sync(Span<float3> positions, bool capture_scene);
+  void texture_bake_receivers_sync(Span<float3> positions, bool capture_scene, int resolution);
   void texture_bake_render_shadows();
   /** Capture scene surfaces, propagate diffuse illumination and gather at UV receivers. */
   bool texture_bake_indirect(Span<float3> positions,
                              Span<float3> normals,
                              Span<int> indices,
                              const BakeIndirectOptions &options,
+                             std::shared_ptr<void> *window_cache,
                              MutableSpan<float4> irradiance);
+
+  /** Packed surfel radiance cache for the specular bake tracer (see
+   * `bake_radiance_cache_build`). Valid after `texture_bake_indirect`. */
+  MutableSpan<float4> bake_cache_data()
+  {
+    return bake_cache_data_;
+  }
+  MutableSpan<uint> bake_grid_data()
+  {
+    return bake_grid_data_;
+  }
 
   void sync();
 

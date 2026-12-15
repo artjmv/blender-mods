@@ -27,15 +27,6 @@ static constexpr int BAKE_PASS_POSITION = 1;
 static constexpr int BAKE_PASS_UV = 2;
 static constexpr int BAKE_PASS_AO = 3;
 
-/** Depth-first traversal. Internal nodes store bounds and the first node after the subtree.
- * Leaves store a triangle origin and its two edges. */
-struct BakeAONode {
-  packed_float3 origin;
-  int escape;
-  float4 edge_or_max;
-  float4 edge;
-};
-
 /* Material bake channel selectors shared by the draw pass and the fragment shader. */
 static constexpr int BAKE_MATERIAL_NORMAL = 0;
 static constexpr int BAKE_MATERIAL_ROUGHNESS = 1;
@@ -59,12 +50,39 @@ static constexpr int BAKE_COLOR_SHIFT = 10;
 static constexpr int BAKE_VIEW_CAMERA = 1 << 13;
 static constexpr int BAKE_SKIP_LIGHTS = 1 << 14;
 static constexpr int BAKE_UNSHADOWED = 1 << 15;
+static constexpr int BAKE_WORLD_DIFFUSE_PROBE = 1 << 16;
+/** Geometric ambient visibility is available for texels that no screen or surfel ray covers. */
+static constexpr int BAKE_AMBIENT_VISIBILITY = 1 << 18;
+/** Diffuse direct World light uses the geometric hemisphere openness instead of surfel moments. */
+static constexpr int BAKE_WORLD_GEOMETRIC_VISIBILITY = 1 << 19;/** Specular passes trace their reflection and refraction rays through the shared scene BVH and
+ * radiance cache. Without it they sample the World probe along the closure direction. */
+static constexpr int BAKE_SPECULAR_TRACE = 1 << 20;
+
+/** Packed specular trace buffer built from the captured surfels and the scene BVH.
+ * Header float4:
+ * - 0: cell count xyz, sample count w
+ * - 1: grid origin xyz, inverse cell size w
+ * - 2: search radius, grid offset, tree offset, tree size
+ * - 3: glossy samples per fragment
+ * Each sample follows as BAKE_CACHE_STRIDE float4: position, normal + double sided flag,
+ * front radiance, back radiance, emission. Radiance still contains the emission. The grid
+ * offsets and indices follow as one float4 per value (x holds the integer), then the BVH
+ * nodes. The integers stay exact as floats below 2^24. */
+static constexpr int BAKE_CACHE_HEADER = 4;
+static constexpr int BAKE_CACHE_STRIDE = 5;
 
 /** Incident buffer layout per receiver. The optional reference follows the scene layers. */
 static constexpr int BAKE_REFLECTION_LAYER = 3;
 static constexpr int BAKE_REFRACTION_LAYER = 4;
 static constexpr int BAKE_SCENE_LAYERS = 5;
 static constexpr int BAKE_SHADOW_LAYERS = BAKE_SCENE_LAYERS + 3;
+/** Cosine-weighted hemisphere visibility integrated against the scene BVH. Screen-space
+ * Ambient Occlusion, Fast GI and the surfel visibility all need a raster view of the
+ * receiver, so texels hidden behind another object would otherwise read as fully open. */
+static constexpr int BAKE_VISIBILITY_LAYER = BAKE_SHADOW_LAYERS;
+
+/** Cosine-weighted hemisphere samples for the geometric ambient visibility. */
+static constexpr int BAKE_AMBIENT_SAMPLES = 16;
 
 /** Maximum super-sampling factor per axis. */
 static constexpr int BAKE_AA_SAMPLES_MAX = 8;
@@ -76,11 +94,7 @@ struct BakeUniform {
   float2 uv_offset;
   /** One of the `BAKE_PASS_*` constants. */
   int pass_type;
-  int ao_samples;
-  float ao_distance;
-  int ao_node_count;
-  int ao_grid_size;
-  int _pad;
+  int has_source_uv;
 };
 
 #ifndef GPU_SHADER

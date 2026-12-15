@@ -162,7 +162,8 @@ void zspan_rasterize_triangle(ZSpan *zspan,
                               const float *v1_in,
                               const float *v2_in,
                               const float *v3_in,
-                              void (*func)(void *, int, int, float, float))
+                              void (*func)(void *, int, int, float, float),
+                              const bool sample_at_center)
 {
   float x0, y0, x1, y1, x2, y2, z0, z1, z2;
   float u, v, uxd, uyd, vxd, vyd, uy0, vy0, xx1;
@@ -172,9 +173,11 @@ void zspan_rasterize_triangle(ZSpan *zspan,
   /* init */
   zbuf_init_span(zspan);
 
-  const float v1[2] = {v1_in[0] - ZSPAN_X_OFFSET, v1_in[1] - ZSPAN_Y_OFFSET};
-  const float v2[2] = {v2_in[0] - ZSPAN_X_OFFSET, v2_in[1] - ZSPAN_Y_OFFSET};
-  const float v3[2] = {v3_in[0] - ZSPAN_X_OFFSET, v3_in[1] - ZSPAN_Y_OFFSET};
+  const float offset_x = sample_at_center ? 0.5f : ZSPAN_X_OFFSET;
+  const float offset_y = sample_at_center ? 0.5f : ZSPAN_Y_OFFSET;
+  const float v1[2] = {v1_in[0] - offset_x, v1_in[1] - offset_y};
+  const float v2[2] = {v2_in[0] - offset_x, v2_in[1] - offset_y};
+  const float v3[2] = {v3_in[0] - offset_x, v3_in[1] - offset_y};
 
   /* set spans */
   zbuf_add_to_span(zspan, v1, v2);

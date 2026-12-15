@@ -601,6 +601,7 @@ bool RE_bake_pixels_populate_from_objects(Mesh *me_low,
       int primitive_id = pixel_array_from[i].primitive_id;
 
       if (primitive_id == -1) {
+        pixel_array_to[i].object_id = -1;
         pixel_array_to[i].primitive_id = -1;
         pixel_array_to[i].is_margin = false;
         continue;
@@ -811,7 +812,8 @@ void RE_bake_pixels_populate(Mesh *mesh,
 
   const int materials_num = targets->materials_num;
 
-  for (int fill = 0; fill < 2; fill++) {
+  /* Projected windows need true sample coverage, not conservative edge dilation. */
+  for (int fill = targets->raster_width ? 1 : 0; fill < 2; fill++) {
     for (int i = 0; i < tottri; i++) {
       const int3 &tri = corner_tris[i];
       const int face_i = tri_faces[i];
@@ -834,8 +836,13 @@ void RE_bake_pixels_populate(Mesh *mesh,
         for (int a = 0; a < 3; a++) {
           const float2 &uv = uv_map[tri[a]];
 
-          vec[a][0] = (uv[0] - bk_image->uv_offset[0]) * float(bk_image->width);
-          vec[a][1] = (uv[1] - bk_image->uv_offset[1]) * float(bk_image->height);
+          vec[a][0] = (uv[0] - bk_image->uv_offset[0]) *
+                          float(targets->raster_width ? targets->raster_width : bk_image->width) -
+                      targets->raster_x;
+          vec[a][1] = (uv[1] - bk_image->uv_offset[1]) * float(targets->raster_height ?
+                                                                   targets->raster_height :
+                                                                   bk_image->height) -
+                      targets->raster_y;
         }
 
         /* Rasterize triangle. */
@@ -851,12 +858,15 @@ void RE_bake_pixels_populate(Mesh *mesh,
                                                  store_bake_pixel);
         }
         else {
+          /* Projected windows cast a ray through each subpixel center. The legacy UV
+           * edge bias would also move the ray origin across source material seams. */
           zspan_rasterize_triangle(&bd.zspan[image_id],
                                    static_cast<void *>(&bd),
                                    vec[0],
                                    vec[1],
                                    vec[2],
-                                   store_bake_pixel);
+                                   store_bake_pixel,
+                                   targets->raster_width != 0);
         }
       }
     }
@@ -934,7 +944,7 @@ void RE_bake_normal_world_to_tangent(const BakePixel pixel_array[],
 
   triangles = mesh_calc_tri_tessface(mesh, true, mesh_eval);
 
-  BLI_assert(pixels_num >= 3);
+  /* A projection window can contain a single sample. */
 
   for (i = 0; i < pixels_num; i++) {
     TriTessFace *triangle;
@@ -1051,9 +1061,6 @@ void RE_bake_normal_world_to_object(const BakePixel pixel_array[],
                                     const eBakeNormalSwizzle normal_swizzle[3])
 {
   size_t i;
-  float iobmat[4][4];
-
-  invert_m4_m4(iobmat, ob->object_to_world().ptr());
 
   for (i = 0; i < pixels_num; i++) {
     size_t offset;
@@ -1066,8 +1073,8 @@ void RE_bake_normal_world_to_object(const BakePixel pixel_array[],
     offset = i * depth;
     copy_v3_v3(nor, &result[offset]);
 
-    /* rotates only without translation */
-    mul_mat3_m4_v3(iobmat, nor);
+    /* Undo the inverse transpose used by object-space normal maps, including non-uniform scale. */
+    mul_transposed_mat3_m4_v3(ob->object_to_world().ptr(), nor);
     normalize_v3(nor);
 
     /* save back the values */

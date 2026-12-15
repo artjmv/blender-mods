@@ -15,14 +15,18 @@
 
 namespace eevee::surfel {
 
-struct EvalLight {
+struct BakeEmission {
   [[storage(BAKE_EMISSION_BUF_SLOT, write)]] float4 (&bake_emission_buf)[];
+};
+
+struct EvalLight {
   /* WORKAROUND: Disables culling in lighting evaluation function. */
   [[compilation_constant]] bool light_iter_force_no_culling;
 };
 
 [[compute, local_size(SURFEL_GROUP_SIZE)]]
-void eval_light([[resource_table]] EvalLight &srt,
+void eval_light([[resource_table]] BakeEmission &srt,
+                [[resource_table]] const EvalLight &constants,
                 [[resource_table]] LightEvalIterator &lights,
                 [[resource_table]] const Uniform &uni,
                 [[resource_table]] const UtilityTexture &util_tx,

@@ -21,9 +21,11 @@
 #include "RNA_define.hh"
 #include "RNA_enum_types.hh"
 
+#include "BLI_array.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_path_utils.hh"
+#include "BLI_time.hh"
 #include "BLI_string_ref.hh"
 #include "BLI_string_utf8.hh"
 
@@ -187,10 +189,40 @@ static void bake_update_image(ScrArea *area, Image *image)
 {
   if (area && area->spacetype == SPACE_IMAGE) { /* in case the user changed while baking */
     SpaceImage *sima = area->spacedata.first_as<SpaceImage>();
-    if (sima) {
+    /* A pinned editor is locked to the image chosen by the user, baking into another image
+     * must not steal it (the user may pin it again in the middle of a bake). */
+    if (sima && !sima->pin && sima->image != image) {
       sima->image = image;
     }
   }
+}
+
+/* Biggest image editor that is not pinned, baking re-targets the display there so that pinned
+ * editors keep showing the image the user locked. */
+static ScrArea *bake_find_image_area(const bScreen *screen, const short min)
+{
+  ScrArea *big = nullptr;
+  int maxsize = 0;
+
+  for (ScrArea &area : screen->areabase) {
+    if (area.spacetype != SPACE_IMAGE) {
+      continue;
+    }
+    if (min > area.winx || min > area.winy) {
+      continue;
+    }
+    const SpaceImage *sima = area.spacedata.first_as<SpaceImage>();
+    if (sima && sima->pin) {
+      continue;
+    }
+    const int size = area.winx * area.winy;
+    if (size > maxsize) {
+      maxsize = size;
+      big = &area;
+    }
+  }
+
+  return big;
 }
 
 /* Bias almost-flat normals in tangent space to be flat to avoid artifacts in byte textures.
@@ -222,9 +254,26 @@ static void bias_tangent_normal_pixels(
   }
 }
 
+/* Windowed projection keeps one byte per output pixel, not a second full hit map. */
+struct BakeCoverage {
+  const BakePixel *pixels;
+  const char *mask;
+
+  void fill(const size_t offset, const size_t size, char *dst) const
+  {
+    if (mask) {
+      memcpy(dst, mask + offset, size);
+    }
+    else {
+      RE_bake_mask_fill(pixels + offset, size, dst);
+    }
+  }
+};
+
 static bool write_internal_bake_pixels(Image *image,
                                        const int image_tile_number,
-                                       BakePixel pixel_array[],
+                                       const BakeCoverage &coverage,
+                                       const size_t offset,
                                        float *buffer,
                                        const int width,
                                        const int height,
@@ -254,7 +303,7 @@ static bool write_internal_bake_pixels(Image *image,
 
   if (margin > 0 || !is_clear) {
     mask_buffer = MEM_new_array_zeroed<char>(pixels_num, "Bake Mask");
-    RE_bake_mask_fill(pixel_array, pixels_num, mask_buffer);
+    coverage.fill(offset, pixels_num, mask_buffer);
   }
 
   is_float = (ibuf->float_data() != nullptr);
@@ -346,7 +395,8 @@ static void bake_targets_refresh(BakeTargets *targets)
 }
 
 static bool write_external_bake_pixels(const char *filepath,
-                                       BakePixel pixel_array[],
+                                       const BakeCoverage &coverage,
+                                       const size_t offset,
                                        float *buffer,
                                        const int width,
                                        const int height,
@@ -405,7 +455,7 @@ static bool write_external_bake_pixels(const char *filepath,
     const size_t pixels_num = size_t(width) * size_t(height);
 
     mask_buffer = MEM_new_array_zeroed<char>(pixels_num, "Bake Mask");
-    RE_bake_mask_fill(pixel_array, pixels_num, mask_buffer);
+    coverage.fill(offset, pixels_num, mask_buffer);
     RE_bake_margin(ibuf, mask_buffer, margin, margin_type, mesh_eval, uv_layer, uv_offset);
 
     if (mask_buffer) {
@@ -809,7 +859,7 @@ static bool bake_targets_init_internal(const BakeAPIRender *bkr,
 static bool bake_targets_output_internal(const BakeAPIRender *bkr,
                                          BakeTargets *targets,
                                          Object *ob,
-                                         BakePixel *pixel_array,
+                                         const BakeCoverage &coverage,
                                          ReportList *reports,
                                          Mesh *mesh_eval)
 {
@@ -821,7 +871,8 @@ static bool bake_targets_output_internal(const BakeAPIRender *bkr,
     BakeImage *bk_image = &targets->images[i];
     const bool ok = write_internal_bake_pixels(bk_image->image,
                                                bk_image->tile_number,
-                                               pixel_array + bk_image->offset,
+                                               coverage,
+                                               bk_image->offset,
                                                targets->result +
                                                    bk_image->offset * targets->channels_num,
                                                bk_image->width,
@@ -893,7 +944,7 @@ static bool bake_targets_output_external(const BakeAPIRender *bkr,
                                          Object *ob,
                                          Object *ob_eval,
                                          Mesh *mesh_eval,
-                                         BakePixel *pixel_array,
+                                         const BakeCoverage &coverage,
                                          ReportList *reports)
 {
   bool all_ok = true;
@@ -948,7 +999,8 @@ static bool bake_targets_output_external(const BakeAPIRender *bkr,
 
     /* save it externally */
     const bool ok = write_external_bake_pixels(filepath,
-                                               pixel_array + bk_image->offset,
+                                               coverage,
+                                               bk_image->offset,
                                                targets->result +
                                                    bk_image->offset * targets->channels_num,
                                                bk_image->width,
@@ -1326,6 +1378,7 @@ static bool bake_targets_init(const BakeAPIRender *bkr,
     return false;
   }
 
+  targets->uv_layer = bkr->uv_layer;
   targets->is_noncolor = is_noncolor_pass(bkr->pass_type);
   targets->channels_num = RE_pass_depth(bkr->pass_type);
   targets->result = MEM_new_array_zeroed<float>(targets->channels_num * targets->pixels_num,
@@ -1354,16 +1407,16 @@ static bool bake_targets_output(const BakeAPIRender *bkr,
                                 Object *ob,
                                 Object *ob_eval,
                                 Mesh *mesh_eval,
-                                BakePixel *pixel_array,
+                                const BakeCoverage &coverage,
                                 ReportList *reports)
 {
   if (bkr->target == R_BAKE_TARGET_IMAGE_TEXTURES) {
     if (bkr->save_mode == R_BAKE_SAVE_INTERNAL) {
-      return bake_targets_output_internal(bkr, targets, ob, pixel_array, reports, mesh_eval);
+      return bake_targets_output_internal(bkr, targets, ob, coverage, reports, mesh_eval);
     }
     if (bkr->save_mode == R_BAKE_SAVE_EXTERNAL) {
       return bake_targets_output_external(
-          bkr, targets, ob, ob_eval, mesh_eval, pixel_array, reports);
+          bkr, targets, ob, ob_eval, mesh_eval, coverage, reports);
     }
   }
   else if (bkr->target == R_BAKE_TARGET_VERTEX_COLORS) {
@@ -1378,6 +1431,163 @@ static void bake_targets_free(BakeTargets *targets)
   targets->images.clear_and_shrink();
   MEM_SAFE_DELETE(targets->material_to_image);
   MEM_SAFE_DELETE(targets->result);
+}
+
+/* Resolve in destination space. Keep only one supersampled window alive, including
+ * projection hits, lighting buffers and normal conversion. */
+static bool bake_projected_windows(const BakeAPIRender *bkr,
+                                   Depsgraph *depsgraph,
+                                   Object *low,
+                                   Mesh *mesh,
+                                   Object *cage,
+                                   Mesh *cage_mesh,
+                                   BakeHighPolyData *sources,
+                                   int source_count,
+                                   BakeTargets &targets,
+                                   char *mask)
+{
+  const int aa = std::clamp(int(bkr->scene->eevee.bake_aa_samples), 1, 8);
+  const int side = 512 / aa;
+  int64_t completed = 0;
+  const int channels = targets.channels_num;
+  double time_populate = 0.0, time_engine = 0.0, time_resolve = 0.0;
+  int64_t tile_count = 0;
+  for (const BakeImage &image : targets.images) {
+    BakeTargets window = targets;
+    window.images.clear();
+    window.images.append(image);
+    BakeImage &tile = window.images[0];
+    tile.offset = 0;
+    window.raster_width = image.width * aa;
+    window.raster_height = image.height * aa;
+    for (int y = 0; y < image.height; y += side) {
+      for (int x = 0; x < image.width; x += side) {
+        if (bake_has_been_canceled(bkr)) {
+          return false;
+        }
+        window.raster_x = x * aa;
+        window.raster_y = y * aa;
+        tile.width = std::min(side, image.width - x) * aa;
+        tile.height = std::min(side, image.height - y) * aa;
+        const int count = tile.width * tile.height;
+        window.pixels_num = count;
+        Array<BakePixel> dst(count), hits(count);
+        Array<float> samples(count * channels, 0.0f);
+        window.result = samples.data();
+        tile_count++;
+        const double time_populate_start = BLI_time_now_seconds();
+        RE_bake_pixels_populate(
+            cage_mesh && !cage ? cage_mesh : mesh, dst.data(), count, &window, bkr->uv_layer, 0);
+        if (!RE_bake_pixels_populate_from_objects(mesh,
+                                                  dst.data(),
+                                                  hits.data(),
+                                                  sources,
+                                                  source_count,
+                                                  count,
+                                                  cage != nullptr,
+                                                  bkr->cage_extrusion,
+                                                  bkr->max_ray_distance,
+                                                  low->object_to_world().ptr(),
+                                                  (cage ? cage : low)->object_to_world().ptr(),
+                                                  cage_mesh))
+        {
+          return false;
+        }
+        time_populate += BLI_time_now_seconds() - time_populate_start;
+        const double time_engine_start = BLI_time_now_seconds();
+        Array<bool> used(source_count, false);
+        for (const BakePixel &hit : hits) {
+          if (hit.primitive_id >= 0) {
+            used[hit.object_id] = true;
+          }
+        }
+        for (int i = 0; i < source_count; i++) {
+          if (used[i] && !RE_bake_engine(bkr->render,
+                                         depsgraph,
+                                         sources[i].ob_eval,
+                                         i,
+                                         hits.data(),
+                                         &window,
+                                         bkr->pass_type,
+                                         bkr->pass_filter,
+                                         true,
+                                         window.result))
+          {
+            return false;
+          }
+        }
+        time_engine += BLI_time_now_seconds() - time_engine_start;
+        const double time_resolve_start = BLI_time_now_seconds();
+        if (bkr->pass_type == SCE_PASS_NORMAL) {
+          if (bkr->normal_space == R_BAKE_SPACE_TANGENT) {
+            RE_bake_normal_world_to_tangent(dst.data(),
+                                            count,
+                                            channels,
+                                            window.result,
+                                            mesh,
+                                            bkr->normal_swizzle,
+                                            low->object_to_world().ptr());
+          }
+          else if (bkr->normal_space == R_BAKE_SPACE_OBJECT) {
+            RE_bake_normal_world_to_object(
+                dst.data(), count, channels, window.result, low, bkr->normal_swizzle);
+          }
+          else if (bkr->normal_swizzle[0] != R_BAKE_POSX ||
+                   bkr->normal_swizzle[1] != R_BAKE_POSY || bkr->normal_swizzle[2] != R_BAKE_POSZ)
+          {
+            RE_bake_normal_world_to_world(
+                dst.data(), count, channels, window.result, bkr->normal_swizzle);
+          }
+        }
+        for (int j = 0; j < tile.height; j += aa) {
+          for (int i = 0; i < tile.width; i += aa) {
+            const size_t out = image.offset + (y + j / aa) * image.width + x + i / aa;
+            /* Resolve over the valid spatial samples only. Subpixels outside the UV
+             * island or whose projection ray missed the source are not samples at all;
+             * including them as black darkened every partially covered texel and the
+             * margins then propagated that contaminated color. A valid sample whose
+             * result is black (or transparent) still contributes its own value. */
+            int hit_count = 0;
+            mask[out] = 0;
+            for (int v = 0; v < aa; v++) {
+              for (int u = 0; u < aa; u++) {
+                const int k = (j + v) * tile.width + i + u;
+                if (hits[k].primitive_id < 0) {
+                  continue;
+                }
+                hit_count++;
+                mask[out] = FILTER_MASK_USED;
+                for (int c = 0; c < channels; c++) {
+                  targets.result[out * channels + c] += samples[k * channels + c];
+                }
+              }
+            }
+            if (hit_count != 0) {
+              for (int c = 0; c < channels; c++) {
+                targets.result[out * channels + c] /= float(hit_count);
+              }
+            }
+          }
+        }
+        time_resolve += BLI_time_now_seconds() - time_resolve_start;
+        completed += count / (aa * aa);
+        if (bkr->progress && bkr->do_update) {
+          *bkr->progress = float(completed) / float(targets.pixels_num);
+          *bkr->do_update = true;
+        }
+      }
+    }
+  }
+  if (BLI_getenv("BLENDER_EEVEE_BAKE_STATS")) {
+    printf("Bake windows tiles=%" PRId64 " aa=%d populate_ms=%.2f engine_ms=%.2f "
+           "resolve_ms=%.2f\n",
+           tile_count,
+           aa,
+           time_populate * 1e3,
+           time_engine * 1e3,
+           time_resolve * 1e3);
+  }
+  return true;
 }
 
 /* Main Bake Logic */
@@ -1418,9 +1628,13 @@ static bool bake(const BakeAPIRender *bkr,
 
   BakePixel *pixel_array_low = nullptr;
   BakePixel *pixel_array_high = nullptr;
+  Array<char> coverage;
 
   BakeTargets targets;
 
+  const bool eevee_image = bkr->target == R_BAKE_TARGET_IMAGE_TEXTURES &&
+                           STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE);
+  const bool windows = bkr->is_selected_to_active && eevee_image;
   const bool preserve_origindex = (bkr->target == R_BAKE_TARGET_VERTEX_COLORS);
   const bool check_valid_uv_map = (bkr->target == R_BAKE_TARGET_IMAGE_TEXTURES);
 
@@ -1511,8 +1725,19 @@ static bool bake(const BakeAPIRender *bkr,
 
   /* Populate the pixel array with the face data. Except if we use a cage, then
    * it is populated later with the cage mesh (smoothed version of the mesh). */
-  pixel_array_low = MEM_new_array_uninitialized<BakePixel>(targets.pixels_num,
-                                                           "bake pixels low poly");
+  if (eevee_image) {
+    coverage.reinitialize(targets.pixels_num);
+    coverage.fill(0);
+    /* Projected windows fill the mask themselves; direct EEVEE bakes report the texels
+     * that actually received AA coverage. */
+    if (!windows) {
+      targets.coverage = coverage.data();
+    }
+  }
+  if (!windows) {
+    pixel_array_low = MEM_new_array_uninitialized<BakePixel>(targets.pixels_num,
+                                                             "bake pixels low poly");
+  }
   if ((bkr->is_selected_to_active && (ob_cage == nullptr) && bkr->is_cage) == false) {
     if (check_valid_uv_map && me_low_eval->uv_map_names().is_empty()) {
       BKE_reportf(reports,
@@ -1521,7 +1746,9 @@ static bool bake(const BakeAPIRender *bkr,
                   ob_low->id.name + 2);
       goto cleanup;
     }
-    bake_targets_populate_pixels(bkr, &targets, ob_low, me_low_eval, pixel_array_low);
+    if (!windows) {
+      bake_targets_populate_pixels(bkr, &targets, ob_low, me_low_eval, pixel_array_low);
+    }
   }
 
   if (bkr->is_selected_to_active) {
@@ -1581,7 +1808,9 @@ static bool bake(const BakeAPIRender *bkr,
                     ob_low->id.name + 2);
         goto cleanup;
       }
-      bake_targets_populate_pixels(bkr, &targets, ob_low, me_cage_eval, pixel_array_low);
+      if (!windows) {
+        bake_targets_populate_pixels(bkr, &targets, ob_low, me_cage_eval, pixel_array_low);
+      }
     }
 
     highpoly = MEM_new_array_zeroed<BakeHighPolyData>(highpoly_num, "bake high poly objects");
@@ -1649,44 +1878,58 @@ static bool bake(const BakeAPIRender *bkr,
     ob_low_eval->visibility_flag |= OB_HIDE_RENDER;
     ob_low_eval->base_flag &= ~(BASE_ENABLED_AND_MAYBE_VISIBLE_IN_VIEWPORT | BASE_ENABLED_RENDER);
 
-    /* populate the pixel arrays with the corresponding face data for each high poly object */
-    pixel_array_high = MEM_new_array_uninitialized<BakePixel>(targets.pixels_num,
-                                                              "bake pixels high poly");
-
-    if (!RE_bake_pixels_populate_from_objects(
-            me_low_eval,
-            pixel_array_low,
-            pixel_array_high,
-            highpoly,
-            highpoly_num,
-            targets.pixels_num,
-            ob_cage != nullptr,
-            bkr->cage_extrusion,
-            bkr->max_ray_distance,
-            ob_low_eval->object_to_world().ptr(),
-            (ob_cage ? ob_cage->object_to_world().ptr() : ob_low_eval->object_to_world().ptr()),
-            me_cage_eval))
-    {
-      BKE_report(reports, RPT_ERROR, "Error handling selected objects");
-      goto cleanup;
+    if (windows) {
+      ok = bake_projected_windows(bkr,
+                                  depsgraph,
+                                  ob_low_eval,
+                                  me_low_eval,
+                                  ob_cage,
+                                  me_cage_eval,
+                                  highpoly,
+                                  highpoly_num,
+                                  targets,
+                                  coverage.data());
     }
+    else {
+      /* populate the pixel arrays with the corresponding face data for each high poly object */
+      pixel_array_high = MEM_new_array_uninitialized<BakePixel>(targets.pixels_num,
+                                                                "bake pixels high poly");
 
-    /* the baking itself */
-    for (i = 0; i < highpoly_num; i++) {
-      ok = RE_bake_engine(re,
-                          depsgraph,
-                          highpoly[i].ob_eval,
-                          i,
-                          pixel_array_high,
-                          &targets,
-                          bkr->pass_type,
-                          bkr->pass_filter,
-                          true,
-                          targets.result);
-      if (!ok) {
-        BKE_reportf(
-            reports, RPT_ERROR, "Error baking from object \"%s\"", highpoly[i].ob->id.name + 2);
+      if (!RE_bake_pixels_populate_from_objects(
+              me_low_eval,
+              pixel_array_low,
+              pixel_array_high,
+              highpoly,
+              highpoly_num,
+              targets.pixels_num,
+              ob_cage != nullptr,
+              bkr->cage_extrusion,
+              bkr->max_ray_distance,
+              ob_low_eval->object_to_world().ptr(),
+              (ob_cage ? ob_cage->object_to_world().ptr() : ob_low_eval->object_to_world().ptr()),
+              me_cage_eval))
+      {
+        BKE_report(reports, RPT_ERROR, "Error handling selected objects");
         goto cleanup;
+      }
+
+      /* the baking itself */
+      for (i = 0; i < highpoly_num; i++) {
+        ok = RE_bake_engine(re,
+                            depsgraph,
+                            highpoly[i].ob_eval,
+                            i,
+                            pixel_array_high,
+                            &targets,
+                            bkr->pass_type,
+                            bkr->pass_filter,
+                            true,
+                            targets.result);
+        if (!ok) {
+          BKE_reportf(
+              reports, RPT_ERROR, "Error baking from object \"%s\"", highpoly[i].ob->id.name + 2);
+          goto cleanup;
+        }
       }
     }
   }
@@ -1714,7 +1957,7 @@ static bool bake(const BakeAPIRender *bkr,
 
   /* normal space conversion
    * the normals are expected to be in world space, +X +Y +Z */
-  if (ok && bkr->pass_type == SCE_PASS_NORMAL) {
+  if (ok && !windows && bkr->pass_type == SCE_PASS_NORMAL) {
     switch (bkr->normal_space) {
       case R_BAKE_SPACE_WORLD: {
         /* Cycles internal format */
@@ -1804,8 +2047,13 @@ static bool bake(const BakeAPIRender *bkr,
   }
   else {
     /* save the results */
-    ok = bake_targets_output(
-        bkr, &targets, ob_low, ob_low_eval, me_low_eval, pixel_array_low, reports);
+    ok = bake_targets_output(bkr,
+                             &targets,
+                             ob_low,
+                             ob_low_eval,
+                             me_low_eval,
+                             {pixel_array_low, eevee_image ? coverage.data() : nullptr},
+                             reports);
   }
 
   bake_targets_refresh(&targets);
@@ -1858,7 +2106,7 @@ static void bake_init_api_data(wmOperator *op, bContext *C, BakeAPIRender *bkr)
   bkr->main = CTX_data_main(C);
   bkr->view_layer = CTX_data_view_layer(C);
   bkr->scene = CTX_data_scene(C);
-  bkr->area = screen ? BKE_screen_find_big_area(screen, SPACE_IMAGE, 10) : nullptr;
+  bkr->area = screen ? bake_find_image_area(screen, 10) : nullptr;
   bkr->stop = nullptr;
 
   bkr->pass_type = RNA_enum_get<eScenePassType>(op->ptr, "type");
@@ -2053,6 +2301,9 @@ static void bake_freejob(void *bkv)
 {
   BakeAPIRender *bkr = static_cast<BakeAPIRender *>(bkv);
 
+  /* Match the render job lifetime: release the offscreen context on the main thread,
+   * restore the window drawable and detach callbacks before freeing their user data. */
+  RE_display_free(bkr->render);
   MEM_delete(bkr);
 
   G.is_rendering = false;

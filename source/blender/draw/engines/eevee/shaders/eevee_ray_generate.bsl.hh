@@ -84,7 +84,8 @@ void generate_rays([[resource_table]] RayGenerate &srt,
 
   float2 uv = (float2(texel_fullres) + 0.5f) / float2(textureSize(reader.gbuf_header_tx, 0).xy);
   float3 P = view.point_screen_to_world(float3(uv, 0.5f));
-  float3 V = view.world_incident_vector(P);
+  float3 V = uni.pipeline_buf.bake_oblique_view ? reader.read_normal(texel_fullres) :
+                                                view.world_incident_vector(P);
   float2 noise = util_tx.fetch(float2(texel), UTIL_BLUE_NOISE_LAYER).rg;
   noise = fract(noise + sampling.rng_2D_get(SAMPLING_RAYTRACE_U));
 

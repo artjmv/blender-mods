@@ -59,9 +59,9 @@ struct RenderBuffersInfoData {
   int ambient_occlusion_id;
   int denoising_depth_id;
   int denoising_roughness_id;
-  int _pad0;
-  int _pad1;
-  int _pad2;
+  int bake_id;
+  int bake_lobes;
+  bool32_t bake_emit;
 };
 
 #ifndef GPU_SHADER

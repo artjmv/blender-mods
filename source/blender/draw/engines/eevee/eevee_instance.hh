@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <fmt/format.h>
 
 #include "CLG_log.h"
@@ -130,6 +132,22 @@ class Instance : public DrawEngine {
   Film film;
   RenderBuffers render_buffers;
   MainView main_view;
+  /** Optional bake consumer. Deferred attachments are only valid during this callback. */
+  std::function<void(const View &)> bake_capture;
+  bool bake_ao = false;
+  /** Zero keeps the usual scene or view layer sample budget. */
+  int bake_view_samples = 0;
+  /** Select a native Film output instead of the filtered Combined attachment. */
+  eViewLayerEEVEEPassType bake_film_pass = eViewLayerEEVEEPassType(0);
+  /** Light and color passes the bake needs alongside the combined film. */
+  eViewLayerEEVEEPassType bake_film_passes = eViewLayerEEVEEPassType(0);
+  /** Keep only emission in screen feedback for first-hit path classification. */
+  bool bake_first_hit = false;
+  /** Negative outside a filtered deferred capture. */
+  int bake_lobes = -1;
+  bool bake_emit = false;
+  const Object *bake_source = nullptr;
+  uint bake_resource_id = 0;
   CaptureView capture_view;
   World world;
   LookdevView lookdev_view;
@@ -380,6 +398,9 @@ class Instance : public DrawEngine {
   {
     return world.last_update > depsgraph_last_update_ ? uint(ID_RECALC_SHADING) : 0;
   }
+
+  /** Draw one sample of the synced view inside the caller's GPU submission. */
+  void render_view_sample();
 
  private:
   /**

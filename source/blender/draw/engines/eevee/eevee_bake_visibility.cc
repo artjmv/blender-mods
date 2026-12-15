@@ -14,22 +14,34 @@
 #include "BLI_array.hh"
 #include "BLI_bounds.hh"
 #include "BLI_kdtree_new.hh"
+#include "BLI_math_bits.hh"
 #include "BLI_math_geom.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_noise.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
 
 #include "BKE_bvhutils.hh"
+#include "BKE_global.hh"
 #include "BKE_mesh.hh"
 #include "BKE_object.hh"
 
 #include "DEG_depsgraph_query.hh"
 
 #include "GPU_capabilities.hh"
+#include "GPU_compute.hh"
+#include "GPU_context.hh"
+#include "GPU_shader.hh"
+#include "GPU_state.hh"
 #include "GPU_storage_buffer.hh"
 
+#include "BLI_threads.hh"
+#include "BLI_time.hh"
+#include "DRW_engine.hh"
 #include "RE_bake.h"
+#include "RE_engine.h"
 
 #include "eevee_bake_shared.hh"
 #include "eevee_instance.hh"
@@ -41,7 +53,6 @@ struct BakeTriangle {
   float3 a, b, c;
 };
 
-/** AO uses shadow visibility, while irradiance follows probe-volume visibility. */
 static Vector<BakeTriangle> bake_scene_triangles(Depsgraph *depsgraph,
                                                  const int hide_flag,
                                                  const Bounds<float3> *region = nullptr)
@@ -82,35 +93,168 @@ static Vector<BakeTriangle> bake_scene_triangles(Depsgraph *depsgraph,
   return triangles;
 }
 
-/** Emit nodes in traversal order so the GPU needs neither recursion nor a per-ray stack. */
-static void bake_ao_build_nodes(MutableSpan<BakeTriangle> tris, Vector<BakeAONode> &nodes)
+/* Pack the two child nodes immediately after their parent. Leaves store triangle origins
+ * and edges instead. The escape offset lets divergent GPU rays skip a whole branch. */
+static void bake_visibility_pack(MutableSpan<BakeTriangle> triangles, Vector<float4> &tree)
 {
-  const int index = nodes.size();
-  nodes.append(BakeAONode{});
-  if (tris.size() == 1) {
-    const BakeTriangle &tri = tris.first();
-    nodes[index].origin = tri.a;
-    nodes[index].edge_or_max = float4(tri.b - tri.a, 0.0f);
-    nodes[index].edge = float4(tri.c - tri.a, 0.0f);
-    return;
+  float3 lo(FLT_MAX), hi(-FLT_MAX);
+  for (const BakeTriangle &t : triangles) {
+    lo = math::min(lo, math::min(t.a, math::min(t.b, t.c)));
+    hi = math::max(hi, math::max(t.a, math::max(t.b, t.c)));
   }
-  float3 lower(FLT_MAX), upper(-FLT_MAX);
-  for (const BakeTriangle &tri : tris) {
-    lower = math::min(lower, math::min(tri.a, math::min(tri.b, tri.c)));
-    upper = math::max(upper, math::max(tri.a, math::max(tri.b, tri.c)));
+  const int node = tree.size();
+  const bool leaf = triangles.size() <= 4;
+  tree.append(float4(lo, 0.0f));
+  tree.append(float4(hi, leaf ? float(triangles.size()) : 0.0f));
+  if (leaf) {
+    for (const BakeTriangle &t : triangles) {
+      tree.append(float4(t.a, 0.0f));
+      tree.append(float4(t.b - t.a, 0.0f));
+      tree.append(float4(t.c - t.a, 0.0f));
+    }
   }
-  const float3 extent = upper - lower;
-  const int axis = math::dominant_axis(extent);
-  const int mid = tris.size() / 2;
-  const auto compare = [axis](const BakeTriangle &a, const BakeTriangle &b) {
-    return a.a[axis] + a.b[axis] + a.c[axis] < b.a[axis] + b.b[axis] + b.c[axis];
+  else {
+    const float3 size = hi - lo;
+    const int axis = size.x > size.y ? (size.x > size.z ? 0 : 2) : (size.y > size.z ? 1 : 2);
+    const int split = triangles.size() / 2;
+    std::nth_element(triangles.begin(), triangles.begin() + split, triangles.end(),
+                     [axis](const BakeTriangle &a, const BakeTriangle &b) {
+                       return a.a[axis] + a.b[axis] + a.c[axis] <
+                              b.a[axis] + b.b[axis] + b.c[axis];
+                     });
+    bake_visibility_pack(triangles.take_front(split), tree);
+    bake_visibility_pack(triangles.drop_front(split), tree);
+  }
+  tree[node].w = uint_as_float(uint(tree.size()));
+}
+
+/** Pack the requested scene triangles into the shared GPU BVH layout. */
+static bool bake_scene_bvh_pack(Depsgraph *depsgraph,
+                                const int hide_flag,
+                                const Bounds<float3> *region,
+                                Vector<float4> &tree)
+{
+  Vector<BakeTriangle> triangles = bake_scene_triangles(depsgraph, hide_flag, region);
+  if (triangles.is_empty() ||
+      size_t(triangles.size()) * 5 * sizeof(float4) > GPU_max_storage_buffer_size())
+  {
+    return false;
+  }
+  tree.clear();
+  tree.reserve(5 * triangles.size());
+  bake_visibility_pack(triangles.as_mutable_span(), tree);
+  return true;
+}
+
+template<typename Prepare, typename Resolve>
+static bool bake_visibility_trace(Depsgraph *depsgraph,
+                                  const int hide_flag,
+                                  const Bounds<float3> *region,
+                                  const int64_t length,
+                                  const int samples,
+                                  const float radius,
+                                  RenderEngine *render,
+                                  Prepare prepare,
+                                  Resolve resolve)
+{
+  Vector<float4> tree;
+  if (!bake_scene_bvh_pack(depsgraph, hide_flag, region, tree)) {
+    return false;
+  }
+  gpu::Shader *shader = GPU_shader_create_from_info_name("eevee_bake_visibility");
+  if (!shader) {
+    return false;
+  }
+  /* Bound both the working set and the time spent in any one compute dispatch. */
+  const int capacity = std::min<int64_t>(length, std::clamp((1 << 23) / samples, 64, 1 << 18));
+  Array<float4> hits(2 * capacity);
+  Array<float4> output(capacity);
+  gpu::StorageBuf *nodes = GPU_storagebuf_create_ex(
+      tree.size() * sizeof(float4), tree.data(), GPU_USAGE_STATIC, "Bake visibility tree");
+  gpu::StorageBuf *input = GPU_storagebuf_create_ex(
+      hits.size() * sizeof(float4), nullptr, GPU_USAGE_DYNAMIC, "Bake receivers");
+  gpu::StorageBuf *values = GPU_storagebuf_create_ex(
+      output.size() * sizeof(float4), nullptr, GPU_USAGE_DYNAMIC, "Bake visibility");
+  GPU_shader_bind(shader);
+  GPU_storagebuf_bind(nodes, 0);
+  GPU_storagebuf_bind(input, 1);
+  GPU_storagebuf_bind(values, 2);
+  GPU_shader_uniform_1i(shader, "visibility_size", tree.size());
+  GPU_shader_uniform_1i(shader, "visibility_samples", samples);
+  GPU_shader_uniform_1f(shader, "visibility_radius", radius);
+  const bool interactive = render && !BLI_thread_is_main();
+  double last_yield = BLI_time_now_seconds();
+  for (int64_t base = 0; base < length; base += capacity) {
+    if (render && RE_engine_test_break(render)) {
+      for (gpu::StorageBuf *buf : {nodes, input, values}) {
+        GPU_storagebuf_unbind(buf);
+        GPU_storagebuf_free(buf);
+      }
+      GPU_shader_unbind();
+      GPU_shader_free(shader);
+      return false;
+    }
+    const int count = std::min<int64_t>(capacity, length - base);
+    threading::parallel_for(IndexRange(count), 2048, [&](IndexRange range) {
+      for (const int i : range) {
+        prepare(base + i, hits[2 * i], hits[2 * i + 1]);
+      }
+    });
+    GPU_storagebuf_update(input, hits.data());
+    GPU_shader_uniform_1i(shader, "visibility_count", count);
+    GPU_compute_dispatch(shader, (count + 63) / 64, 1, 1);
+    GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
+    GPU_storagebuf_read(values, output.data());
+    for (const int i : IndexRange(count)) {
+      resolve(base + i, output[i]);
+    }
+    if (render) {
+      if (interactive && BLI_time_now_seconds() - last_yield >= 0.1) {
+        GPU_finish();
+        GPU_render_step();
+        DRW_render_context_disable(render->re);
+        DRW_render_context_enable(render->re);
+        last_yield = BLI_time_now_seconds();
+        GPU_render_step();
+      }
+    }
+  }
+  for (gpu::StorageBuf *buf : {nodes, input, values}) {
+    GPU_storagebuf_unbind(buf);
+    GPU_storagebuf_free(buf);
+  }
+  GPU_shader_unbind();
+  GPU_shader_free(shader);
+  return true;
+}
+
+static bool bake_shadow_visibility_gpu(Depsgraph *depsgraph,
+                                       Span<float3> positions,
+                                       Span<float3> normals,
+                                       Span<int> indices,
+                                       const int samples,
+                                       const float radius,
+                                       const float bias,
+                                       RenderEngine *render,
+                                       MutableSpan<float4> result)
+{
+  Bounds<float3> region = *bounds::min_max(positions);
+  region.pad(radius);
+  const auto prepare = [&](int i, float4 &origin, float4 &normal) {
+    const float angle = noise::hash_to_float(indices[i], 0u) * float(2.0 * M_PI);
+    origin = float4(positions[i] + normals[i] * bias, angle);
+    normal = float4(normals[i], noise::hash_to_float(indices[i], 1u));
   };
-  std::nth_element(tris.begin(), tris.begin() + mid, tris.end(), compare);
-  bake_ao_build_nodes(tris.take_front(mid), nodes);
-  bake_ao_build_nodes(tris.drop_front(mid), nodes);
-  nodes[index].origin = lower;
-  nodes[index].edge_or_max = float4(upper, 0.0f);
-  nodes[index].escape = nodes.size();
+  const auto resolve = [&](int i, float4 value) { result[indices[i]] = value; };
+  return bake_visibility_trace(depsgraph,
+                               OB_HIDE_PROBE_VOLUME,
+                               &region,
+                               positions.size(),
+                               samples,
+                               radius,
+                               render,
+                               prepare,
+                               resolve);
 }
 
 /** Only filter incident light between mutually visible receivers. Normal and plane tests alone
@@ -187,25 +331,78 @@ static bool bake_mesh_is_closed(const Mesh &mesh)
 
 }  // namespace
 
-gpu::StorageBuf *bake_ao_scene(Depsgraph *depsgraph, BakeUniform &uniform)
+bool bake_surface_ao(Depsgraph *depsgraph,
+                     const Object &object,
+                     const Mesh &mesh,
+                     Span<BakePixel> pixels,
+                     Span<int> indices,
+                     const int aa,
+                     const int samples,
+                     const float distance,
+                     const int channels,
+                     float *result)
 {
-  Vector<BakeTriangle> triangles = bake_scene_triangles(depsgraph, OB_HIDE_SHADOW);
-  const int64_t count = triangles.is_empty() ? 0 : triangles.size() * 2 - 1;
-  if (count > INT_MAX || count * sizeof(BakeAONode) > GPU_max_storage_buffer_size()) {
-    return nullptr;
-  }
-  Vector<BakeAONode> nodes;
-  nodes.reserve(count);
-  if (count != 0) {
-    bake_ao_build_nodes(triangles, nodes);
-  }
-  else {
-    /* Keep a valid binding even if no object casts shadows. */
-    nodes.append(BakeAONode{});
-  }
-  uniform.ao_node_count = int(count);
-  return GPU_storagebuf_create_ex(
-      nodes.size() * sizeof(BakeAONode), nodes.data(), GPU_USAGE_STATIC, "Bake AO geometry");
+  const Span<int3> tris = mesh.corner_tris();
+  const Span<int> corners = mesh.corner_verts();
+  const Span<float3> vertices = mesh.vert_positions();
+  const Span<float3> normals = mesh.corner_normals();
+  const float3x3 normal_matrix = math::transpose(float3x3(object.world_to_object()));
+  const int grid = aa * aa;
+  const int rays = std::max(1, (samples - 1) / grid + 1);
+  const auto prepare = [&](int64_t j, float4 &origin, float4 &normal) {
+    const int index = indices[j / grid];
+    const BakePixel &pixel = pixels[index];
+    const int3 tri = tris[pixel.primitive_id];
+    float2 uv = pixel.uv;
+    const int sub = j % grid;
+    if (grid > 1) {
+      /* Derivatives belong to the actual bake UV layer. Keep boundary rays on the
+       * original triangle rather than extrapolating across seams. */
+      const float x = (float(sub % aa) + 0.5f) / aa - 0.5f;
+      const float y = (float(sub / aa) + 0.5f) / aa - 0.5f;
+      const float2 offset = float2(pixel.du_dx, pixel.dv_dx) * x +
+                            float2(pixel.du_dy, pixel.dv_dy) * y;
+      const float2 candidate = uv + offset;
+      if (candidate.x >= 0 && candidate.y >= 0 && candidate.x + candidate.y <= 1) {
+        uv = candidate;
+      }
+    }
+    const float3 a = vertices[corners[tri.x]];
+    const float3 b = vertices[corners[tri.y]];
+    const float3 c = vertices[corners[tri.z]];
+    const float3 p = math::transform_point(
+        object.object_to_world(), a * uv.x + b * uv.y + c * (1.0f - uv.x - uv.y));
+    const float3 ng = math::normalize(normal_matrix * math::cross(b - a, c - a));
+    float3 n = math::normalize(normal_matrix * (normals[tri.x] * uv.x + normals[tri.y] * uv.y +
+                                               normals[tri.z] * (1.0f - uv.x - uv.y)));
+    if (math::is_zero(n)) {
+      n = ng;
+    }
+    const float bias = std::max(1e-6f, math::reduce_max(math::abs(p)) * 4.0f * FLT_EPSILON);
+    const uint seed = uint(index) * uint(grid) + uint(sub);
+    origin = float4(p + ng * bias, noise::hash_to_float(seed, 0u) * float(2.0 * M_PI));
+    normal = float4(n, noise::hash_to_float(seed, 1u));
+  };
+  /* Results arrive in UV order even when a sub-pixel grid crosses a batch boundary. */
+  float sum = 0.0f;
+  const auto resolve = [&](int64_t j, float4 value) {
+    sum += value.x;
+    if ((j + 1) % grid == 0) {
+      const float v = sum / grid;
+      const float4 color(v, v, v, 1.0f);
+      std::copy_n(&color.x, std::min(channels, 4), result + int64_t(indices[j / grid]) * channels);
+      sum = 0.0f;
+    }
+  };
+  return bake_visibility_trace(depsgraph,
+                               OB_HIDE_CAMERA,
+                               nullptr,
+                               indices.size() * grid,
+                               rays,
+                               distance > 0.0f ? distance : FLT_MAX,
+                               nullptr,
+                               prepare,
+                               resolve);
 }
 
 void bake_contact_coverage(Instance &inst,
@@ -353,18 +550,35 @@ void bake_gather_irradiance(Depsgraph *depsgraph,
                             const Span<Surfel> surfels,
                             const Span<float4> incident,
                             const float surfel_density,
-                            MutableSpan<float4> irradiance)
+                            MutableSpan<float4> irradiance,
+                            const KDTree<float3> *cached_tree)
 {
   const int layers = options.layer_count();
   BLI_assert(incident.size() == surfels.size() * layers);
   BLI_assert(positions.size() == normals.size() && positions.size() == indices.size());
+  /* The CPU gather does not need the GPU context. Release it so the window can draw the
+   * progress bar and process Escape while a high-resolution bake is gathered. */
+  const bool interactive = options.render && !BLI_thread_is_main();
+  if (interactive) {
+    DRW_render_context_disable(options.render->re);
+  }
+  const double time_gather_start = BLI_time_now_seconds();
+  /* The k-d tree only depends on the scene surfels. Reuse the tree cached by the bake
+   * operation across UV windows; build a local one otherwise. */
   Array<float3> points(surfels.size());
   for (const int i : points.index_range()) {
     points[i] = surfels[i].position;
   }
-  const KDTree<float3> tree(points);
+  std::unique_ptr<KDTree<float3>> local_tree;
+  const double time_kd_start = BLI_time_now_seconds();
+  if (cached_tree == nullptr) {
+    local_tree = std::make_unique<KDTree<float3>>(points.as_span());
+  }
+  const KDTree<float3> &tree = cached_tree ? *cached_tree : *local_tree;
+  const double time_kd = BLI_time_now_seconds() - time_kd_start;
   const float radius = 1.8f / surfel_density;
   TextureBakeVisibility visibility;
+  double time_filter = 0.0;
   Array<float> confidence;
   if (options.filter_contacts) {
     visibility.build(depsgraph, positions, radius);
@@ -372,8 +586,11 @@ void bake_gather_irradiance(Depsgraph *depsgraph,
      * can share a list with the wall even for escaping rays. Prefer unambiguous neighbors,
      * keeping a non-zero weight for narrow gaps with no alternative samples. */
     const float footprint = M_SQRT2 / surfel_density;
-    confidence.reinitialize(points.size());
+    confidence.reinitialize(surfels.size());
     threading::parallel_for(points.index_range(), 512, [&](IndexRange range) {
+      if (options.render && G.is_break) {
+        return;
+      }
       for (const int i : range) {
         float clearance = 1.0f;
         tree.foreach_in_radius(points[i], footprint, [&](const int j, const float distance_sq) {
@@ -385,8 +602,13 @@ void bake_gather_irradiance(Depsgraph *depsgraph,
       }
     });
   }
-  const int64_t stride = irradiance.size() / layers;
+  time_filter = BLI_time_now_seconds() - time_gather_start - time_kd;
+  const double time_loop_start = BLI_time_now_seconds();
+  const int64_t stride = irradiance.size() / options.irradiance_layer_count();
   threading::parallel_for(positions.index_range(), 512, [&](IndexRange range) {
+    if (options.render && G.is_break) {
+      return;
+    }
     for (const int i : range) {
       float4 moment[BAKE_SHADOW_LAYERS];
       std::fill_n(moment, layers, float4(0.0f));
@@ -419,6 +641,213 @@ void bake_gather_irradiance(Depsgraph *depsgraph,
       }
     }
   });
+  if (interactive) {
+    DRW_render_context_enable(options.render->re);
+  }
+  if (options.render && RE_engine_test_break(options.render)) {
+    return;
+  }
+  const double time_loop = BLI_time_now_seconds() - time_loop_start;
+  if (!options.ambient_visibility) {
+    if (BLI_getenv("BLENDER_EEVEE_BAKE_STATS")) {
+      printf("Bake gather surfels=%d receivers=%d kd_ms=%.2f filter_ms=%.2f loop_ms=%.2f "
+             "ambient_ms=0.00\n",
+             int(surfels.size()),
+             int(positions.size()),
+             time_kd * 1e3,
+             time_filter * 1e3,
+             time_loop * 1e3);
+    }
+    return;
+  }
+  const double time_ambient_start = BLI_time_now_seconds();
+  /* A zero distance means no limit, matching the renderer's own World occlusion. */
+  const float ambient_radius = (options.ambient_radius > 0.0f) ? options.ambient_radius : 1e4f;
+  /* Screen-space Ambient Occlusion, Fast GI horizon and surfel visibility all depend on a
+   * raster view of the receiver. A texel hidden behind another object has no such data, so the
+   * World would be added unoccluded. Integrate the same cosine-weighted hemisphere against the
+   * scene BVH instead, which is what Cycles' own AO bake does without a camera. */
+  const float3 up = float3(0.0f, 0.0f, 1.0f);
+  /* Lift the origin by a fraction of the receiver extent, not of the ray length: an
+   * unbounded bake would otherwise start the rays outside the scene. */
+  const Bounds<float3> extent = *bounds::min_max(positions);
+  const float bias = math::max(math::length(extent.max - extent.min) * 1e-5f, 1e-5f);
+  if (options.gpu_visibility) {
+    if (bake_shadow_visibility_gpu(depsgraph,
+                                   positions,
+                                   normals,
+                                   indices,
+                                   options.ambient_samples,
+                                   ambient_radius,
+                                   bias,
+                                   options.render,
+                                   irradiance.slice(stride * BAKE_VISIBILITY_LAYER, stride)))
+    {
+      if (BLI_getenv("BLENDER_EEVEE_BAKE_STATS")) {
+        printf("Bake gather surfels=%d receivers=%d kd_ms=%.2f filter_ms=%.2f loop_ms=%.2f "
+               "ambient_ms=%.2f gpu=1\n",
+               int(surfels.size()),
+               int(positions.size()),
+               time_kd * 1e3,
+               time_filter * 1e3,
+               time_loop * 1e3,
+               (BLI_time_now_seconds() - time_ambient_start) * 1e3);
+      }
+      return;
+    }
+    if (options.render && RE_engine_test_break(options.render)) {
+      return;
+    }
+  }
+  TextureBakeVisibility ambient;
+  ambient.build(depsgraph, positions, ambient_radius);
+  threading::parallel_for(normals.index_range(), 512, [&](IndexRange range) {
+    if (options.render && RE_engine_test_break(options.render)) {
+      return;
+    }
+    for (const int i : range) {
+      const float3 normal = normals[i];
+      const float3 tangent = math::normalize(
+          math::cross(normal, math::abs(normal.z) < 0.9f ? up : float3(1.0f, 0.0f, 0.0f)));
+      const float3 bitangent = math::cross(normal, tangent);
+      const float3 origin = positions[i] + normal * bias;
+      int open = 0;
+      /* A fixed hemisphere casts a separate silhouette for each direction on flat
+       * receivers. Scramble both coordinates per UV texel, independently of thread order. */
+      const int samples = options.ambient_samples;
+      const bool scramble = options.shadow_reference || options.gpu_visibility;
+      const float rotation = scramble ?
+                                 noise::hash_to_float(indices[i], 0u) * float(2.0 * M_PI) :
+                                 0.0f;
+      const float jitter = scramble ? noise::hash_to_float(indices[i], 1u) : 0.5f;
+      for (const int sample : IndexRange(samples)) {
+        /* Cosine-weighted stratified directions, golden-ratio azimuth. */
+        const float cos2 = (float(sample) + jitter) / float(samples);
+        const float radius = math::sqrt(cos2);
+        const float azimuth = float(sample) * 2.39996323f + rotation;
+        const float3 direction = tangent * (radius * math::cos(azimuth)) +
+                                 bitangent * (radius * math::sin(azimuth)) +
+                                 normal * math::sqrt(math::max(0.0f, 1.0f - cos2));
+        if (!ambient.blocked(origin, origin + direction * ambient_radius)) {
+          open++;
+        }
+      }
+      /* Whether the receiver itself is what the bake sees along its normal. A texel hidden
+       * behind another object has no screen or surfel footprint, so its gathered occlusion
+       * cannot be trusted and the geometric hemisphere below replaces it. */
+      const bool hidden = ambient.blocked(origin, origin + normal * ambient_radius);
+      irradiance[indices[i] + stride * BAKE_VISIBILITY_LAYER] =
+          float4(float(open) / float(samples), hidden ? 0.0f : 1.0f, 0.0f, 0.0f);
+    }
+  });
+
+  if (BLI_getenv("BLENDER_EEVEE_BAKE_STATS")) {
+    printf("Bake gather surfels=%d receivers=%d kd_ms=%.2f filter_ms=%.2f loop_ms=%.2f "
+           "ambient_ms=%.2f gpu=0\n",
+           int(surfels.size()),
+           int(positions.size()),
+           time_kd * 1e3,
+           time_filter * 1e3,
+           time_loop * 1e3,
+           (BLI_time_now_seconds() - time_ambient_start) * 1e3);
+  }
+}
+
+bool bake_scene_bvh_build(Depsgraph *depsgraph, Vector<float4> &tree)
+{
+  return bake_scene_bvh_pack(depsgraph, OB_HIDE_PROBE_VOLUME, nullptr, tree);
+}
+
+void bake_radiance_cache_build(const Span<Surfel> surfels,
+                               const Span<float4> emission,
+                               const int indirect_index,
+                               const float surfel_density,
+                               Array<float4> &cache,
+                               Array<uint> &grid)
+{
+  /* Header only: an empty cache makes the tracer return no radiance. */
+  cache.reinitialize(BAKE_CACHE_HEADER);
+  grid.reinitialize(1);
+  cache[0] = cache[1] = cache[2] = cache[3] = float4(0.0f);
+  grid[0] = 0u;
+  const int count = int(surfels.size());
+  if (count == 0) {
+    return;
+  }
+  /* The search radius and the grid cell share one scale so a nearby sample is always inside
+   * the 3x3x3 neighbourhood of the hit texel. */
+  const float cell = std::max(1e-5f, 1.8f / std::max(surfel_density, 1e-6f));
+  /* Match the device header layout in `eevee_bake_shared.hh`. */
+  static_assert(BAKE_CACHE_HEADER == 4 && BAKE_CACHE_STRIDE == 5);
+  Bounds<float3> bounds;
+  for (const Surfel &surfel : surfels) {
+    const float3 position = float3(surfel.position);
+    bounds.min = math::min(bounds.min, position);
+    bounds.max = math::max(bounds.max, position);
+  }
+  /* Grow the cell instead of clamping the grid range: the samples must stay addressable by
+   * the shader, which rejects anything farther than `radius`. */
+  const float max_extent = math::reduce_max(bounds.max - bounds.min);
+  const float grid_cell = std::max(cell, (max_extent + 2.0f * cell) / 48.0f);
+  const float3 origin = bounds.min - float3(grid_cell);
+  const float3 extent = (bounds.max - bounds.min) + float3(2.0f * grid_cell);
+  const int3 dims = math::clamp(int3(math::ceil(extent / grid_cell)), int3(1), int3(48));
+  const int64_t cells = int64_t(dims.x) * int64_t(dims.y) * int64_t(dims.z);
+  const float inv_cell = 1.0f / grid_cell;
+  const auto cell_index = [&](const float3 position) -> int64_t {
+    const int3 c = math::clamp(int3(math::floor((position - origin) * inv_cell)),
+                               int3(0),
+                               dims - int3(1));
+    return (int64_t(c.z) * dims.y + c.y) * dims.x + c.x;
+  };
+  Array<int64_t> offsets(cells + 1, 0);
+  Array<int64_t> cell_of(count);
+  for (const int i : IndexRange(count)) {
+    const int64_t c = cell_index(float3(surfels[i].position));
+    cell_of[i] = c;
+    offsets[c + 1]++;
+  }
+  for (const int64_t c : IndexRange(cells)) {
+    offsets[c + 1] += offsets[c];
+  }
+  Array<int64_t> cursor = offsets;
+  grid.reinitialize(int64_t(cells) + 1 + int64_t(count));
+  for (const int64_t c : IndexRange(cells + 1)) {
+    grid[c] = uint(offsets[c]);
+  }
+  for (const int i : IndexRange(count)) {
+    grid[int64_t(cells) + 1 + cursor[cell_of[i]]++] = uint(i);
+  }
+  cache.reinitialize(BAKE_CACHE_HEADER + count * BAKE_CACHE_STRIDE);
+  cache[0] = float4(float(dims.x), float(dims.y), float(dims.z), float(count));
+  cache[1] = float4(origin.x, origin.y, origin.z, inv_cell);
+  cache[2] = float4(cell, 0.0f, 0.0f, 0.0f);
+  cache[3] = float4(0.0f);
+  const int64_t emitted = emission.size();
+  for (const int i : IndexRange(count)) {
+    const Surfel &surfel = surfels[i];
+    const float3 position = float3(surfel.position);
+    const float3 normal = float3(surfel.normal);
+    const float4 &direct_front = surfel.radiance_direct.front;
+    const float4 &direct_back = surfel.radiance_direct.back;
+    const float4 &indirect_front = surfel.radiance_indirect[indirect_index].front;
+    const float4 &indirect_back = surfel.radiance_indirect[indirect_index].back;
+    const float3 front(direct_front.x + indirect_front.x,
+                       direct_front.y + indirect_front.y,
+                       direct_front.z + indirect_front.z);
+    const float3 back(direct_back.x + indirect_back.x,
+                      direct_back.y + indirect_back.y,
+                      direct_back.z + indirect_back.z);
+    const float3 emit = (i < emitted) ?
+                            float3(emission[i].x, emission[i].y, emission[i].z) :
+                            float3(0.0f);
+    const int64_t base = BAKE_CACHE_HEADER + int64_t(i) * BAKE_CACHE_STRIDE;
+    cache[base + 0] = float4(position, 0.0f);
+    cache[base + 1] = float4(normal, surfel.double_sided ? 1.0f : 0.0f);
+    cache[base + 2] = float4(front, 0.0f);
+    cache[base + 3] = float4(back, 0.0f);
+    cache[base + 4] = float4(emit, 0.0f);
+  }
 }
 
 }  // namespace blender::eevee

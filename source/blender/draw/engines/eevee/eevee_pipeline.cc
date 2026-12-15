@@ -1025,7 +1025,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
                                    (rbuf_data.transmission_color_id != -1));
       pass.specialize_constant(sh, "use_split_radiance", use_split_radiance_);
       pass.specialize_constant(
-          sh, "use_radiance_feedback", use_feedback_output_ && do_modify_radiance(inst_));
+          sh,
+          "use_radiance_feedback",
+          use_feedback_output_ && do_modify_radiance(inst_) && !inst_.bake_first_hit);
       pass.specialize_constant(sh, "render_pass_normal_enabled", rbuf_data.normal_id != -1);
       pass.specialize_constant(sh, "render_pass_position_enabled", rbuf_data.position_id != -1);
       pass.specialize_constant(
@@ -1169,7 +1171,9 @@ gpu::Texture *DeferredLayer::render(View &render_view,
 
   radiance_feedback_tx_ = rt_buffer.feedback_ensure(!use_feedback_output_, extent);
 
-  const bool modify_radiance = do_modify_radiance(inst_);
+  /* For first-hit transport preserve the G-buffer emission before deferred lighting.
+   * Screen rays and Fast GI still use the same feedback texture, visibility and filters. */
+  const bool modify_radiance = do_modify_radiance(inst_) || inst_.bake_first_hit;
 
   if (use_feedback_output_ && modify_radiance) {
     /* We need to do a copy before the combine pass (otherwise we have a dependency issue) to save

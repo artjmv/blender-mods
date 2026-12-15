@@ -132,6 +132,13 @@ class Film {
     return data_;
   }
 
+  /** Combined radiance accumulated from every sample rendered so far, in the same state the
+   * render outputs it. Bake capture reads a converged view instead of a single sample. */
+  Texture &accum_tx()
+  {
+    return combined_tx_.current();
+  }
+
   /** Accumulate the newly rendered sample contained in #RenderBuffers and blit to display. */
   void accumulate(View &view, gpu::Texture *combined_final_tx);
 

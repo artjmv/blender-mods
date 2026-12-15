@@ -21,6 +21,11 @@ struct VertOutCommon {
   [[smooth]] float3 N;
   /* Resource ID. */
   [[flat]] uint resource_id_raw;
+  [[flat]] uint mesh_corner;
+};
+
+struct BakeHitOut {
+  [[flat]] float2 pixel;
 };
 
 struct VertOutShadow {
@@ -163,6 +168,7 @@ void init_interface(VertOutCommon &interp, uint resource_id_raw)
   interp.P = float3(0.0f);
   interp.N = float3(0.0f);
   interp.resource_id_raw = resource_id_raw;
+  interp.mesh_corner = 0u;
 }
 
 float3 gsplat_amend_transmittance([[maybe_unused]] const VertOutGSplat &gsplat_interp,

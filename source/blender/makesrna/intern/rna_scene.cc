@@ -8630,9 +8630,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   StructRNA *srna;
   PropertyRNA *prop;
 
-  /* Store the grid width so existing files and scripts keep their sampling density. */
-  static const EnumPropertyItem eevee_bake_ao_samples_items[] = {
-      {0, "RENDER", 0, "Use Render Samples", "Use the scene render sample count"},
+  static const EnumPropertyItem eevee_bake_samples_items[] = {
       {16, "16", 0, "16 Samples", ""},
       {32, "32", 0, "32 Samples", ""},
       {64, "64", 0, "64 Samples", ""},
@@ -9056,17 +9054,54 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "bake_ao_samples", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, eevee_bake_ao_samples_items);
+  RNA_def_property_enum_items(prop, eevee_bake_samples_items);
   RNA_def_property_ui_text(prop,
                            "Samples",
-                           "Ambient occlusion rays per texel, rounded up to a multiple of the "
-                           "anti-aliasing sample count");
+                           "AO samples per texel above the surface or per render view with the active camera");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_diffuse_samples", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, eevee_bake_samples_items);
+  RNA_def_property_ui_text(
+      prop,
+      "Samples",
+      "Diffuse lighting samples per texel, distributed over the anti-aliasing subpixels");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_glossy_samples", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, eevee_bake_samples_items);
+  RNA_def_property_ui_text(
+      prop,
+      "Samples",
+      "Glossy reflection samples per texel, distributed over the anti-aliasing subpixels");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_combined_samples", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, eevee_bake_samples_items);
+  RNA_def_property_ui_text(
+      prop,
+      "Samples",
+      "Combined lighting samples per texel, distributed over the anti-aliasing subpixels");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_transmission_samples", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, eevee_bake_samples_items);
+  RNA_def_property_ui_text(
+      prop,
+      "Samples",
+      "Transmission lighting samples per texel, distributed over the anti-aliasing subpixels");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "bake_antialiasing", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "bake_aa_samples");
   RNA_def_property_enum_items(prop, eevee_bake_antialiasing_items);
   RNA_def_property_ui_text(prop, "Anti-Aliasing", "Number of UV samples averaged per baked pixel");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_shadow_samples", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, eevee_bake_samples_items);
+  RNA_def_property_ui_text(
+      prop, "Samples", "Samples per texel for environment visibility and direct shadows");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "bake_aa_samples", PROP_INT, PROP_NONE);

@@ -27,6 +27,10 @@ void RenderBuffers::init()
 
   data.color_len = 0;
   data.value_len = 0;
+  /* One transient color layer, independent of view-layer passes and AOVs. */
+  data.bake_id = inst_.bake_lobes >= 0 ? data.color_len++ : -1;
+  data.bake_lobes = inst_.bake_lobes;
+  data.bake_emit = inst_.bake_emit;
 
   auto pass_index_get = [&](eViewLayerEEVEEPassType pass_type, int dependent_passes = 0) {
     if (enabled_passes & (pass_type | dependent_passes)) {

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "draw_view.bsl.hh"
+#include "eevee_bake_shared.hh"
 #include "eevee_closure.bsl.hh"
 #include "eevee_colorspace_lib.bsl.hh"
 #include "eevee_gbuffer_read.bsl.hh"
@@ -72,6 +73,14 @@ void combine_vert([[vertex_id]] const int vert_id,
                   [[out]] CombineVertOut &v_out)
 {
   fullscreen_vertex(vert_id, out_position, v_out.screen_uv);
+}
+
+float4 compose_light(float3 direct, float3 indirect, ClampData limits)
+{
+  direct = colorspace::brightness_clamp_max(direct, limits.surface_direct);
+  indirect = colorspace::brightness_clamp_max(indirect, limits.surface_indirect);
+  float4 color = float4(direct * limits.direct_scale + indirect * limits.indirect_scale, 0.0f);
+  return colorspace::safe_color(any(isnan(color)) ? float4(1.0f, 0.0f, 1.0f, 0.0f) : color);
 }
 
 struct CombineFragOut {
@@ -230,11 +239,35 @@ void combine_frag([[resource_table]] Combine &srt,
   /* Light clamping. */
   float clamp_direct = uni.uniform_buf.clamp.surface_direct;
   float clamp_indirect = uni.uniform_buf.clamp.surface_indirect;
-  out_direct = colorspace::brightness_clamp_max(out_direct, clamp_direct);
-  out_indirect = colorspace::brightness_clamp_max(out_indirect, clamp_indirect);
-  /* Apply contribution scaling after clamping (compositing-equivalent). */
-  out_direct *= uni.uniform_buf.clamp.direct_scale;
-  out_indirect *= uni.uniform_buf.clamp.indirect_scale;
+  frag_out.combined = compose_light(out_direct, out_indirect, uni.uniform_buf.clamp);
+
+  /* Select native closure sums before clamping, never the feedback used for later rays.
+   * Both paths are required: EEVEE probe radiance can contain direct sky as well as bounces. */
+  int bake_id = uni.uniform_buf.render_pass.bake_id;
+  if (bake_id >= 0) {
+    /* Film footprints crossing a silhouette also sample neighboring objects. Their
+     * closures do not belong to the receiver and must retain ordinary composition. */
+    bool receiver = reader.read_object_id(texel) == uni.pipeline_buf.bake_resource_id;
+    int lobes = receiver ? uni.uniform_buf.render_pass.bake_lobes :
+                           BAKE_DIRECT_DIFFUSE | BAKE_DIRECT_GLOSSY | BAKE_DIRECT_TRANSMISSION;
+    float3 direct = float3(0.0f);
+    float3 indirect = float3(0.0f);
+    if ((lobes & BAKE_DIRECT_DIFFUSE) != 0) {
+      direct += diffuse_direct;
+      indirect += diffuse_indirect;
+    }
+    if ((lobes & BAKE_DIRECT_GLOSSY) != 0) {
+      direct += specular_direct;
+      indirect += specular_indirect;
+    }
+    if ((lobes & BAKE_DIRECT_TRANSMISSION) != 0) {
+      direct += transmission_direct;
+      indirect += transmission_indirect;
+    }
+    float4 base = render_passes.load_color(texel, bake_id);
+    render_passes.store_color(
+        texel, bake_id, base + compose_light(direct, indirect, uni.uniform_buf.clamp));
+  }
 
   /* TODO(@fclem): Shouldn't we clamp these relative the main clamp? */
   diffuse_direct = colorspace::brightness_clamp_max(diffuse_direct, clamp_direct);
@@ -315,11 +348,6 @@ void combine_frag([[resource_table]] Combine &srt,
     render_passes.store_value(
         texel, uni.uniform_buf.render_pass.denoising_roughness_id, average_roughness);
   }
-
-  frag_out.combined = float4(out_direct + out_indirect, 0.0f);
-  frag_out.combined = any(isnan(frag_out.combined)) ? float4(1.0f, 0.0f, 1.0f, 0.0f) :
-                                                      frag_out.combined;
-  frag_out.combined = colorspace::safe_color(frag_out.combined);
 }
 
 }  // namespace eevee::deferred

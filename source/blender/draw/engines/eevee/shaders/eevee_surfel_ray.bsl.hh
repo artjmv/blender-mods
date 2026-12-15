@@ -136,8 +136,16 @@ struct SurfelRay {
       float3 emission = (front_facing || sender.double_sided) ?
                             bake_emission_buf[sender_index].rgb :
                             float3(0.0f);
-      /* Normalize scene hits and misses with the same ray direction. The vector between
-       * surfel centers can deviate considerably at contact and amplify grazing samples. */
+      /* Adjacent depths in a ray-list cell can belong to overlapping surfel footprints.
+       * At contact the center-to-center vector is unreliable and can point across a fold.
+       * Fade unresolved emitter links and use the same energy for propagation and Direct. */
+      if (!surfels.capture_info_buf.capture_shadow_reference && reduce_max(emission) > 0.0f) {
+        float separation = dot(sender.position - receiver.position, ray);
+        float diameter = 2.0f * surfels.capture_info_buf.surfel_radius;
+        float confidence = smoothstep(0.0f, 3.0f * diameter, separation);
+        radiance_vis.rgb -= emission * (1.0f - confidence);
+        emission *= confidence;
+      }
       bake_incident(index,
                     L,
                     dot(receiver.normal, L),
@@ -162,7 +170,11 @@ struct SurfelRay {
       visibility = 1.0f;
     }
 
-    if (surfels.capture_info_buf.capture_texture) {
+    /* The projected material evaluates direct World light with EEVEE's probe. Keep
+     * propagating the sky below so scattered energy remains available to Indirect. */
+    if (surfels.capture_info_buf.capture_texture &&
+        (surfels.capture_info_buf.bake_contributions & BAKE_WORLD_DIFFUSE_PROBE) == 0)
+    {
       bake_incident(index, L, dot(receiver.normal, L), radiance, float3(0.0f), 0.0f);
     }
     radiance_transfer(receiver, radiance, visibility, L);
@@ -206,6 +218,13 @@ void ray_main([[resource_table]] SurfelRay &srt,
     srt.incident_buf[base + 0].w += front_open ? weight : 0.0f;
     srt.incident_buf[base + 1].w += back_open ? weight : 0.0f;
     srt.incident_buf[base + 2].w += weight;
+    /* Fast GI starts with a visible hemisphere and subtracts blocked directions.
+     * The L1 Lambert kernel for a unit sample weighted by 4 pi is 1 + 2 dot(N,L).
+     * Project onto the surfel axis before gathering to reuse the two free channels.
+     * Unlike a screen horizon, surfel rays can see off-screen occluders. */
+    float blocked = front_open ? 0.0f : (1.0f + 2.0f * abs(facing)) / 3.0f;
+    srt.incident_buf[base + BAKE_REFLECTION_LAYER].w += 1.0f - blocked;
+    srt.incident_buf[base + BAKE_REFRACTION_LAYER].w += 1.0f;
 
     if (surfels.capture_info_buf.capture_shadow_reference &&
         (surfels.capture_info_buf.bake_contributions & BAKE_DIRECT_DIFFUSE) != 0 &&

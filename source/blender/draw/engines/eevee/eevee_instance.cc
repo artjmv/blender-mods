@@ -556,6 +556,23 @@ bool Instance::do_planar_probe_sync() const
 /** \name Rendering
  * \{ */
 
+void Instance::render_view_sample()
+{
+  sampling.step();
+  film.update_sample_table();
+  uniform_data.push_update();
+
+  capture_view.render_world();
+  lookdev.rotate_world();
+  capture_view.render_probes();
+
+  if (bake_capture) {
+    /* Probe draws may have changed the pipeline uniforms. */
+    uniform_data.pipeline.push_update();
+  }
+  main_view.render();
+}
+
 void Instance::render_sample()
 {
   if (sampling.finished_viewport()) {
@@ -587,16 +604,7 @@ void Instance::render_sample()
     /* Critical section. Potential gpu::Shader concurrent usage. */
     DRW_submission_start();
 
-    sampling.step();
-    film.update_sample_table();
-    uniform_data.push_update();
-
-    capture_view.render_world();
-    lookdev.rotate_world();
-    capture_view.render_probes();
-
-    main_view.render();
-
+    render_view_sample();
     lookdev_view.render();
 
     DRW_submission_end();

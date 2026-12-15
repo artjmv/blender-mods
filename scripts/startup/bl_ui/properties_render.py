@@ -983,8 +983,17 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         if bake_type == 'AO':
             col = layout.column(align=True)
             col.prop(scene.eevee, "fast_gi_distance", text="Distance")
-            col.prop(scene.eevee, "bake_ao_samples")
-        if bake_type in {'COMBINED', 'DIFFUSE', 'GLOSSY', 'TRANSMISSION', 'EMIT', 'SHADOW'}:
+        if bake_type in {'AO', 'SHADOW', 'DIFFUSE', 'GLOSSY', 'TRANSMISSION', 'COMBINED'}:
+            row = layout.row()
+            active = True
+            if bake_type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
+                active = settings.use_pass_direct or settings.use_pass_indirect or settings.use_pass_color
+            elif bake_type == 'COMBINED':
+                active = (settings.use_pass_direct or settings.use_pass_indirect or
+                          settings.use_pass_emit)
+            row.active = active
+            row.prop(scene.eevee, "bake_%s_samples" % bake_type.lower())
+        if bake_type in {'AO', 'COMBINED', 'DIFFUSE', 'GLOSSY', 'TRANSMISSION', 'EMIT', 'SHADOW'}:
             row = layout.row()
             row.active = scene.camera is not None
             row.prop(settings, "view_from")
@@ -1049,7 +1058,10 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
                     row.prop(eevee, prefix + lobe + suffix)
 
             col = layout.column(heading="Other", align=True)
-            col.active = direct or indirect
+            # The World is a source of its own: keep the group active so the bake can be
+            # restricted to Environment Color alone, without any lighting contribution.
+            col.active = direct or indirect or getattr(eevee, prefix + "environment") or getattr(
+                eevee, prefix + "emission")
             if combined:
                 col.prop(eevee, "use_combined_bake_lights")
             col.prop(eevee, prefix + "emission")

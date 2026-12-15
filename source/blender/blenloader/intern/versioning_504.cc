@@ -12,6 +12,7 @@
 #include "DNA_brush_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_modifier_types.h"
+#include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_workspace_types.h"
 
@@ -91,6 +92,33 @@ static void version_float_socket_precision(Main &bmain)
 
 void blo_do_versions_504(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
 {
+  /* Local builds share the same file version. Zero denotes missing settings or
+   * the former render-sample option. Keep explicit bake presets intact. */
+  const SceneEEVEE defaults{};
+  for (Scene &scene : bmain->scenes) {
+    if (scene.eevee.bake_ao_samples == 0) {
+      scene.eevee.bake_ao_samples = defaults.bake_ao_samples;
+    }
+    if (scene.eevee.bake_shadow_samples == 0) {
+      scene.eevee.bake_shadow_samples = defaults.bake_shadow_samples;
+    }
+    if (scene.eevee.bake_diffuse_samples == 0) {
+      scene.eevee.bake_diffuse_samples = defaults.bake_diffuse_samples;
+    }
+    if (scene.eevee.bake_glossy_samples == 0) {
+      scene.eevee.bake_glossy_samples = defaults.bake_glossy_samples;
+    }
+    if (scene.eevee.bake_combined_samples == 0) {
+      scene.eevee.bake_combined_samples = defaults.bake_combined_samples;
+    }
+    if (scene.eevee.bake_transmission_samples == 0) {
+      scene.eevee.bake_transmission_samples = defaults.bake_transmission_samples;
+    }
+    if (scene.eevee.bake_aa_samples == 0) {
+      scene.eevee.bake_aa_samples = defaults.bake_aa_samples;
+    }
+  }
+
   /* Disable "Set Background Value" input to keep old behavior of Deactivate Voxels node. */
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 1)) {
     for (bNodeTree &tree : bmain->nodetrees) {

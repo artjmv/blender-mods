@@ -396,6 +396,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_attributes_volume_lib.bsl.hh
   engines/eevee/shaders/eevee_attributes_world_lib.bsl.hh
   engines/eevee/shaders/eevee_bake.bsl.hh
+  engines/eevee/shaders/eevee_bake_bvh.bsl.hh
   engines/eevee/shaders/eevee_bxdf.bsl.hh
   engines/eevee/shaders/eevee_bxdf_diffuse.bsl.hh
   engines/eevee/shaders/eevee_bxdf_lut_gen.bsl.hh

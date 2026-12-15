@@ -2668,8 +2668,6 @@ struct RaytraceEEVEE {
                                                RAYTRACE_EEVEE_DENOISE_BILATERAL;
   /** Allow to scale radiance contribution for backface hits. */
   float backface_radiance_scale = 0.25f;
-
-  char _pad[4] = {};
 };
 
 /** #SceneEEVEE::flag */
@@ -2753,7 +2751,8 @@ struct SceneEEVEE {
   int gi_visibility_resolution = 32;
   float gi_glossy_clamp = 0;
   int gi_irradiance_pool_size = 16;
-  char _pad0[4] = {};
+  /** Shadow samples per texel, independent of render sampling. */
+  int bake_shadow_samples = 512;
 
   int taa_samples = 16;
   int taa_render_samples = 64;
@@ -2778,7 +2777,9 @@ struct SceneEEVEE {
   float fast_gi_distance = 0.0f;
   float fast_gi_thickness_near = 0.1f;
   FastGI_Method fast_gi_method = FAST_GI_FULL;
-  char _pad1[7] = {};
+  char _pad1[3] = {};
+  /** Diffuse lighting samples per texel, distributed over the AA subpixels. */
+  int bake_diffuse_samples = 512;
 
   float bokeh_overblur = 5.0f;
   float bokeh_max_size = 100.0f;
@@ -2811,6 +2812,9 @@ struct SceneEEVEE {
   RaytraceEEVEE_Method ray_tracing_method = RAYTRACE_EEVEE_METHOD_SCREEN;
 
   struct RaytraceEEVEE ray_tracing_options;
+  /** Glossy reflection samples per texel, distributed over the AA subpixels. Uses the
+   * padding that followed #ray_tracing_options so the struct layout stays unchanged. */
+  int bake_glossy_samples = 512;
 
   float overscan = 3.0f;
   float light_threshold = 0.01f;
@@ -2823,10 +2827,14 @@ struct SceneEEVEE {
   int bake_aa_samples = 2;
   /** Disabled #eBakePassFilter and #eEEVEEBakeFilter bits. Zero enables all contributions. */
   int bake_shadow_exclude = 0;
-  /** AO rays per texel. Zero inherits the render sample budget. */
-  int bake_ao_samples = 0;
+  /** AO samples per texel or capture view. */
+  int bake_ao_samples = 512;
   /** Combined exclusions are independent of the shadow catcher settings. */
   int bake_combined_exclude = 0;
+  /** Combined lighting samples per texel, distributed over the AA subpixels. */
+  int bake_combined_samples = 512;
+  /** Transmission lighting samples per texel, distributed over the AA subpixels. */
+  int bake_transmission_samples = 512;
 };
 
 struct SceneGpencil {

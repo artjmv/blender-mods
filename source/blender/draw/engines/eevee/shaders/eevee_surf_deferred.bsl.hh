@@ -231,8 +231,11 @@ void surf_deferred([[resource_table]] KernelGlobals &kg,
     }
   }
 
-  if (flag_test(gbuf.used_layers, OBJECT_ID)) {
+  if (flag_test(gbuf.used_layers, OBJECT_ID) || uni.pipeline_buf.bake_resource_id != 0u) {
     srt.write_header_data(out_texel, 1, resource_id);
+  }
+  if (uni.pipeline_buf.bake_resource_id != 0u) {
+    srt.write_header_data(out_texel, 2, interp.mesh_corner);
   }
 
   /* ----- Radiance output ----- */
@@ -241,6 +244,15 @@ void surf_deferred([[resource_table]] KernelGlobals &kg,
   frag_out.radiance = float4(sd.emission, 0.0f);
   frag_out.radiance.rgb *= 1.0f - sd.holdout;
   frag_out.radiance.a = sd.holdout;
+  /* Mask only receiver emission. Screen tracing still sees the complete radiance. */
+  if (uni.uniform_buf.render_pass.bake_id >= 0) {
+    float4 base = frag_out.radiance;
+    if (resource_id == uni.pipeline_buf.bake_resource_id && !uni.uniform_buf.render_pass.bake_emit)
+    {
+      base.rgb = float3(0.0f);
+    }
+    render_passes.store_color(out_texel, uni.uniform_buf.render_pass.bake_id, base);
+  }
 }
 
 }  // namespace eevee

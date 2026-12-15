@@ -62,7 +62,6 @@ struct ShadingData {
   /** Surface Normal. Normalized, overridden by bump displacement. */
   packed_float3 N;
   /** Weighted sum of BSDF normals before stochastic closure selection (texture bake only). */
-  packed_float3 bake_normal;
   packed_float3 bake_view;
   packed_float3 bake_diffuse;
   packed_float3 bake_glossy;
@@ -251,7 +250,6 @@ float scene_depth_get(KernelGlobals &kg, const ShadingData &sd)
 void closure_weights_reset(KernelGlobals &kg, ShadingData &sd, float closure_rand)
 {
   if (kg.pipe.is_bake_material) [[static_branch]] {
-    sd.bake_normal = float3(0.0f);
     sd.bake_diffuse = float3(0.0f);
     sd.bake_glossy = float3(0.0f);
     sd.bake_transmission = float3(0.0f);
@@ -306,7 +304,6 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureDiffuse diffuse)
     ClosureUndetermined cl;
     closure_base_copy(cl, diffuse);
     if (kg.pipe.is_bake_material) [[static_branch]] {
-      sd.bake_normal += cl.N * abs(average(cl.color));
       sd.bake_diffuse += cl.color;
     }
     if (!kg.pipe.use_clearcoat && kg.pipe.use_translucent && kg.pipe.closure_bin_count > 1)
@@ -334,8 +331,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureOrenNayar oren_n
     ClosureUndetermined cl;
     closure_base_copy(cl, oren_nayar);
     if (kg.pipe.is_bake_material) [[static_branch]] {
-      sd.bake_normal += cl.N * abs(average(cl.color));
       sd.bake_diffuse += cl.color;
+      /* Oren-Nayar roughness is part of the pass, as in Cycles, and it is also a
+       * linear roughness (`diffuse_roughness`). */
       const float weight = abs(average(cl.color));
       sd.bake_roughness += weight * oren_nayar.roughness;
       sd.bake_roughness_weight += weight;
@@ -366,7 +364,6 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSubsurface subsu
     ClosureUndetermined cl;
     closure_base_copy(cl, subsurface);
     if (kg.pipe.is_bake_material) [[static_branch]] {
-      sd.bake_normal += cl.N * abs(average(cl.color));
       sd.bake_diffuse += cl.color;
     }
     cl.data.rgb = subsurface.sss_radius;
@@ -382,7 +379,6 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureTranslucent tran
     ClosureUndetermined cl;
     closure_base_copy(cl, translucent);
     if (kg.pipe.is_bake_material) [[static_branch]] {
-      sd.bake_normal += cl.N * abs(average(cl.color));
       sd.bake_diffuse += cl.color;
     }
     /* Transmission Closures are always in first bin. */
@@ -397,8 +393,19 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureReflection refle
     ClosureUndetermined cl;
     closure_base_copy(cl, reflection);
     if (kg.pipe.is_bake_material) [[static_branch]] {
-      sd.bake_normal += cl.N * abs(average(cl.color));
       sd.bake_glossy += cl.color;
+      /* Same closure set and value as Cycles `surface_shader_average_roughness()`.
+       * Cycles averages `sqrt(sqrt(bsdf_get_roughness_pass_squared()))`, which is
+       * exactly `roughness`: EEVEE stores `alpha = roughness²` per axis, so the
+       * two square roots undo the squaring and the roughness convention. The
+       * value is therefore the linear GGX roughness of the closure, never a
+       * perceptual roughness nor a reflection probe LOD (`roughness_to_lod()` is
+       * only used by the probe pipeline). Weight: Cycles uses the unmodulated
+       * closure weight, EEVEE uses the reflected energy already contained in
+       * `color`. Both give the same average when the lobes only differ in
+       * roughness, and EEVEE leans towards the lobe that actually reflects when
+       * they also differ in reflectance (same equivalence documented at
+       * `openpbr_eval_coat()`), so no contribution is moved to another pass. */
       const float weight = abs(average(cl.color));
       sd.bake_roughness += weight * reflection.roughness;
       sd.bake_roughness_weight += weight;
@@ -461,8 +468,9 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureRefraction refra
     ClosureUndetermined cl;
     closure_base_copy(cl, refraction);
     if (kg.pipe.is_bake_material) [[static_branch]] {
-      sd.bake_normal += cl.N * abs(average(cl.color));
       sd.bake_transmission += cl.color;
+      /* Refraction takes part in the roughness average as well, with the linear
+       * roughness, exactly like Cycles does for refractive closures. */
       const float weight = abs(average(cl.color));
       sd.bake_roughness += weight * refraction.roughness;
       sd.bake_roughness_weight += weight;
@@ -481,7 +489,6 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureThinRefraction r
     ClosureUndetermined cl;
     closure_base_copy(cl, refraction);
     if (kg.pipe.is_bake_material) [[static_branch]] {
-      sd.bake_normal += cl.N * abs(average(cl.color));
       sd.bake_transmission += cl.color;
       const float weight = abs(average(cl.color));
       sd.bake_roughness += weight * refraction.roughness;
@@ -594,7 +601,6 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSheen sheen)
     ClosureUndetermined cl;
     closure_base_copy(cl, sheen);
     if (kg.pipe.is_bake_material) [[static_branch]] {
-      sd.bake_normal += cl.N * abs(average(cl.color));
       sd.bake_glossy += cl.color;
     }
     cl.data.x = sheen.roughness;
@@ -1041,7 +1047,8 @@ float3 displacement_bump([[maybe_unused]] KernelGlobals &kg, ShadingData &sd)
 
     float3 surfgrad = dHd.x * Rx + dHd.y * Ry;
 
-    float facing = FrontFacing ? 1.0f : -1.0f;
+    /* UV winding is independent of surface orientation during texture baking. */
+    float facing = sd.front_facing ? 1.0f : -1.0f;
     return normalize(bump_filter_width * abs(det) * sd.N - facing * sign(det) * surfgrad);
   }
   else {
@@ -1132,7 +1139,9 @@ Coordinates coordinate_impl(KernelGlobals &kg, const ShadingData &sd, float3 P, 
       coords.incoming = sd.bake_view;
     }
     else {
-      coords.incoming = view.world_incident_vector(P);
+      /* The capture camera determines visibility, not the Above Surface incident vector. */
+      coords.incoming = kg.uniforms.pipeline_buf.bake_above_surface ? N :
+                                                                    view.world_incident_vector(P);
     }
     coords.reflect = -reflect(coords.incoming, N);
   }

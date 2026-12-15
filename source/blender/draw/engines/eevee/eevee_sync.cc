@@ -223,6 +223,9 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
   }
 
   ObjectHandle ob_handle = sync_object(ob_ref, inst_.manager->unique_handle(ob_ref));
+  if (inst_.bake_source == ob_ref.object && !ob_ref.is_dupli()) {
+    inst_.bake_resource_id = ob_handle.res_handle.index();
+  }
 
   bool has_motion = inst_.velocity.step_object_sync(ob_handle);
 

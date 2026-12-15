@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "BLI_string_ref.hh"
 #include "BLI_vector.hh"
 
@@ -35,6 +37,19 @@ struct BakeImage {
 };
 
 struct BakeTargets {
+  /** Optional destination UV override, borrowed from the operator for this bake. */
+  StringRef uv_layer;
+
+  /** Engine-owned CPU data shared by consecutive raster windows of this target. */
+  std::shared_ptr<void> engine_cache;
+
+  /** Engine-owned scene data (packed bake BVH) shared by the windows of one bake operation. */
+  std::shared_ptr<void> scene_cache;
+
+  /* Raster window within a supersampled tile. Zero extent uses the full image. */
+  int raster_width = 0, raster_height = 0;
+  int raster_x = 0, raster_y = 0;
+
   /* All images of the object. */
   Vector<BakeImage> images;
 
@@ -46,6 +61,11 @@ struct BakeTargets {
   float *result = nullptr;
   int pixels_num = 0;
   int channels_num = 0;
+
+  /* Optional per-texel coverage written by the engine: nonzero when at least one AA
+   * subpixel was shaded. Margins extend from these texels instead of from the legacy
+   * center raster mask, which can disagree with supersampled coverage. */
+  char *coverage = nullptr;
 
   /* Baking to non-color data image. */
   bool is_noncolor = false;

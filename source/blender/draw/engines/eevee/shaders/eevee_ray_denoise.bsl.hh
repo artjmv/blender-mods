@@ -245,7 +245,8 @@ void spatial_main([[resource_table]] DenoiseSpatial &srt,
   float3 vs_P = view.point_screen_to_view(float3(uv, depth));
   float scene_z = vs_P.z;
   float3 P = view.point_view_to_world(vs_P);
-  float3 V = view.world_incident_vector(P);
+  float3 V = uni.pipeline_buf.bake_oblique_view ? reader.read_normal(texel_fullres) :
+                                                view.world_incident_vector(P);
 
   Thickness thickness = reader.read_thickness(gbuf_header, texel_fullres);
   closure.context_amend(V, thickness);

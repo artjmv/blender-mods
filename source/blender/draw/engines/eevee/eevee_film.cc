@@ -360,7 +360,11 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     }
     else {
       /* Render Case. */
-      enabled_passes_ = enabled_passes(inst_.view_layer);
+      enabled_passes_ = enabled_passes(inst_.view_layer) | inst_.bake_film_pass |
+                         inst_.bake_film_passes;
+      if (inst_.bake_ao) {
+        enabled_passes_ |= EEVEE_RENDER_PASS_AO;
+      }
     }
 
     enabled_passes_ = with_light_pass_color_dependencies(enabled_passes_);

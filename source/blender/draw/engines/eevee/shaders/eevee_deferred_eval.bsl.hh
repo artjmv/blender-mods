@@ -141,7 +141,8 @@ void light_eval_frag([[resource_table]] LightEval &srt,
 
   const float3 P = view.point_screen_to_world(float3(v_out.screen_uv, depth));
   const float3 Ng = gbuf.header.geometry_normal(gbuf.surface_N());
-  const float3 V = view.world_incident_vector(P);
+  const float3 V = uni.pipeline_buf.bake_above_surface ? gbuf.surface_N() :
+                                                        view.world_incident_vector(P);
   const float vPz = dot(view.forward(), P) - dot(view.forward(), view.position());
 
   light::EvalCtx<false> ctx;
@@ -321,7 +322,8 @@ void sphere_eval_frag([[resource_table]] LightEvalIterator &lights,
 
   float3 P = view.point_screen_to_world(float3(v_out.screen_uv, depth));
   float3 Ng = gbuf.header.geometry_normal(gbuf.surface_N());
-  float3 V = view.world_incident_vector(P);
+  float3 V = uni.pipeline_buf.bake_above_surface ? gbuf.surface_N() :
+                                                        view.world_incident_vector(P);
   float vPz = dot(view.forward(), P) - dot(view.forward(), view.position());
 
   BsdfClosure cl;
@@ -496,7 +498,8 @@ void planar_eval_frag([[resource_table]] PlanarProbeEval & /*srt*/,
 
   float3 P = view.point_screen_to_world(float3(v_out.screen_uv, depth));
   float3 Ng = gbuf.header.geometry_normal(gbuf.surface_N());
-  float3 V = view.world_incident_vector(P);
+  float3 V = uni.pipeline_buf.bake_above_surface ? gbuf.surface_N() :
+                                                        view.world_incident_vector(P);
   float vPz = dot(view.forward(), P) - dot(view.forward(), view.position());
 
   BsdfClosure cl;

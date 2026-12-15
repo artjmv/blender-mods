@@ -6,6 +6,7 @@
  * \ingroup render
  */
 
+#include "BLI_array.hh"
 #include "BLI_assert.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_vector.hh"
@@ -28,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace blender {
 
@@ -306,6 +308,106 @@ class TextureMarginMap {
     }
   }
 
+  /** Fill the margin pixels whose adjacent-face lookup failed. The background pixels marked
+   * assigned to stop the extend filter are not color sources: their zero value would blend
+   * into the corners of the margin whenever the lookup cannot resolve a seam. */
+  void extend_unresolved(ImBuf *ibuf, char *mask, const int margin)
+  {
+    const int width = w_, height = h_;
+    const int depth = 4;
+    const size_t pixels_num = size_t(width) * size_t(height);
+    const bool is_float = ibuf->float_data() != nullptr;
+    const float weights[9] = {1, 2, 1, 2, 0, 2, 1, 2, 1};
+    Array<char> src_assigned(pixels_num);
+    for (size_t i = 0; i < pixels_num; i++) {
+      const uint32_t dp = pixel_data_[i];
+      const bool background = IsDijkstraPixel(dp) && DijkstraPixelIsUnset(dp);
+      src_assigned[i] = (mask[i] != 0 && !background) ? 1 : 0;
+    }
+    Array<char> dst_assigned(pixels_num);
+    Array<float> src_float;
+    Array<uchar> src_byte;
+    if (is_float) {
+      src_float.reinitialize(pixels_num * depth);
+    }
+    else {
+      src_byte.reinitialize(pixels_num * depth);
+    }
+    for (int pass = 0; pass < margin; pass++) {
+      bool changed = false;
+      if (is_float) {
+        memcpy(src_float.data(), ibuf->float_data(), src_float.size() * sizeof(float));
+      }
+      else {
+        memcpy(src_byte.data(), ibuf->byte_data(), src_byte.size() * sizeof(uchar));
+      }
+      dst_assigned = src_assigned;
+      for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+          const size_t index = size_t(y) * size_t(width) + size_t(x);
+          if (src_assigned[index] != 0) {
+            continue;
+          }
+          float acc[4] = {0, 0, 0, 0};
+          float wsum = 0.0f;
+          int k = 0;
+          bool has_neighbor = false;
+          for (int i = -1; i <= 1; i++) {
+            const int yy = y + i;
+            for (int j = -1; j <= 1; j++, k++) {
+              const int xx = x + j;
+              if ((i == 0 && j == 0) || xx < 0 || xx >= width || yy < 0 || yy >= height) {
+                continue;
+              }
+              const size_t nindex = size_t(yy) * size_t(width) + size_t(xx);
+              if (src_assigned[nindex] == 0) {
+                continue;
+              }
+              has_neighbor = true;
+              const float weight = weights[k];
+              wsum += weight;
+              if (is_float) {
+                for (int c = 0; c < depth; c++) {
+                  acc[c] += weight * src_float[nindex * depth + c];
+                }
+              }
+              else {
+                for (int c = 0; c < depth; c++) {
+                  acc[c] += weight * float(src_byte[nindex * depth + c]);
+                }
+              }
+            }
+          }
+          if (!has_neighbor || wsum == 0.0f) {
+            continue;
+          }
+          for (int c = 0; c < depth; c++) {
+            acc[c] /= wsum;
+          }
+          if (is_float) {
+            float *dst = ibuf->float_data_for_write();
+            for (int c = 0; c < depth; c++) {
+              dst[index * depth + c] = acc[c];
+            }
+          }
+          else {
+            uchar *dst = ibuf->byte_data_for_write();
+            for (int c = 0; c < depth; c++) {
+              dst[index * depth + c] = acc[c] > 255.0f ? uchar(255) :
+                                       (acc[c] < 0.0f ? uchar(0) : uchar(roundf(acc[c])));
+            }
+          }
+          dst_assigned[index] = 1;
+          changed = true;
+        }
+      }
+      src_assigned = dst_assigned;
+      if (!changed) {
+        break;
+      }
+    }
+  }
+
  private:
   float2 uv_to_xy(const float2 &uv_map) const
   {
@@ -566,11 +668,10 @@ static void generate_margin(ImBuf *ibuf,
    * that it isn't worth it. So hard-code it to 3. */
   map.lookup_pixels(ibuf, mask, 3);
 
-  /* Use the extend filter to fill in the missing pixels at the corners, not strictly correct, but
-   * the visual difference seems very minimal. This also catches pixels we missed because of very
-   * narrow polygons.
-   */
-  IMB_filter_extend(ibuf, mask, margin);
+  /* Fill the missing pixels at the corners from resolved neighbors only. The generic extend
+   * filter would also average the protected background zeros into the margin corners. This also
+   * catches pixels we missed because of very narrow polygons. */
+  map.extend_unresolved(ibuf, mask, margin);
 
   MEM_delete(mask);
 }

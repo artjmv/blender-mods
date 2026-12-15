@@ -98,6 +98,13 @@ void ShadingView::render()
 
   RenderBuffers &rbufs = inst_.render_buffers;
   rbufs.acquire(extent_);
+  gpu::Texture *bake_output = nullptr;
+  if (rbufs.data.bake_id >= 0) {
+    rbufs.rp_color_tx.ensure_layer_views();
+    bake_output = rbufs.rp_color_tx.layer_view(rbufs.data.bake_id);
+    const float4 background(0.0f, 0.0f, 0.0f, 1.0f);
+    GPU_texture_clear(bake_output, GPU_DATA_FLOAT, &background);
+  }
 
   combined_fb_.ensure(GPU_ATTACHMENT_TEXTURE(rbufs.depth_tx),
                       GPU_ATTACHMENT_TEXTURE(rbufs.combined_tx));
@@ -115,7 +122,7 @@ void ShadingView::render()
 
   GBuffer &gbuf = inst_.gbuffer;
   gbuf.acquire(extent_,
-               inst_.pipelines.deferred.header_layer_count(),
+               inst_.pipelines.deferred.header_layer_count() + int(bool(inst_.bake_capture)),
                inst_.pipelines.deferred.closure_layer_count(),
                inst_.pipelines.deferred.normal_layer_count());
 
@@ -159,6 +166,24 @@ void ShadingView::render()
                                   rt_buffer_opaque_,
                                   rt_buffer_refract_);
 
+  if (inst_.bake_capture) {
+    if (inst_.bake_ao) {
+      inst_.ambient_occlusion.render_pass(render_view_);
+    }
+    /* Accumulate deferred radiance while its visibility attachments are live, before
+     * compositing the background, forward surfaces or camera post-processing. */
+    gpu::Texture *source = rbufs.combined_tx;
+    if (bake_output) {
+      GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+      source = bake_output;
+    }
+    inst_.film.accumulate(jitter_view_, source);
+    inst_.bake_capture(render_view_);
+    inst_.gbuffer.release();
+    rbufs.release();
+    GPU_debug_group_end();
+    return;
+  }
   inst_.pipelines.background.render(render_view_, combined_fb_);
 
   inst_.gbuffer.release();

@@ -60,9 +60,10 @@ void AmbientOcclusion::sync()
   /* Needs camera to be synced first. */
   float max_distance = inst_.camera.bound_radius() * 2.0f;
 
-  data_.distance = (view_layer_eevee.ambient_occlusion_distance > 0.0f) ?
-                       view_layer_eevee.ambient_occlusion_distance :
-                       max_distance;
+  /* The bake panel exposes Fast GI distance, not the view layer pass setting. */
+  const float distance = inst_.bake_ao ? sce_eevee.fast_gi_distance :
+                                         view_layer_eevee.ambient_occlusion_distance;
+  data_.distance = distance > 0.0f ? distance : max_distance;
   data_.gi_distance = (sce_eevee.fast_gi_distance > 0.0f) ? sce_eevee.fast_gi_distance :
                                                             max_distance;
   if (!render_pass_enabled_) {

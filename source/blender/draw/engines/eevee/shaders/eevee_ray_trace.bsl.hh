@@ -93,7 +93,8 @@ void trace([[resource_table]] Resources &srt,
   float2 uv = (float2(texel_fullres) + 0.5f) * uni.raytrace_buf.full_resolution_inv;
 
   float3 P = view.point_screen_to_world(float3(uv, depth));
-  float3 V = view.world_incident_vector(P);
+  float3 V = uni.pipeline_buf.bake_oblique_view ? reader.read_normal(texel_fullres) :
+                                                view.world_incident_vector(P);
   Ray ray;
   ray.origin = P;
   ray.direction = ray_data_direction(ray_data_im);
@@ -274,7 +275,8 @@ void trace([[resource_table]] Resources &srt,
   float2 uv = (float2(texel_fullres) + 0.5f) * uni.raytrace_buf.full_resolution_inv;
 
   float3 P = view.point_screen_to_world(float3(uv, depth));
-  float3 V = view.world_incident_vector(P);
+  float3 V = uni.pipeline_buf.bake_oblique_view ? reader.read_normal(texel_fullres) :
+                                                view.world_incident_vector(P);
 
   float3 ray_direction = ray_data_direction(ray_data_im);
   int planar_id = lightprobe_planes.select_probe(P, ray_direction);
@@ -397,7 +399,8 @@ void trace([[resource_table]] Resources &srt,
   const ViewMatrices view = views.get(0);
 
   float3 P = view.point_screen_to_world(float3(uv, depth));
-  float3 V = view.world_incident_vector(P);
+  float3 V = uni.pipeline_buf.bake_oblique_view ? reader.read_normal(texel_fullres) :
+                                                view.world_incident_vector(P);
 
   Ray ray;
   ray.origin = P;

@@ -34,7 +34,8 @@ void zspan_rasterize_triangle(struct ZSpan *zspan,
                               const float *v1,
                               const float *v2,
                               const float *v3,
-                              void (*func)(void *, int, int, float, float));
+                              void (*func)(void *, int, int, float, float),
+                              bool sample_at_center = false);
 
 /**
  * Conservatively rasterize triangle wireframe, calls function for each x, y coordinate
