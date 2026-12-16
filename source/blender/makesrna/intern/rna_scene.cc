@@ -3401,6 +3401,239 @@ static PointerRNA rna_SceneCompositorEffectProperties_get(PointerRNA *effect_ptr
   return RNA_pointer_create_with_parent(*effect_ptr, RNA_SceneCompositorEffectProperties, effect);
 }
 
+/* -------------------------------------------------------------------- */
+/** \name Unified bake sampling runtime helpers
+ * Per-pass sampling configuration, quality presets and anti-aliasing overrides. */
+
+struct BakeQualityPreset {
+  int min_samples;
+  int max_samples;
+  float threshold;
+  int aa_axis;
+};
+
+/* Indexed by #eEEVEEBakeQuality; entry zero (Custom) is unused. */
+static const BakeQualityPreset bake_geometry_presets[] = {
+    {0, 0, 0.0f, 0},
+    {4, 16, 0.05f, 1},
+    {8, 32, 0.02f, 2},
+    {16, 64, 0.005f, 2},
+    {16, 128, 0.002f, 4},
+    {32, 256, 0.001f, 8},
+};
+static const BakeQualityPreset bake_data_presets[] = {
+    {1, 1, 0.0f, 0},
+    {1, 1, 0.0f, 1},
+    {1, 1, 0.0f, 2},
+    {1, 1, 0.0f, 2},
+    {1, 1, 0.0f, 4},
+    {1, 1, 0.0f, 8},
+};
+
+static int rna_bake_sampling_index(const SceneEEVEE *eevee)
+{
+  return std::clamp(int(eevee->bake_type), 0, EEVEE_BAKE_SAMPLING_SLOTS - 1);
+}
+
+static BakeSamplingSettings &rna_bake_sampling_slot(SceneEEVEE &eevee)
+{
+  return eevee.bake_sampling[rna_bake_sampling_index(&eevee)];
+}
+
+/* Adaptive sampling is implemented by the geometry ray passes first. */
+static bool bake_pass_supports_adaptive(const eEEVEEBakeType type)
+{
+  return ELEM(type, EEVEE_BAKE_CURVATURE, EEVEE_BAKE_THICKNESS);
+}
+
+static bool bake_pass_uses_samples(const eEEVEEBakeType type)
+{
+  return !ELEM(type,
+               EEVEE_BAKE_NORMAL,
+               EEVEE_BAKE_POSITION,
+               EEVEE_BAKE_UV,
+               EEVEE_BAKE_ROUGHNESS,
+               EEVEE_BAKE_EMIT,
+               EEVEE_BAKE_ENVIRONMENT,
+               EEVEE_BAKE_ALPHA);
+}
+
+static int *bake_legacy_samples_ptr(SceneEEVEE &eevee, const eEEVEEBakeType type)
+{
+  switch (type) {
+    case EEVEE_BAKE_AO:
+      return &eevee.bake_ao_samples;
+    case EEVEE_BAKE_SHADOW:
+      return &eevee.bake_shadow_samples;
+    case EEVEE_BAKE_DIFFUSE:
+      return &eevee.bake_diffuse_samples;
+    case EEVEE_BAKE_GLOSSY:
+      return &eevee.bake_glossy_samples;
+    case EEVEE_BAKE_TRANSMISSION:
+      return &eevee.bake_transmission_samples;
+    case EEVEE_BAKE_COMBINED:
+      return &eevee.bake_combined_samples;
+    case EEVEE_BAKE_CURVATURE:
+      return &eevee.bake_curvature_samples;
+    case EEVEE_BAKE_THICKNESS:
+      return &eevee.bake_thickness_samples;
+    default:
+      return nullptr;
+  }
+}
+
+static void rna_bake_sampling_preset_apply(SceneEEVEE &eevee, BakeSamplingSettings &slot)
+{
+  const int quality = std::clamp(slot.quality,
+                                 int(EEVEE_BAKE_QUALITY_CUSTOM),
+                                 int(EEVEE_BAKE_QUALITY_ULTRA));
+  if (quality == EEVEE_BAKE_QUALITY_CUSTOM) {
+    return;
+  }
+  const eEEVEEBakeType type = eEEVEEBakeType(rna_bake_sampling_index(&eevee));
+  const bool uses_samples = bake_pass_uses_samples(type);
+  const BakeQualityPreset &preset = uses_samples ? bake_geometry_presets[quality] :
+                                                   bake_data_presets[quality];
+  slot.min_samples = preset.min_samples;
+  slot.max_samples = preset.max_samples;
+  slot.aa_samples = preset.aa_axis;
+  if (uses_samples) {
+    slot.noise_threshold = preset.threshold;
+    slot.sequence = EEVEE_BAKE_SEQUENCE_PROGRESSIVE;
+    slot.use_adaptive = bake_pass_supports_adaptive(type) ? 1 : 0;
+    if (int *legacy = bake_legacy_samples_ptr(eevee, type)) {
+      *legacy = preset.max_samples;
+    }
+  }
+  else {
+    slot.use_adaptive = 0;
+  }
+  if (slot.sample_batch <= 0) {
+    slot.sample_batch = 8;
+  }
+}
+
+static int rna_bake_sampling_quality_get(PointerRNA *ptr)
+{
+  return rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data)).quality;
+}
+
+static void rna_bake_sampling_quality_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE &eevee = *static_cast<SceneEEVEE *>(ptr->data);
+  BakeSamplingSettings &slot = rna_bake_sampling_slot(eevee);
+  slot.quality = value;
+  rna_bake_sampling_preset_apply(eevee, slot);
+}
+
+#define BAKE_SAMPLING_INT_PROP(name, field, min_value, max_value) \
+  static int rna_bake_sampling_##name##_get(PointerRNA *ptr) \
+  { \
+    return rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data)).field; \
+  } \
+  static void rna_bake_sampling_##name##_set(PointerRNA *ptr, int value) \
+  { \
+    BakeSamplingSettings &slot = rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data)); \
+    slot.field = std::clamp(value, min_value, max_value); \
+    slot.quality = EEVEE_BAKE_QUALITY_CUSTOM; \
+  }
+
+BAKE_SAMPLING_INT_PROP(min_samples, min_samples, 1, 8192)
+BAKE_SAMPLING_INT_PROP(max_samples, max_samples, 1, 8192)
+BAKE_SAMPLING_INT_PROP(batch, sample_batch, 1, 64)
+BAKE_SAMPLING_INT_PROP(seed, seed, 0, INT_MAX)
+
+#undef BAKE_SAMPLING_INT_PROP
+
+static float rna_bake_sampling_threshold_get(PointerRNA *ptr)
+{
+  return rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data)).noise_threshold;
+}
+
+static void rna_bake_sampling_threshold_set(PointerRNA *ptr, float value)
+{
+  BakeSamplingSettings &slot = rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data));
+  slot.noise_threshold = std::clamp(value, 0.0f, 1.0f);
+  slot.quality = EEVEE_BAKE_QUALITY_CUSTOM;
+}
+
+static bool rna_bake_sampling_adaptive_get(PointerRNA *ptr)
+{
+  return rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data)).use_adaptive != 0;
+}
+
+static void rna_bake_sampling_adaptive_set(PointerRNA *ptr, bool value)
+{
+  BakeSamplingSettings &slot = rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data));
+  slot.use_adaptive = value ? 1 : 0;
+  if (value) {
+    /* Adaptive sampling requires a progressive sequence. */
+    slot.sequence = EEVEE_BAKE_SEQUENCE_PROGRESSIVE;
+  }
+  slot.quality = EEVEE_BAKE_QUALITY_CUSTOM;
+}
+
+static bool rna_bake_sampling_adaptive_aa_get(PointerRNA *ptr)
+{
+  return rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data)).use_adaptive_aa != 0;
+}
+
+static void rna_bake_sampling_adaptive_aa_set(PointerRNA *ptr, bool value)
+{
+  BakeSamplingSettings &slot = rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data));
+  slot.use_adaptive_aa = value ? 1 : 0;
+  slot.quality = EEVEE_BAKE_QUALITY_CUSTOM;
+}
+
+static int rna_bake_sampling_sequence_get(PointerRNA *ptr)
+{
+  return rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data)).sequence;
+}
+
+static void rna_bake_sampling_sequence_set(PointerRNA *ptr, int value)
+{
+  BakeSamplingSettings &slot = rna_bake_sampling_slot(*static_cast<SceneEEVEE *>(ptr->data));
+  slot.sequence = value;
+  if (value == EEVEE_BAKE_SEQUENCE_LEGACY) {
+    slot.use_adaptive = 0;
+  }
+  slot.quality = EEVEE_BAKE_QUALITY_CUSTOM;
+}
+
+static int rna_bake_antialiasing_get(PointerRNA *ptr)
+{
+  const SceneEEVEE &eevee = *static_cast<SceneEEVEE *>(ptr->data);
+  const BakeSamplingSettings &slot = eevee.bake_sampling[rna_bake_sampling_index(&eevee)];
+  const int axis = slot.aa_samples > 0 ? slot.aa_samples : int(eevee.bake_aa_samples);
+  return std::clamp(axis, 1, 8);
+}
+
+static void rna_bake_antialiasing_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE &eevee = *static_cast<SceneEEVEE *>(ptr->data);
+  rna_bake_sampling_slot(eevee).aa_samples = std::clamp(value, 1, 8);
+}
+
+static void rna_SceneEEVEE_bake_sampling_samples_update(Main * /*main*/,
+                                                        Scene *scene,
+                                                        PointerRNA * /*ptr*/)
+{
+  SceneEEVEE &eevee = scene->eevee;
+  rna_bake_sampling_slot(eevee).quality = EEVEE_BAKE_QUALITY_CUSTOM;
+}
+
+static void rna_SceneEEVEE_bake_aa_samples_update(Main * /*main*/,
+                                                  Scene *scene,
+                                                  PointerRNA * /*ptr*/)
+{
+  /* Legacy global assignment is authoritative: drop the per-pass overrides so scripts that
+   * write `bake_aa_samples` directly keep controlling every pass. */
+  SceneEEVEE &eevee = scene->eevee;
+  for (BakeSamplingSettings &slot : eevee.bake_sampling) {
+    slot.aa_samples = 0;
+  }
+}
+
 }  // namespace blender
 
 #else
@@ -8630,6 +8863,46 @@ static void rna_def_raytrace_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 }
 
+static const EnumPropertyItem eevee_bake_quality_items[] = {
+    {EEVEE_BAKE_QUALITY_CUSTOM, "CUSTOM", 0, "Custom", "Manual sampling settings"},
+    {EEVEE_BAKE_QUALITY_PREVIEW,
+     "PREVIEW",
+     0,
+     "Preview",
+     "Fast preview: 4 to 16 samples, 1x anti-aliasing"},
+    {EEVEE_BAKE_QUALITY_LOW, "LOW", 0, "Low", "8 to 32 samples, 4x anti-aliasing"},
+    {EEVEE_BAKE_QUALITY_MEDIUM,
+     "MEDIUM",
+     0,
+     "Medium",
+     "16 to 64 samples, 4x anti-aliasing"},
+    {EEVEE_BAKE_QUALITY_HIGH,
+     "HIGH",
+     0,
+     "High",
+     "16 to 128 samples, 16x anti-aliasing"},
+    {EEVEE_BAKE_QUALITY_ULTRA,
+     "ULTRA",
+     0,
+     "Ultra",
+     "32 to 256 samples, 64x anti-aliasing"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem eevee_bake_sequence_items[] = {
+    {EEVEE_BAKE_SEQUENCE_LEGACY,
+     "LEGACY",
+     0,
+     "Fixed Spiral",
+     "Original golden-angle spiral normalized by the total sample count"},
+    {EEVEE_BAKE_SEQUENCE_PROGRESSIVE,
+     "PROGRESSIVE",
+     0,
+     "Progressive R2",
+     "Progressive low-discrepancy sequence that keeps earlier samples when more are added"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
 static void rna_def_scene_eevee(BlenderRNA *brna)
 {
   StructRNA *srna;
@@ -8693,6 +8966,63 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {0, "COMBINED", 0, "Combined", "Convex regions white, concave regions black, flat neutral gray"},
       {1, "CONVEX", 0, "Convex", "Mask of edges and convex regions"},
       {2, "CONCAVE", 0, "Concave", "Mask of cavities and concave regions"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem eevee_bake_ao_output_items[] = {
+      {EEVEE_BAKE_AO_OUTPUT_AO,
+       "AO",
+       0,
+       "Ambient Occlusion",
+       "Cosine-weighted hemisphere visibility as grayscale"},
+      {EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS,
+       "BENT_NORMALS",
+       0,
+       "Bent Normals",
+       "Direction of the visible hemisphere moment, encoded as RGB"},
+      {EEVEE_BAKE_AO_OUTPUT_AMBIENT_APERTURE,
+       "AMBIENT_APERTURE",
+       0,
+       "Ambient Aperture",
+       "Equivalent half-angle of the visible cone, encoded as grayscale"},
+      {EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS_AO,
+       "BENT_NORMALS_AO",
+       0,
+       "Bent Normals + AO",
+       "Bent Normal direction in RGB and Ambient Occlusion in alpha"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem eevee_bake_ao_space_items[] = {
+      {EEVEE_BAKE_AO_SPACE_TANGENT,
+       "TANGENT",
+       0,
+       "Tangent",
+       "Tangent space of the destination mesh, using its active UV map tangents"},
+      {EEVEE_BAKE_AO_SPACE_OBJECT,
+       "OBJECT",
+       0,
+       "Object",
+       "Object space of the destination mesh"},
+      {EEVEE_BAKE_AO_SPACE_WORLD,
+       "WORLD",
+       0,
+       "World",
+       "World space of the scene"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem eevee_bake_ao_occlusion_items[] = {
+      {EEVEE_BAKE_AO_OCCLUSION_ALL,
+       "ALL_OBJECTS",
+       0,
+       "All Objects",
+       "Every renderable mesh in the scene occludes the receiver"},
+      {EEVEE_BAKE_AO_OCCLUSION_OBJECT,
+       "SAME_OBJECT",
+       0,
+       "Same Object",
+       "Only the baked source object occludes the receiver"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -8884,11 +9214,90 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_alpha_invert", 1);
   RNA_def_property_ui_text(prop, "Invert", "Invert the resolved mask");
 
+  /* Ambient Occlusion output options. */
+  prop = RNA_def_property(srna, "bake_ao_output", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "bake_ao_output");
+  RNA_def_property_enum_items(prop, eevee_bake_ao_output_items);
+  RNA_def_property_ui_text(prop, "Output", "Magnitude produced by the Ambient Occlusion bake pass");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_ao_normal_space", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "bake_ao_normal_space");
+  RNA_def_property_enum_items(prop, eevee_bake_ao_space_items);
+  RNA_def_property_ui_text(prop, "Space", "Coordinate space of the Bent Normal output");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_ao_swizzle_r", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_bitflag_sdna(prop, nullptr, "bake_ao_swizzle[0]");
+  RNA_def_property_enum_items(prop, rna_enum_normal_swizzle_items);
+  RNA_def_property_ui_text(prop, "Swizzle R", "Axis to encode in the red channel");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_ao_swizzle_g", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_bitflag_sdna(prop, nullptr, "bake_ao_swizzle[1]");
+  RNA_def_property_enum_items(prop, rna_enum_normal_swizzle_items);
+  RNA_def_property_ui_text(prop, "Swizzle G", "Axis to encode in the green channel");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_ao_swizzle_b", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_bitflag_sdna(prop, nullptr, "bake_ao_swizzle[2]");
+  RNA_def_property_enum_items(prop, rna_enum_normal_swizzle_items);
+  RNA_def_property_ui_text(prop, "Swizzle B", "Axis to encode in the blue channel");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_ao_occlusion", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "bake_ao_occlusion");
+  RNA_def_property_enum_items(prop, eevee_bake_ao_occlusion_items);
+  RNA_def_property_ui_text(prop, "Occlusion", "Geometry that participates in visibility queries");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_ao_min_distance", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_ao_min_distance");
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_text(prop,
+                           "Min Distance",
+                           "Intersections closer than this distance do not occlude. The ray origin "
+                           "offset that avoids self intersection is independent of this value");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_ao_spread", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_ao_spread");
+  RNA_def_property_range(prop, 0.01f, float(M_PI));
+  RNA_def_property_ui_text(prop,
+                           "Spread Angle",
+                           "Full aperture of the sampling cone. 180 degrees evaluates the whole "
+                           "exterior hemisphere");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_ao_relative", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_ao_relative", 1);
+  RNA_def_property_ui_text(prop,
+                           "Relative to Bounding Box",
+                           "Express the occlusion distances as fractions of the largest extent "
+                           "of the object's bounding box");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_ao_smooth_normals", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_ao_smooth_normals", 1);
+  RNA_def_property_ui_text(prop,
+                           "Use Smooth Normals",
+                           "Orient the visibility hemisphere with interpolated corner normals "
+                           "instead of the geometric face normal");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_ao_invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_ao_invert", 1);
+  RNA_def_property_ui_text(prop,
+                           "Invert",
+                           "Invert the scalar output: Ambient Occlusion, Ambient Aperture or the "
+                           "alpha channel of Bent Normals + AO");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "bake_thickness_samples", PROP_INT, PROP_NONE);
   RNA_def_property_range(prop, 1, 1024);
   RNA_def_property_ui_text(prop, "Samples",
                            "Cosine-weighted rays per surface point");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_sampling_samples_update");
 
   prop = RNA_def_property(srna, "bake_thickness_min_distance", PROP_FLOAT, PROP_NONE);
   RNA_def_property_range(prop, 0.0f, 1e10f);
@@ -8955,7 +9364,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_int_sdna(prop, nullptr, "bake_curvature_samples");
   RNA_def_property_range(prop, 1, 1024);
   RNA_def_property_ui_text(prop, "Samples", "Spatial probes distributed around each surface point");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_sampling_samples_update");
 
   prop = RNA_def_property(srna, "bake_curvature_intensity", PROP_FLOAT, PROP_NONE);
   RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_intensity");
@@ -9257,7 +9666,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_ui_text(prop,
                            "Samples",
                            "AO samples per texel above the surface or per render view with the active camera");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_sampling_samples_update");
 
   prop = RNA_def_property(srna, "bake_diffuse_samples", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, eevee_bake_samples_items);
@@ -9265,7 +9674,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop,
       "Samples",
       "Diffuse lighting samples per texel, distributed over the anti-aliasing subpixels");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_sampling_samples_update");
 
   prop = RNA_def_property(srna, "bake_glossy_samples", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, eevee_bake_samples_items);
@@ -9273,7 +9682,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop,
       "Samples",
       "Glossy reflection samples per texel, distributed over the anti-aliasing subpixels");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_sampling_samples_update");
 
   prop = RNA_def_property(srna, "bake_combined_samples", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, eevee_bake_samples_items);
@@ -9281,7 +9690,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop,
       "Samples",
       "Combined lighting samples per texel, distributed over the anti-aliasing subpixels");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_sampling_samples_update");
 
   prop = RNA_def_property(srna, "bake_transmission_samples", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, eevee_bake_samples_items);
@@ -9289,19 +9698,96 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop,
       "Samples",
       "Transmission lighting samples per texel, distributed over the anti-aliasing subpixels");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_sampling_samples_update");
 
   prop = RNA_def_property(srna, "bake_antialiasing", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "bake_aa_samples");
+  RNA_def_property_enum_funcs(prop, "rna_bake_antialiasing_get", "rna_bake_antialiasing_set", nullptr);
   RNA_def_property_enum_items(prop, eevee_bake_antialiasing_items);
-  RNA_def_property_ui_text(prop, "Anti-Aliasing", "Number of UV samples averaged per baked pixel");
+  RNA_def_property_enum_default(prop, 2);
+  RNA_def_property_ui_text(prop,
+                           "Anti-Aliasing",
+                           "UV samples averaged per baked pixel, stored per bake pass");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  /* Unified sampling settings, resolved for the active bake pass. */
+  prop = RNA_def_property(srna, "bake_sampling_quality", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_funcs(
+      prop, "rna_bake_sampling_quality_get", "rna_bake_sampling_quality_set", nullptr);
+  RNA_def_property_enum_items(prop, eevee_bake_quality_items);
+  RNA_def_property_ui_text(prop, "Quality", "Sampling quality preset for the active bake pass");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_sample_sequence", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_funcs(
+      prop, "rna_bake_sampling_sequence_get", "rna_bake_sampling_sequence_set", nullptr);
+  RNA_def_property_enum_items(prop, eevee_bake_sequence_items);
+  RNA_def_property_ui_text(prop, "Sequence", "Sample distribution of the geometry probe passes");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_adaptive_sampling", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_bake_sampling_adaptive_get",
+                                 "rna_bake_sampling_adaptive_set");
+  RNA_def_property_ui_text(prop,
+                           "Adaptive Sampling",
+                           "Stop sampling each surface point once its estimate converges");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_sampling_min_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(
+      prop, "rna_bake_sampling_min_samples_get", "rna_bake_sampling_min_samples_set", nullptr);
+  RNA_def_property_range(prop, 1, 8192);
+  RNA_def_property_ui_text(prop, "Min Samples", "Samples evaluated before convergence is tested");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_sampling_max_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(
+      prop, "rna_bake_sampling_max_samples_get", "rna_bake_sampling_max_samples_set", nullptr);
+  RNA_def_property_range(prop, 1, 8192);
+  RNA_def_property_ui_text(prop, "Max Samples", "Sample budget per surface point");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_sampling_noise_threshold", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_funcs(prop,
+                               "rna_bake_sampling_threshold_get",
+                               "rna_bake_sampling_threshold_set",
+                               nullptr);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0001f, 0.2f, 4, 4);
+  RNA_def_property_ui_text(prop,
+                           "Noise Threshold",
+                           "Maximum estimated standard error allowed before stopping");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_sampling_batch", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(
+      prop, "rna_bake_sampling_batch_get", "rna_bake_sampling_batch_set", nullptr);
+  RNA_def_property_range(prop, 1, 64);
+  RNA_def_property_ui_text(prop, "Sample Batch", "Samples added between convergence tests");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_sampling_seed", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(
+      prop, "rna_bake_sampling_seed_get", "rna_bake_sampling_seed_set", nullptr);
+  RNA_def_property_range(prop, 0, 2147483647);
+  RNA_def_property_ui_text(prop, "Seed", "Seed of the per-texel sample decorrelation");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_adaptive_aa", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_bake_sampling_adaptive_aa_get",
+                                 "rna_bake_sampling_adaptive_aa_set");
+  RNA_def_property_ui_text(prop,
+                           "Adaptive Antialiasing",
+                           "Only evaluate the full sub-pixel grid around geometric "
+                           "discontinuities, partial coverage and varying normals");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "bake_shadow_samples", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, eevee_bake_samples_items);
   RNA_def_property_ui_text(
       prop, "Samples", "Samples per texel for environment visibility and direct shadows");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_sampling_samples_update");
 
   prop = RNA_def_property(srna, "bake_aa_samples", PROP_INT, PROP_NONE);
   RNA_def_property_int_sdna(prop, nullptr, "bake_aa_samples");
@@ -9311,7 +9797,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
                            "Super-sampling factor per axis: the mesh is rasterized in UV space "
                            "at this multiple of the image resolution and filtered down. "
                            "1 disables anti-aliasing");
-  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_bake_aa_samples_update");
 
   /* Clamping */
   prop = RNA_def_property(srna, "clamp_surface_direct", PROP_FLOAT, PROP_NONE);

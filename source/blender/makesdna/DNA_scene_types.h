@@ -2751,6 +2751,70 @@ enum eEEVEEBakeAlphaSource : int8_t {
   EEVEE_ALPHA_MATERIAL = 2,
 };
 
+/** Output of the Ambient Occlusion bake pass. */
+enum eEEVEEBakeAOOutput : int {
+  /** Cosine-weighted hemisphere visibility (grayscale). */
+  EEVEE_BAKE_AO_OUTPUT_AO = 0,
+  /** Direction of the visible hemisphere moment (encoded RGB). */
+  EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS = 1,
+  /** Equivalent half-angle of the visible cone (grayscale). */
+  EEVEE_BAKE_AO_OUTPUT_AMBIENT_APERTURE = 2,
+  /** Bent Normal RGB with Ambient Occlusion in the alpha channel. */
+  EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS_AO = 3,
+};
+
+/** Coordinate space of the Bent Normal outputs. */
+enum eEEVEEBakeAOSpace : int {
+  EEVEE_BAKE_AO_SPACE_TANGENT = 0,
+  EEVEE_BAKE_AO_SPACE_OBJECT = 1,
+  EEVEE_BAKE_AO_SPACE_WORLD = 2,
+};
+
+/** Geometry considered as occluder by the Ambient Occlusion visibility trace. */
+enum eEEVEEBakeAOOcclusion : int {
+  EEVEE_BAKE_AO_OCCLUSION_ALL = 0,
+  EEVEE_BAKE_AO_OCCLUSION_OBJECT = 1,
+};
+
+/** Number of per-pass sampling slots. Indexed by #eEEVEEBakeType. */
+#define EEVEE_BAKE_SAMPLING_SLOTS 16
+
+/** Quality presets of the unified bake sampling configuration. */
+enum eEEVEEBakeQuality : int {
+  EEVEE_BAKE_QUALITY_CUSTOM = 0,
+  EEVEE_BAKE_QUALITY_PREVIEW = 1,
+  EEVEE_BAKE_QUALITY_LOW = 2,
+  EEVEE_BAKE_QUALITY_MEDIUM = 3,
+  EEVEE_BAKE_QUALITY_HIGH = 4,
+  EEVEE_BAKE_QUALITY_ULTRA = 5,
+};
+
+/** Sample distribution of the geometry passes. */
+enum eEEVEEBakeSampleSequence : int {
+  /** Original fixed golden-angle spiral, normalized by the total sample count. */
+  EEVEE_BAKE_SEQUENCE_LEGACY = 0,
+  /** Progressive R2 (Kronecker) sequence, independent of the total sample count. */
+  EEVEE_BAKE_SEQUENCE_PROGRESSIVE = 1,
+};
+
+/** Sampling settings stored independently for each bake pass. */
+struct BakeSamplingSettings {
+  /** One of #eEEVEEBakeQuality. Manual edits switch it back to Custom. */
+  int quality = EEVEE_BAKE_QUALITY_CUSTOM;
+  /** One of #eEEVEEBakeSampleSequence. */
+  int sequence = EEVEE_BAKE_SEQUENCE_LEGACY;
+  int min_samples = 16;
+  int max_samples = 64;
+  float noise_threshold = 0.005f;
+  int sample_batch = 8;
+  int seed = 0;
+  /** Per-pass anti-aliasing factor per axis (1..8). Zero inherits `bake_aa_samples`. */
+  int aa_samples = 0;
+  char use_adaptive = 0;
+  char use_adaptive_aa = 0;
+  char _pad[2] = {};
+};
+
 struct SceneEEVEE {
   DNA_DEFINE_CXX_METHODS(SceneEEVEE)
 
@@ -2881,6 +2945,30 @@ struct SceneEEVEE {
   char _pad_alpha[2] = {};
   float bake_alpha_threshold = 0.5f;
   char _pad_alpha_end[4] = {};
+
+  /** Ambient Occlusion output (#eEEVEEBakeAOOutput). */
+  int bake_ao_output = EEVEE_BAKE_AO_OUTPUT_AO;
+  /** Space of the Bent Normal outputs (#eEEVEEBakeAOSpace). */
+  int bake_ao_normal_space = EEVEE_BAKE_AO_SPACE_TANGENT;
+  /** Channel swizzle of the Bent Normal outputs (#eBakeNormalSwizzle). */
+  char bake_ao_swizzle[3] = {R_BAKE_POSX, R_BAKE_POSY, R_BAKE_POSZ};
+  char _pad_ao0[1] = {};
+  /** Occluder selection (#eEEVEEBakeAOOcclusion). */
+  int bake_ao_occlusion = EEVEE_BAKE_AO_OCCLUSION_ALL;
+  /** Occlusion distance range in world units or fractions of the object's largest bound. */
+  float bake_ao_min_distance = 0.0f;
+  /** Full sampling cone aperture in radians. Pi evaluates the whole exterior hemisphere. */
+  float bake_ao_spread = 3.14159265358979323846f;
+  /** Distances are relative to the largest extent of the object's bounding box. */
+  char use_bake_ao_relative = 0;
+  /** Orient the hemisphere with interpolated corner normals instead of face normals. */
+  char use_bake_ao_smooth_normals = 1;
+  /** Invert the scalar output (AO, Aperture, or the AO alpha channel). */
+  char use_bake_ao_invert = 0;
+  char _pad_ao1[5] = {};
+
+  /** Unified sampling configuration, independent for each #eEEVEEBakeType. */
+  BakeSamplingSettings bake_sampling[16];
 };
 
 struct SceneGpencil {

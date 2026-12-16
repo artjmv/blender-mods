@@ -987,23 +987,116 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
             if ee.use_bake_alpha_binary:
                 layout.prop(ee, "bake_alpha_threshold")
             layout.prop(ee, "use_bake_alpha_invert")
-        if bake_type == 'AO':
-            col = layout.column(align=True)
-            col.prop(scene.eevee, "fast_gi_distance", text="Distance")
-        if bake_type in {'AO', 'SHADOW', 'DIFFUSE', 'GLOSSY', 'TRANSMISSION', 'COMBINED'}:
-            row = layout.row()
-            active = True
-            if bake_type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'}:
-                active = settings.use_pass_direct or settings.use_pass_indirect or settings.use_pass_color
-            elif bake_type == 'COMBINED':
-                active = (settings.use_pass_direct or settings.use_pass_indirect or
-                          settings.use_pass_emit)
-            row.active = active
-            row.prop(scene.eevee, "bake_%s_samples" % bake_type.lower())
         if bake_type in {'AO', 'COMBINED', 'DIFFUSE', 'GLOSSY', 'TRANSMISSION', 'EMIT', 'SHADOW'}:
             row = layout.row()
-            row.active = scene.camera is not None
+            row.active = scene.camera is not None and not (
+                bake_type == 'AO' and scene.eevee.bake_ao_output != 'AO')
             row.prop(settings, "view_from")
+
+
+class RENDER_PT_eevee_bake_ao(RenderButtonsPanel, Panel):
+    bl_label = "Ambient Occlusion Settings"
+    bl_parent_id = "RENDER_PT_eevee_bake"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES and
+                context.scene.eevee.bake_type == 'AO')
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False  # No animation.
+
+        eevee = context.scene.eevee
+        output = eevee.bake_ao_output
+        col = layout.column()
+        col.prop(eevee, "bake_ao_output")
+
+        if output in {'BENT_NORMALS', 'BENT_NORMALS_AO'}:
+            col.prop(eevee, "bake_ao_normal_space", text="Space")
+            sub = col.column(align=True)
+            sub.prop(eevee, "bake_ao_swizzle_r", text="Swizzle R")
+            sub.prop(eevee, "bake_ao_swizzle_g", text="G", text_ctxt=i18n_contexts.color)
+            sub.prop(eevee, "bake_ao_swizzle_b", text="B", text_ctxt=i18n_contexts.color)
+            if output == 'BENT_NORMALS_AO':
+                row = col.row()
+                row.label(text="Alpha")
+                row.label(text="Ambient Occlusion")
+        elif output == 'AMBIENT_APERTURE':
+            row = col.row()
+            row.label(text="Encoding")
+            row.label(text="Normalized Angle")
+
+        col.separator()
+        col.prop(eevee, "bake_ao_min_distance")
+        col.prop(eevee, "fast_gi_distance", text="Max Distance")
+        col.prop(eevee, "bake_ao_spread")
+        col.prop(eevee, "use_bake_ao_relative")
+        col.prop(eevee, "use_bake_ao_smooth_normals")
+        col.prop(eevee, "bake_ao_occlusion", text="Occlusion")
+
+        if output == 'AO':
+            col.prop(eevee, "use_bake_ao_invert", text="Invert")
+        elif output == 'AMBIENT_APERTURE':
+            col.prop(eevee, "use_bake_ao_invert", text="Invert")
+        elif output == 'BENT_NORMALS_AO':
+            col.prop(eevee, "use_bake_ao_invert", text="Invert AO")
+
+
+class RENDER_PT_eevee_bake_sampling(RenderButtonsPanel, Panel):
+    bl_label = "Sampling"
+    bl_parent_id = "RENDER_PT_eevee_bake"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False  # No animation.
+
+        eevee = context.scene.eevee
+        bake_type = eevee.bake_type
+        col = layout.column()
+        col.prop(eevee, "bake_sampling_quality")
+        col.prop(eevee, "bake_antialiasing")
+
+        adaptive_capable = bake_type in {'CURVATURE', 'THICKNESS'}
+        uses_samples = bake_type in {
+            'AO', 'SHADOW', 'DIFFUSE', 'GLOSSY', 'TRANSMISSION', 'COMBINED',
+            'CURVATURE', 'THICKNESS',
+        }
+        if adaptive_capable:
+            col.prop(eevee, "use_bake_adaptive_sampling")
+        if uses_samples:
+            sub = col.column(align=True)
+            if adaptive_capable and eevee.use_bake_adaptive_sampling:
+                sub.prop(eevee, "bake_sampling_min_samples")
+                sub.prop(eevee, "bake_sampling_max_samples")
+                sub.prop(eevee, "bake_sampling_noise_threshold")
+            else:
+                row = sub.row()
+                row.active = not (bake_type in {'DIFFUSE', 'GLOSSY', 'TRANSMISSION'} and
+                                  not (context.scene.render.bake.use_pass_direct or
+                                       context.scene.render.bake.use_pass_indirect or
+                                       context.scene.render.bake.use_pass_color))
+                row.prop(eevee, "bake_%s_samples" % bake_type.lower())
+        if adaptive_capable:
+            col.prop(eevee, "use_bake_adaptive_aa")
+
+        if adaptive_capable or uses_samples:
+            box = layout.box()
+            box.label(text="Advanced")
+            box.prop(eevee, "bake_sampling_seed")
+            if uses_samples:
+                box.prop(eevee, "bake_sampling_batch")
+                sub = box.column()
+                sub.enabled = not eevee.use_bake_adaptive_sampling
+                sub.prop(eevee, "bake_sample_sequence")
 
 
 class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
@@ -1109,9 +1202,6 @@ class RENDER_PT_eevee_bake_thickness(RenderButtonsPanel, Panel):
 
         eevee = context.scene.eevee
         col = layout.column()
-        row = col.row()
-        row.active = eevee.bake_thickness_spread > 0.0
-        row.prop(eevee, "bake_thickness_samples")
         col.prop(eevee, "bake_thickness_min_distance")
         col.prop(eevee, "bake_thickness_max_distance")
         col.prop(eevee, "bake_thickness_spread")
@@ -1140,7 +1230,6 @@ class RENDER_PT_eevee_bake_curvature(RenderButtonsPanel, Panel):
         col.prop(eevee, "bake_curvature_mode")
         col.prop(eevee, "bake_curvature_radius")
         col.prop(eevee, "use_bake_curvature_relative")
-        col.prop(eevee, "bake_curvature_samples")
         col.separator()
         col.prop(eevee, "bake_curvature_intensity")
         col.prop(eevee, "bake_curvature_contrast")
@@ -1229,7 +1318,6 @@ class RENDER_PT_eevee_bake_output(RenderButtonsPanel, Panel):
         else:
             col.prop(cbk, "margin")
             col.prop(cbk, "margin_type")
-        col.prop(eevee, "bake_antialiasing")
 
 
 # TODO(falk): To rename for 5.0
@@ -1515,7 +1603,9 @@ classes = (
     RENDER_PT_eevee_performance_compositor_denoise_settings,
 
     RENDER_PT_eevee_bake,
+    RENDER_PT_eevee_bake_sampling,
     RENDER_PT_eevee_bake_influence,
+    RENDER_PT_eevee_bake_ao,
     RENDER_PT_eevee_bake_thickness,
     RENDER_PT_eevee_bake_curvature,
     RENDER_PT_eevee_bake_selected_to_active,

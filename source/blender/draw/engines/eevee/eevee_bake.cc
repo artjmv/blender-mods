@@ -90,6 +90,8 @@
 
 #include "eevee_bake.hh"
 #include "eevee_bake_curvature.hh"
+#include "eevee_bake_geometry.hh"
+#include "eevee_bake_sampling.hh"
 #include "eevee_bake_shared.hh"
 #include "eevee_bake_visibility.hh"
 #include "eevee_instance.hh"
@@ -829,7 +831,7 @@ static bool bake_material_draw(RenderEngine &engine,
    * at scale 1, but distribute lighting samples over the original destination texel. */
   const int raster_scale = extent.x / image.width;
   const int aa_axis = (projected && targets.raster_width > 0) ?
-                          clamp_i(eevee.bake_aa_samples, 1, BAKE_AA_SAMPLES_MAX) :
+                          RE_bake_aa_samples_get(RE_GetScene(engine.re)) :
                           raster_scale;
   const int aa_grid = aa_axis * aa_axis;
   const int fragment_samples = surface_channel ?
@@ -1336,9 +1338,21 @@ static void bake_capture_pass(RenderEngine &engine,
     Vector<int> indices;
     indices.reserve(valid);
     bits::foreach_1_index(BoundedBitSpan(pending), [&](int64_t i) { indices.append(int(i)); });
-    const int scale = engine.bake.is_projected ?
-                          1 :
-                          clamp_i(scene.eevee.bake_aa_samples, 1, BAKE_AA_SAMPLES_MAX);
+    const int scale = engine.bake.is_projected ? 1 : RE_bake_aa_samples_get(&scene);
+    BakeAmbientVisibilitySettings ao_settings;
+    ao_settings.output = scene.eevee.bake_ao_output;
+    ao_settings.space = scene.eevee.bake_ao_normal_space;
+    ao_settings.occlusion = scene.eevee.bake_ao_occlusion;
+    ao_settings.swizzle[0] = scene.eevee.bake_ao_swizzle[0];
+    ao_settings.swizzle[1] = scene.eevee.bake_ao_swizzle[1];
+    ao_settings.swizzle[2] = scene.eevee.bake_ao_swizzle[2];
+    ao_settings.invert = scene.eevee.use_bake_ao_invert != 0;
+    ao_settings.relative = scene.eevee.use_bake_ao_relative != 0;
+    ao_settings.smooth_normals = scene.eevee.use_bake_ao_smooth_normals != 0;
+    ao_settings.projected = engine.bake.is_projected;
+    ao_settings.min_distance = scene.eevee.bake_ao_min_distance;
+    ao_settings.max_distance = scene.eevee.fast_gi_distance;
+    ao_settings.spread = scene.eevee.bake_ao_spread;
     if (bake_surface_ao(engine.depsgraph,
                         object,
                         mesh,
@@ -1346,7 +1360,7 @@ static void bake_capture_pass(RenderEngine &engine,
                         indices,
                         scale,
                         scene.eevee.bake_ao_samples,
-                        scene.eevee.fast_gi_distance,
+                        ao_settings,
                         channels,
                         engine.bake.result + image.offset * channels))
     {
@@ -1369,7 +1383,7 @@ static void bake_capture_pass(RenderEngine &engine,
   /* Selected to Active already samples the source per texel; the UV grid there is not
    * the surface parameterization, so sub-texel positions do not apply. */
   const bool projected = engine.bake.is_projected;
-  const int aa = projected ? 1 : clamp_i(scene.eevee.bake_aa_samples, 1, BAKE_AA_SAMPLES_MAX);
+  const int aa = projected ? 1 : RE_bake_aa_samples_get(&scene);
   const bool supersample = aa > 1 && !uv_map.is_empty();
   const int aa_samples = supersample ? aa : 1;
   Array<float4> aa_sum(supersample ? pixels.size() : 0, float4(0.0f));
@@ -2126,6 +2140,16 @@ void bake_from_object(RenderEngine *engine,
 
   const bool projected = engine->bake.is_projected;
   const bool ao = shader_pass == BAKE_PASS_AO;
+  const Scene *ao_scene = RE_GetScene(engine->re);
+  if (ao && ao_scene->eevee.bake_ao_output != EEVEE_BAKE_AO_OUTPUT_AO && ao_scene->camera &&
+      ao_scene->r.bake.view_from == R_BAKE_VIEW_FROM_ACTIVE_CAMERA)
+  {
+    BKE_report(engine->reports,
+               RPT_ERROR,
+               "EEVEE bake: Bent Normals and Ambient Aperture require Above Surface view; the "
+               "active camera capture only stores scalar visibility");
+    return;
+  }
   /* Diffuse and Glossy rasterize their lighting in UV space, which is the readback pass that
    * reports progress per row. */
   const bool surface_uv = channel == BAKE_MATERIAL_DIFFUSE || channel == BAKE_MATERIAL_GLOSSY;
@@ -2193,8 +2217,21 @@ void bake_from_object(RenderEngine *engine,
   }
 
   Scene *scene = RE_GetScene(engine->re);
-  const int aa_samples = projected ? 1 :
-                                     clamp_i(scene->eevee.bake_aa_samples, 1, BAKE_AA_SAMPLES_MAX);
+  const int aa_samples = projected ? 1 : RE_bake_aa_samples_get(scene);
+
+  BakeSamplingConfig geometry_sampling;
+  {
+    const SceneEEVEE &settings = scene->eevee;
+    const int geometry_fixed =
+        thickness ?
+            (settings.bake_thickness_spread == 0.0f ? 1 : settings.bake_thickness_samples) :
+            settings.bake_curvature_samples;
+    geometry_sampling = bake_sampling_config_get(
+        settings,
+        thickness ? EEVEE_BAKE_THICKNESS : EEVEE_BAKE_CURVATURE,
+        geometry_fixed,
+        aa_samples);
+  }
 
   /* Rasterizing needs a GPU context. When the bake runs on a job thread, the render must own its
    * own context (see `bake_invoke()`), otherwise enabling a context here would try to share the
@@ -2225,6 +2262,58 @@ void bake_from_object(RenderEngine *engine,
       DRW_render_context_disable(engine->re);
     }
   });
+
+  /* Progressive adaptive sampling of the geometry probes. The fixed fragment path below stays
+   * available for comparison, for deterministic single-ray thickness and as a fallback. */
+  if (geometry_pass && geometry_sampling.adaptive &&
+      !(thickness && scene->eevee.bake_thickness_spread == 0.0f))
+  {
+    const bool measure = BLI_getenv("BLENDER_EEVEE_BAKE_STATS") != nullptr;
+    BakeSamplingStats stats;
+    BakeGeometryAdaptiveParams gp;
+    gp.object = object;
+    gp.mesh = mesh;
+    gp.target_image = image.image;
+    gp.targets = targets;
+    gp.material_to_image = targets->material_to_image;
+    gp.materials_num = targets->materials_num;
+    gp.bvh = curv_bvh;
+    gp.scene = scene;
+    gp.image = &image;
+    gp.pixels = engine->bake.pixels + image.offset;
+    gp.width = image.width;
+    gp.height = image.height;
+    gp.object_id = engine->bake.object_id;
+    gp.aa = aa_samples;
+    gp.channels_num = targets->channels_num;
+    gp.projected = projected;
+    gp.thickness = thickness;
+    gp.smooth_normals = curvature_smooth;
+    gp.adaptive_aa = geometry_sampling.adaptive_aa;
+    gp.progressive = geometry_sampling.progressive;
+    gp.sampling = &geometry_sampling;
+    gp.result = result + image.offset * targets->channels_num;
+    gp.coverage = targets->coverage;
+    gp.coverage_offset = uint32_t(image.offset);
+    gp.engine = engine;
+    gp.stats = measure ? &stats : nullptr;
+    gp.progress = [](void *user, const float value) {
+      RE_engine_update_progress(static_cast<RenderEngine *>(user), 0.25f + 0.5f * value);
+    };
+    gp.progress_user = engine;
+    const bool success = bake_geometry_adaptive_trace(gp);
+    if (success) {
+      if (measure) {
+        stats.print(thickness ? "thickness" : "curvature");
+      }
+      RE_engine_update_progress(engine, 1.0f);
+      return;
+    }
+    if (RE_engine_test_break(engine)) {
+      return;
+    }
+    /* Fall through to the fixed path when the compute pipeline is unavailable. */
+  }
 
   /* Diffuse, Glossy, Transmission and Combined evaluate their lighting directly in UV
    * space on one shared material path: direct lights through the forward light evaluator,
@@ -2278,66 +2367,47 @@ void bake_from_object(RenderEngine *engine,
       BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the geometry shader");
       return;
     }
-    CurvatureUniform curv_uni = {};
-    curv_uni.model_matrix = float4x4(object->object_to_world());
-    if (thickness) {
-      curv_uni.model_matrix.location() = float3(0.0f);
-      const float diagonal = math::length(bvh.tree[1].xyz() - bvh.tree[0].xyz());
-      const float scale = eevee.use_bake_thickness_relative ? diagonal : 1.0f;
-      const float sine = sinf(0.5f * eevee.bake_thickness_spread);
-      curv_uni.params0 = float4(image.uv_offset[0],
-                                image.uv_offset[1],
-                                float(bvh.tree.size()),
-                                sine == 0.0f ? 1.0f : float(eevee.bake_thickness_samples));
-      curv_uni.params1 = float4(eevee.bake_thickness_min_distance * scale,
-                                std::max(eevee.bake_thickness_max_distance * scale, 1e-30f),
-                                sine * sine,
-                                float(smooth_normals));
-      curv_uni.params2.x = float(eevee.use_bake_thickness_invert);
-    }
-    else {
-      const bool relative = eevee.use_bake_curvature_relative != 0;
-      const auto resolve_radius = [&](const float value) {
-        const float radius = relative ? value * bvh.max_extent : value;
-        return std::max(radius, std::max(bvh.max_extent * 1e-5f, 1e-6f));
-      };
-      const float radius = resolve_radius(eevee.bake_curvature_radius);
-      const float radius_fine = resolve_radius(eevee.bake_curvature_fine_radius);
-      const float radius_medium = resolve_radius(eevee.bake_curvature_medium_radius);
-      const float radius_large = resolve_radius(eevee.bake_curvature_large_radius);
-      const bool multiscale = eevee.use_bake_curvature_multiscale != 0;
-      curv_uni.params0 = float4(image.uv_offset[0],
-                                image.uv_offset[1],
-                                float(eevee.bake_curvature_mode),
-                                float(clamp_i(eevee.bake_curvature_samples, 1, 1024)));
-      curv_uni.params1 = float4(radius,
-                                eevee.bake_curvature_intensity,
-                                eevee.bake_curvature_contrast,
-                                eevee.bake_curvature_bias);
-      curv_uni.params2 = float4(eevee.bake_curvature_convex_intensity,
-                                eevee.bake_curvature_concave_intensity,
-                                eevee.use_bake_curvature_invert ? 1.0f : 0.0f,
-                                multiscale ? 1.0f : 0.0f);
-      curv_uni.params3 = float4(
-          radius_fine, radius_medium, radius_large, float(bvh.tree.size()));
-      curv_uni.params4 = float4(eevee.bake_curvature_fine_weight,
-                                eevee.bake_curvature_medium_weight,
-                                eevee.bake_curvature_large_weight,
-                                smooth_normals ? 1.0f : 0.0f);
-      if (BLI_getenv("BLENDER_EEVEE_BAKE_STATS")) {
+    CurvatureUniform curv_uni;
+    bake_geometry_uniform_fill(curv_uni,
+                               *scene,
+                               float4x4(object->object_to_world()),
+                               bvh,
+                               image,
+                               thickness,
+                               smooth_normals,
+                               0.0f,
+                               float(geometry_sampling.fixed_samples),
+                               1.0f,
+                               0.0f,
+                               geometry_sampling.seed,
+                               geometry_sampling.progressive,
+                               false);
+    if (BLI_getenv("BLENDER_EEVEE_BAKE_STATS")) {
+      if (thickness) {
+        printf("Bake thickness tris=%d tree=%zu smooth=%d samples=%.0f spread_sine2=%.5f "
+               "progressive=%d\n",
+               int(mesh->corner_tris().size()),
+               bvh.tree.size(),
+               int(smooth_normals),
+               curv_uni.params0.w,
+               curv_uni.params1.z,
+               int(geometry_sampling.progressive));
+      }
+      else {
         printf("Bake curvature tris=%d tree=%zu tree_kb=%.1f smooth=%d mode=%d samples=%.0f "
-               "radius=%.5f multiscale=%d keys=(%.1f,%.1f,%.1f)\n",
+               "radius=%.5f multiscale=%d keys=(%.1f,%.1f,%.1f) progressive=%d\n",
                int(mesh->corner_tris().size()),
                bvh.tree.size(),
                bvh.tree.size() * sizeof(float4) / 1024.0,
                int(smooth_normals),
-               eevee.bake_curvature_mode,
+               int(curv_uni.params0.z),
                curv_uni.params0.w,
-               radius,
-               int(multiscale),
+               curv_uni.params1.x,
+               int(curv_uni.params2.w > 0.5f),
                curv_uni.params4.x,
                curv_uni.params4.y,
-               curv_uni.params4.z);
+               curv_uni.params4.z,
+               int(geometry_sampling.progressive));
       }
     }
     ubo = GPU_uniformbuf_create_ex(

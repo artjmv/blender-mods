@@ -119,6 +119,39 @@ void blo_do_versions_504(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
     }
   }
 
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 19)) {
+    for (Scene &scene : bmain->scenes) {
+      /* Ambient Occlusion outputs default to the legacy grayscale pass with the whole
+       * exterior hemisphere, smooth normals and unlimited max distance (`fast_gi_distance`). */
+      SceneEEVEE &eevee = scene.eevee;
+      eevee.bake_ao_output = defaults.bake_ao_output;
+      eevee.bake_ao_normal_space = defaults.bake_ao_normal_space;
+      eevee.bake_ao_swizzle[0] = defaults.bake_ao_swizzle[0];
+      eevee.bake_ao_swizzle[1] = defaults.bake_ao_swizzle[1];
+      eevee.bake_ao_swizzle[2] = defaults.bake_ao_swizzle[2];
+      eevee.bake_ao_occlusion = defaults.bake_ao_occlusion;
+      eevee.bake_ao_min_distance = defaults.bake_ao_min_distance;
+      eevee.bake_ao_spread = defaults.bake_ao_spread;
+      eevee.use_bake_ao_relative = defaults.use_bake_ao_relative;
+      eevee.use_bake_ao_smooth_normals = defaults.use_bake_ao_smooth_normals;
+      eevee.use_bake_ao_invert = defaults.use_bake_ao_invert;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 18)) {
+    for (Scene &scene : bmain->scenes) {
+      /* New zero-initialized fields get the fixed-sampling defaults. Adaptive sampling stays
+       * disabled and `aa_samples` stays zero (inherit `bake_aa_samples`) so existing files
+       * keep reproducing their previous results. */
+      for (BakeSamplingSettings &sampling : scene.eevee.bake_sampling) {
+        if (sampling.min_samples == 0 && sampling.sample_batch == 0) {
+          const BakeSamplingSettings defaults{};
+          sampling = defaults;
+        }
+      }
+    }
+  }
+
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 17)) {
     for (Scene &scene : bmain->scenes) {
       /* Preserve thresholds saved by local 504.16 builds with Alpha enabled. */

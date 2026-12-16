@@ -182,6 +182,33 @@ void RE_bake_normal_world_compress(const float normal[3],
                                    float result[3],
                                    const eBakeNormalSwizzle normal_swizzle[3]);
 
+/** Normalized equivalent-cone angle (0..1) from uniform visibility moments. Returns 0 when
+ * there is no visible weight. The result is `theta / (pi / 2)` for
+ * `theta = acos(2 * R - 1)` with `R = |direction_sum| / visible_weight`. */
+float RE_bake_ambient_aperture(const float direction_sum[3], float visible_weight);
+
+/** Convert world-space direction vectors to tangent space and encode them in place into
+ * `RGB = dir * 0.5 + 0.5` with the requested swizzle. `directions` holds four floats per
+ * entry (XYZ used) and `encoded` writes three floats per entry. `pixel_indices` maps each
+ * entry to its #BakePixel (nullptr means entry `i` uses pixel `i`). Tangent generation matches
+ * the Normal pass; world directions use the inverse object transform, not the inverse
+ * transpose used for normals. */
+void RE_bake_direction_to_tangent(const BakePixel pixel_array[],
+                                  const int pixel_indices[],
+                                  size_t count,
+                                  const float *directions,
+                                  float *encoded,
+                                  Mesh *mesh,
+                                  const eBakeNormalSwizzle normal_swizzle[3],
+                                  const float mat[4][4]);
+
 void RE_bake_ibuf_clear(struct Image *image, bool is_tangent);
+
+/**
+ * Anti-aliasing factor per axis used by the baker for the active bake pass. The per-pass
+ * sampling settings override `SceneEEVEE::bake_aa_samples` when set, otherwise the legacy
+ * value applies so existing scenes reproduce their previous results.
+ */
+int RE_bake_aa_samples_get(const Scene *scene);
 
 }  // namespace blender

@@ -24,6 +24,9 @@
 #include "BLI_array.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_geom_c.hh"
+#include "BLI_math_matrix_c.hh"
+#include "BLI_math_vector.hh"
+#include "BLI_math_vector_c.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_time.hh"
 #include "BLI_string_ref.hh"
@@ -57,6 +60,7 @@
 #include "DEG_depsgraph_build.hh"
 #include "DEG_depsgraph_query.hh"
 
+#include "RE_bake.h"
 #include "RE_engine.h"
 #include "RE_pipeline.h"
 
@@ -1382,11 +1386,63 @@ static bool bake_targets_init(const BakeAPIRender *bkr,
   }
 
   targets->uv_layer = bkr->uv_layer;
-  targets->is_noncolor = is_noncolor_pass(bkr->pass_type);
+  const bool ao_packed_output =
+      bkr->pass_type == SCE_PASS_AO && STREQ(bkr->scene->r.engine, RE_engine_id_BLENDER_EEVEE) &&
+      bkr->scene->eevee.bake_ao_output != EEVEE_BAKE_AO_OUTPUT_AO;
+  /* Vector visibility outputs carry linear data in every channel (including AO in alpha) and
+   * must not be color managed; the legacy AO output keeps its previous treatment. */
+  targets->is_noncolor = is_noncolor_pass(bkr->pass_type) || ao_packed_output;
   targets->channels_num = RE_pass_depth(bkr->pass_type);
   targets->result = MEM_new_array_zeroed<float>(targets->channels_num * targets->pixels_num,
                                                 "bake return pixels");
 
+  return true;
+}
+
+/** Bent Normals + AO stores occlusion in alpha. Refuse RGB destinations instead of silently
+ * dropping it and keep packed images from treating alpha as coverage. */
+static bool bake_ao_alpha_check(const BakeAPIRender *bkr,
+                                BakeTargets *targets,
+                                ReportList *reports)
+{
+  if (bkr->pass_type != SCE_PASS_AO || !STREQ(bkr->scene->r.engine, RE_engine_id_BLENDER_EEVEE)) {
+    return true;
+  }
+  if (bkr->scene->eevee.bake_ao_output != EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS_AO ||
+      bkr->target != R_BAKE_TARGET_IMAGE_TEXTURES)
+  {
+    return true;
+  }
+  if (bkr->save_mode == R_BAKE_SAVE_EXTERNAL) {
+    if (bkr->scene->r.bake.im_format.color_mode != ImColorMode::RGBA) {
+      BKE_report(reports,
+                 RPT_ERROR,
+                 "Bent Normals + AO needs an RGBA image format so the AO alpha channel is kept; "
+                 "select RGBA in the Output format");
+      return false;
+    }
+    return true;
+  }
+  for (const BakeImage &bk_image : targets->images) {
+    Image *image = bk_image.image;
+    ImageUser iuser;
+    BKE_imageuser_default(&iuser);
+    iuser.tile = bk_image.tile_number;
+    void *lock;
+    ImBuf *ibuf = BKE_image_acquire_ibuf(image, &iuser, &lock);
+    const bool has_alpha = ibuf && ibuf->can_contain_alpha();
+    BKE_image_release_ibuf(image, ibuf, lock);
+    if (!has_alpha) {
+      BKE_reportf(reports,
+                  RPT_ERROR,
+                  "Bent Normals + AO stores Ambient Occlusion in alpha; enable the Alpha channel "
+                  "in image \"%s\" or bake to an RGBA image",
+                  image->id.name + 2);
+      return false;
+    }
+    /* Alpha is packed occlusion data: do not composite, premultiply or unpremultiply RGB. */
+    image->alpha_mode = IMA_ALPHA_CHANNEL_PACKED;
+  }
   return true;
 }
 
@@ -1452,7 +1508,16 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
   const bool alpha = bkr->pass_type == SCE_PASS_ALPHA;
   const auto source = bkr->scene->eevee.bake_alpha_source;
   const bool geometry_mask = alpha && source == EEVEE_ALPHA_GEOMETRY;
-  const int aa = std::clamp(int(bkr->scene->eevee.bake_aa_samples), 1, 8);
+  const bool ao_pass = bkr->pass_type == SCE_PASS_AO &&
+                       STREQ(bkr->scene->r.engine, RE_engine_id_BLENDER_EEVEE);
+  const int ao_output = ao_pass ? bkr->scene->eevee.bake_ao_output : EEVEE_BAKE_AO_OUTPUT_AO;
+  const bool ao_vector = ao_pass && ao_output != EEVEE_BAKE_AO_OUTPUT_AO;
+  const bool ao_invert = ao_pass && bkr->scene->eevee.use_bake_ao_invert != 0;
+  const eBakeNormalSwizzle ao_swizzle[3] = {
+      eBakeNormalSwizzle(bkr->scene->eevee.bake_ao_swizzle[0]),
+      eBakeNormalSwizzle(bkr->scene->eevee.bake_ao_swizzle[1]),
+      eBakeNormalSwizzle(bkr->scene->eevee.bake_ao_swizzle[2])};
+  const int aa = RE_bake_aa_samples_get(bkr->scene);
   const int side = 512 / aa;
   int64_t completed = 0;
   const int channels = targets.channels_num;
@@ -1481,6 +1546,12 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
         Array<BakePixel> dst(count), hits(count);
         Array<float> samples(count * channels, 0.0f);
         window.result = samples.data();
+        const int texels_x = tile.width / aa;
+        const int texels_y = tile.height / aa;
+        const int texels_num = texels_x * texels_y;
+        Array<float4> ao_dirs(ao_vector ? texels_num : 0, float4(0.0f));
+        Array<int> ao_pixel(ao_vector ? texels_num : 0, -1);
+        Array<int> ao_out(ao_vector ? texels_num : 0, -1);
         tile_count++;
         const double time_populate_start = BLI_time_now_seconds();
         RE_bake_pixels_populate(
@@ -1581,6 +1652,7 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
         for (int j = 0; j < tile.height; j += aa) {
           for (int i = 0; i < tile.width; i += aa) {
             const size_t out = image.offset + (y + j / aa) * image.width + x + i / aa;
+            const int texel_index = (j / aa) * texels_x + i / aa;
             /* Except for Alpha coverage, resolve over the valid spatial samples only. Subpixels outside the UV
              * island or whose projection ray missed the source are not samples at all;
              * including them as black darkened every partially covered texel and the
@@ -1588,6 +1660,73 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
              * result is black (or transparent) still contributes its own value. */
             int hit_count = 0;
             mask[out] = 0;
+            if (ao_vector && ao_output == EEVEE_BAKE_AO_OUTPUT_AMBIENT_APERTURE) {
+              float4 moment(0.0f);
+              float weight = 0.0f;
+              for (int v = 0; v < aa; v++) {
+                for (int u = 0; u < aa; u++) {
+                  const int k = (j + v) * tile.width + i + u;
+                  if (hits[k].primitive_id < 0) {
+                    continue;
+                  }
+                  hit_count++;
+                  mask[out] = FILTER_MASK_USED;
+                  const float *sample = samples.data() + k * channels;
+                  moment += float4(sample[0], sample[1], sample[2], 0.0f);
+                  weight += sample[3];
+                }
+              }
+              if (hit_count != 0) {
+                float v = RE_bake_ambient_aperture(&moment.x, weight);
+                v = ao_invert ? 1.0f - v : v;
+                float *pixel = targets.result + out * channels;
+                pixel[0] = pixel[1] = pixel[2] = v;
+                if (channels > 3) {
+                  pixel[3] = 1.0f;
+                }
+              }
+              continue;
+            }
+            if (ao_vector) {
+              /* Bent Normal: sample RGB holds the world direction, alpha the subsample AO. */
+              float3 direction_sum(0.0f);
+              float3 fallback_sum(0.0f);
+              float weight = 0.0f;
+              int first_k = -1;
+              for (int v = 0; v < aa; v++) {
+                for (int u = 0; u < aa; u++) {
+                  const int k = (j + v) * tile.width + i + u;
+                  if (hits[k].primitive_id < 0) {
+                    continue;
+                  }
+                  hit_count++;
+                  if (first_k < 0) {
+                    first_k = k;
+                  }
+                  mask[out] = FILTER_MASK_USED;
+                  const float *sample = samples.data() + k * channels;
+                  const float3 dir(sample[0], sample[1], sample[2]);
+                  const float w = std::clamp(sample[3], 0.0f, 1.0f);
+                  direction_sum += dir * w;
+                  fallback_sum += dir;
+                  weight += w;
+                }
+              }
+              if (hit_count != 0) {
+                float3 dir = direction_sum;
+                if (!(math::length_squared(dir) > 1e-20f)) {
+                  dir = fallback_sum;
+                }
+                if (!(math::length_squared(dir) > 1e-20f)) {
+                  dir = float3(0.0f, 0.0f, 1.0f);
+                }
+                dir = math::normalize(dir);
+                ao_dirs[texel_index] = float4(dir, weight / float(hit_count));
+                ao_pixel[texel_index] = first_k;
+                ao_out[texel_index] = int(out);
+              }
+              continue;
+            }
             for (int v = 0; v < aa; v++) {
               for (int u = 0; u < aa; u++) {
                 const int k = (j + v) * tile.width + i + u;
@@ -1617,6 +1756,49 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
                 RE_bake_normal_world_compress(normal, encoded, bkr->normal_swizzle);
                 copy_v3_v3(dst, encoded);
               }
+            }
+          }
+        }
+        if (ao_vector && ao_output != EEVEE_BAKE_AO_OUTPUT_AMBIENT_APERTURE) {
+          const int ao_space = bkr->scene->eevee.bake_ao_normal_space;
+          Array<int> tangent_pixels(ao_space == EEVEE_BAKE_AO_SPACE_TANGENT ? texels_num : 0);
+          Array<float> tangent_encoded(ao_space == EEVEE_BAKE_AO_SPACE_TANGENT ? texels_num * 3 : 0);
+          if (ao_space == EEVEE_BAKE_AO_SPACE_TANGENT) {
+            for (const int t : IndexRange(texels_num)) {
+              tangent_pixels[t] = ao_out[t] >= 0 ? ao_pixel[t] : 0;
+            }
+            RE_bake_direction_to_tangent(dst.data(),
+                                         tangent_pixels.data(),
+                                         size_t(texels_num),
+                                         reinterpret_cast<const float *>(ao_dirs.data()),
+                                         tangent_encoded.data(),
+                                         mesh,
+                                         ao_swizzle,
+                                         low->object_to_world().ptr());
+          }
+          float imat[4][4];
+          invert_m4_m4(imat, low->object_to_world().ptr());
+          for (const int t : IndexRange(texels_num)) {
+            if (ao_out[t] < 0) {
+              continue;
+            }
+            float *pixel = targets.result + size_t(ao_out[t]) * channels;
+            if (ao_space == EEVEE_BAKE_AO_SPACE_TANGENT) {
+              copy_v3_v3(pixel, &tangent_encoded[3 * t]);
+            }
+            else {
+              float dir[3] = {ao_dirs[t].x, ao_dirs[t].y, ao_dirs[t].z};
+              if (ao_space == EEVEE_BAKE_AO_SPACE_OBJECT) {
+                mul_mat3_m4_v3(imat, dir);
+              }
+              normalize_v3(dir);
+              float encoded[3];
+              RE_bake_normal_world_compress(dir, encoded, ao_swizzle);
+              copy_v3_v3(pixel, encoded);
+            }
+            if (channels > 3) {
+              const float ao = ao_invert ? 1.0f - ao_dirs[t].w : ao_dirs[t].w;
+              pixel[3] = ao_output == EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS_AO ? ao : 1.0f;
             }
           }
         }
@@ -1771,6 +1953,9 @@ static bool bake(const BakeAPIRender *bkr,
 
   /* Initialize bake targets. */
   if (!bake_targets_init(bkr, &targets, ob_low, ob_low_eval, reports)) {
+    goto cleanup;
+  }
+  if (!bake_ao_alpha_check(bkr, &targets, reports)) {
     goto cleanup;
   }
 

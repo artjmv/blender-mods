@@ -82,6 +82,9 @@ static constexpr int BAKE_SHADOW_LAYERS = BAKE_SCENE_LAYERS + 3;
  * receiver, so texels hidden behind another object would otherwise read as fully open. */
 static constexpr int BAKE_VISIBILITY_LAYER = BAKE_SHADOW_LAYERS;
 
+/** Receivers per adaptive geometry chunk, bounded so state stays in a small SSBO. */
+static constexpr int BAKE_GEOMETRY_CHUNK = 1 << 18;
+
 /** Cosine-weighted hemisphere samples for the geometric ambient visibility. */
 static constexpr int BAKE_AMBIENT_SAMPLES = 16;
 
@@ -103,6 +106,10 @@ static constexpr int BAKE_CURVATURE_COMBINED = 0;
 static constexpr int BAKE_CURVATURE_CONVEX = 1;
 static constexpr int BAKE_CURVATURE_CONCAVE = 2;
 
+/* Per-receiver convergence flags of the adaptive geometry sampling. */
+#define BAKE_GEOMETRY_CONVERGED (1 << 0)
+#define BAKE_GEOMETRY_SCALE_CONVERGED(s) (1 << (1 + (s)))
+
 /* Curvature pass parameters. All fields are float4 so the layout is identical in C++ and BSL. */
 struct CurvatureUniform {
   /** Object to world matrix, used to rasterize the mesh into the bake UVs. */
@@ -117,6 +124,11 @@ struct CurvatureUniform {
   float4 params3;
   /** x, y, z: fine, medium and large weights. w: reference world radius for normalization. */
   float4 params4;
+  /** Adaptive geometry sampling. x: batch start sample, y: batch size,
+   * z: minimum samples, w: progressive sequence flag. */
+  float4 params5;
+  /** x: noise threshold, y: bit-cast seed, z: adaptive enabled, w: unused. */
+  float4 params6;
 };
 
 #ifndef GPU_SHADER

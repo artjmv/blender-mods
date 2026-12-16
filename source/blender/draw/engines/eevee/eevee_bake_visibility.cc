@@ -9,7 +9,9 @@
 #include "eevee_bake_visibility.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
+#include <optional>
 
 #include "BLI_array.hh"
 #include "BLI_bounds.hh"
@@ -39,6 +41,8 @@
 
 #include "BLI_threads.hh"
 #include "BLI_time.hh"
+#include "DNA_scene_types.h"
+
 #include "DRW_engine.hh"
 #include "RE_bake.h"
 #include "RE_engine.h"
@@ -55,7 +59,8 @@ struct BakeTriangle {
 
 static Vector<BakeTriangle> bake_scene_triangles(Depsgraph *depsgraph,
                                                  const int hide_flag,
-                                                 const Bounds<float3> *region = nullptr)
+                                                 const Bounds<float3> *region = nullptr,
+                                                 const Object *only_object = nullptr)
 {
   Vector<BakeTriangle> triangles;
   DEGObjectIterSettings settings = {};
@@ -63,6 +68,9 @@ static Vector<BakeTriangle> bake_scene_triangles(Depsgraph *depsgraph,
   settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS;
   DEG_OBJECT_ITER_BEGIN (&settings, ob) {
     if (ob->type != OB_MESH || (ob->visibility_flag & hide_flag)) {
+      continue;
+    }
+    if (only_object && ob != only_object) {
       continue;
     }
     const Mesh *mesh = BKE_object_get_evaluated_mesh(ob);
@@ -132,9 +140,10 @@ static void bake_visibility_pack(MutableSpan<BakeTriangle> triangles, Vector<flo
 static bool bake_scene_bvh_pack(Depsgraph *depsgraph,
                                 const int hide_flag,
                                 const Bounds<float3> *region,
+                                const Object *only_object,
                                 Vector<float4> &tree)
 {
-  Vector<BakeTriangle> triangles = bake_scene_triangles(depsgraph, hide_flag, region);
+  Vector<BakeTriangle> triangles = bake_scene_triangles(depsgraph, hide_flag, region, only_object);
   if (triangles.is_empty() ||
       size_t(triangles.size()) * 5 * sizeof(float4) > GPU_max_storage_buffer_size())
   {
@@ -150,25 +159,31 @@ template<typename Prepare, typename Resolve>
 static bool bake_visibility_trace(Depsgraph *depsgraph,
                                   const int hide_flag,
                                   const Bounds<float3> *region,
+                                  const Object *only_object,
                                   const int64_t length,
                                   const int samples,
                                   const float radius,
+                                  const float min_distance,
+                                  const float spread_cos,
+                                  const int mode,
                                   RenderEngine *render,
                                   Prepare prepare,
                                   Resolve resolve)
 {
   Vector<float4> tree;
-  if (!bake_scene_bvh_pack(depsgraph, hide_flag, region, tree)) {
+  if (!bake_scene_bvh_pack(depsgraph, hide_flag, region, only_object, tree)) {
     return false;
   }
   gpu::Shader *shader = GPU_shader_create_from_info_name("eevee_bake_visibility");
   if (!shader) {
     return false;
   }
+  /* Modes with a directional moment write two float4 per request. */
+  const int output_stride = mode == 0 ? 1 : 2;
   /* Bound both the working set and the time spent in any one compute dispatch. */
   const int capacity = std::min<int64_t>(length, std::clamp((1 << 23) / samples, 64, 1 << 18));
   Array<float4> hits(2 * capacity);
-  Array<float4> output(capacity);
+  Array<float4> output(int64_t(capacity) * output_stride);
   gpu::StorageBuf *nodes = GPU_storagebuf_create_ex(
       tree.size() * sizeof(float4), tree.data(), GPU_USAGE_STATIC, "Bake visibility tree");
   gpu::StorageBuf *input = GPU_storagebuf_create_ex(
@@ -182,6 +197,9 @@ static bool bake_visibility_trace(Depsgraph *depsgraph,
   GPU_shader_uniform_1i(shader, "visibility_size", tree.size());
   GPU_shader_uniform_1i(shader, "visibility_samples", samples);
   GPU_shader_uniform_1f(shader, "visibility_radius", radius);
+  GPU_shader_uniform_1f(shader, "visibility_min_distance", min_distance);
+  GPU_shader_uniform_1f(shader, "visibility_spread_cos", spread_cos);
+  GPU_shader_uniform_1i(shader, "visibility_mode", mode);
   const bool interactive = render && !BLI_thread_is_main();
   double last_yield = BLI_time_now_seconds();
   for (int64_t base = 0; base < length; base += capacity) {
@@ -206,7 +224,9 @@ static bool bake_visibility_trace(Depsgraph *depsgraph,
     GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
     GPU_storagebuf_read(values, output.data());
     for (const int i : IndexRange(count)) {
-      resolve(base + i, output[i]);
+      const int64_t out = int64_t(i) * output_stride;
+      resolve(base + i, output[out],
+              output_stride > 1 ? output[out + 1] : float4(0.0f, 0.0f, 0.0f, 0.0f));
     }
     if (render) {
       if (interactive && BLI_time_now_seconds() - last_yield >= 0.1) {
@@ -245,13 +265,17 @@ static bool bake_shadow_visibility_gpu(Depsgraph *depsgraph,
     origin = float4(positions[i] + normals[i] * bias, angle);
     normal = float4(normals[i], noise::hash_to_float(indices[i], 1u));
   };
-  const auto resolve = [&](int i, float4 value) { result[indices[i]] = value; };
+  const auto resolve = [&](int i, float4 value, float4 /*extra*/) { result[indices[i]] = value; };
   return bake_visibility_trace(depsgraph,
                                OB_HIDE_PROBE_VOLUME,
                                &region,
+                               nullptr,
                                positions.size(),
                                samples,
                                radius,
+                               0.0f,
+                               0.0f,
+                               0,
                                render,
                                prepare,
                                resolve);
@@ -362,6 +386,16 @@ Vector<float4> bake_exit_tree(const Object &object, const Mesh &mesh)
   return tree;
 }
 
+/** Normalize a moment, returning \a fallback when it carries no direction. */
+static float3 safe_direction(const float3 &moment, const float3 &fallback)
+{
+  const float length = math::length(moment);
+  if (!(length > 1e-20f)) {
+    return fallback;
+  }
+  return moment / length;
+}
+
 bool bake_surface_ao(Depsgraph *depsgraph,
                      const Object &object,
                      const Mesh &mesh,
@@ -369,10 +403,13 @@ bool bake_surface_ao(Depsgraph *depsgraph,
                      Span<int> indices,
                      const int aa,
                      const int samples,
-                     const float distance,
+                     const BakeAmbientVisibilitySettings &settings,
                      const int channels,
                      float *result)
 {
+  if (indices.is_empty()) {
+    return true;
+  }
   const Span<int3> tris = mesh.corner_tris();
   const Span<int> corners = mesh.corner_verts();
   const Span<float3> vertices = mesh.vert_positions();
@@ -380,12 +417,36 @@ bool bake_surface_ao(Depsgraph *depsgraph,
   const float3x3 normal_matrix = math::transpose(float3x3(object.world_to_object()));
   const int grid = aa * aa;
   const int rays = std::max(1, (samples - 1) / grid + 1);
+
+  /* Distances are expressed in world units or in fractions of the largest extent of the baked
+   * object's bounding box, matching Curvature and Thickness. */
+  float extent = 1.0f;
+  if (settings.relative) {
+    const std::optional<Bounds<float3>> bounds = mesh.bounds_min_max();
+    if (bounds.has_value()) {
+      extent = math::reduce_max(bounds->max - bounds->min);
+    }
+    if (!(extent > 0.0f)) {
+      extent = 1.0f;
+    }
+  }
+  const float max_distance = std::max(settings.max_distance, 0.0f) * extent;
+  const float min_distance = std::clamp(settings.min_distance * extent, 0.0f, FLT_MAX);
+  const float radius = max_distance > 0.0f ? max_distance : FLT_MAX;
+  const float spread = std::clamp(settings.spread, 0.01f, float(M_PI));
+  const float spread_cos = cosf(0.5f * spread);
+
+  const int output = settings.output;
+  const int kernel_mode = output == EEVEE_BAKE_AO_OUTPUT_AO ? 0 :
+                          output == EEVEE_BAKE_AO_OUTPUT_AMBIENT_APERTURE ? 2 : 1;
+  const int output_stride = kernel_mode == 0 ? 1 : 2;
+
   const auto prepare = [&](int64_t j, float4 &origin, float4 &normal) {
     const int index = indices[j / grid];
     const BakePixel &pixel = pixels[index];
     const int3 tri = tris[pixel.primitive_id];
     float2 uv = pixel.uv;
-    const int sub = j % grid;
+    const int sub = int(j % grid);
     if (grid > 1) {
       /* Derivatives belong to the actual bake UV layer. Keep boundary rays on the
        * original triangle rather than extrapolating across seams. */
@@ -398,42 +459,196 @@ bool bake_surface_ao(Depsgraph *depsgraph,
         uv = candidate;
       }
     }
-    const float3 a = vertices[corners[tri.x]];
-    const float3 b = vertices[corners[tri.y]];
-    const float3 c = vertices[corners[tri.z]];
+    const int c0 = tri.x, c1 = tri.y, c2 = tri.z;
+    const float3 a = vertices[corners[c0]];
+    const float3 b = vertices[corners[c1]];
+    const float3 c = vertices[corners[c2]];
     const float3 p = math::transform_point(
         object.object_to_world(), a * uv.x + b * uv.y + c * (1.0f - uv.x - uv.y));
     const float3 ng = math::normalize(normal_matrix * math::cross(b - a, c - a));
-    float3 n = math::normalize(normal_matrix * (normals[tri.x] * uv.x + normals[tri.y] * uv.y +
-                                               normals[tri.z] * (1.0f - uv.x - uv.y)));
-    if (math::is_zero(n)) {
-      n = ng;
+    float3 n = ng;
+    if (settings.smooth_normals) {
+      n = math::normalize(normal_matrix * (normals[c0] * uv.x + normals[c1] * uv.y +
+                                           normals[c2] * (1.0f - uv.x - uv.y)));
+      if (math::is_zero(n)) {
+        n = ng;
+      }
     }
     const float bias = std::max(1e-6f, math::reduce_max(math::abs(p)) * 4.0f * FLT_EPSILON);
     const uint seed = uint(index) * uint(grid) + uint(sub);
     origin = float4(p + ng * bias, noise::hash_to_float(seed, 0u) * float(2.0 * M_PI));
     normal = float4(n, noise::hash_to_float(seed, 1u));
   };
-  /* Results arrive in UV order even when a sub-pixel grid crosses a batch boundary. */
-  float sum = 0.0f;
-  const auto resolve = [&](int64_t j, float4 value) {
-    sum += value.x;
-    if ((j + 1) % grid == 0) {
-      const float v = sum / grid;
-      const float4 color(v, v, v, 1.0f);
-      std::copy_n(&color.x, std::min(channels, 4), result + int64_t(indices[j / grid]) * channels);
-      sum = 0.0f;
+
+  /* Accumulate per texel; results arrive in UV order even when a sub-pixel grid crosses a
+   * batch boundary. Only the moments required by the selected output are kept. */
+  const int64_t texels = int64_t(indices.size());
+  Vector<float4> moment_sum(texels, float4(0.0f, 0.0f, 0.0f, 0.0f));
+  Vector<float4> reference_sum(texels, float4(0.0f, 0.0f, 0.0f, 0.0f));
+  Vector<float> visibility_sum(texels, 0.0f);
+  const auto resolve = [&](int64_t j, const float4 &value, const float4 &extra) {
+    const int64_t t = j / grid;
+    if (kernel_mode == 0) {
+      visibility_sum[t] += value.x;
+    }
+    else if (kernel_mode == 2) {
+      moment_sum[t] += float4(value.x, value.y, value.z, 0.0f);
+      visibility_sum[t] += value.w;
+    }
+    else {
+      moment_sum[t] += float4(value.x, value.y, value.z, 0.0f);
+      visibility_sum[t] += value.w;
+      reference_sum[t] += float4(extra.x, extra.y, extra.z, 0.0f);
     }
   };
-  return bake_visibility_trace(depsgraph,
-                               OB_HIDE_CAMERA,
-                               nullptr,
-                               indices.size() * grid,
-                               rays,
-                               distance > 0.0f ? distance : FLT_MAX,
-                               nullptr,
-                               prepare,
-                               resolve);
+
+  if (!bake_visibility_trace(depsgraph,
+                             OB_HIDE_CAMERA,
+                             nullptr,
+                             settings.occlusion == EEVEE_BAKE_AO_OCCLUSION_OBJECT ? &object :
+                                                                                    nullptr,
+                             texels * grid,
+                             rays,
+                             radius,
+                             min_distance,
+                             spread_cos,
+                             kernel_mode,
+                             nullptr,
+                             prepare,
+                             resolve))
+  {
+    return false;
+  }
+
+  const eBakeNormalSwizzle swizzle[3] = {eBakeNormalSwizzle(settings.swizzle[0]),
+                                         eBakeNormalSwizzle(settings.swizzle[1]),
+                                         eBakeNormalSwizzle(settings.swizzle[2])};
+  const float inv_grid = 1.0f / float(grid);
+
+  const auto encode_direction = [&](const float3 &world_dir, float encoded[3]) {
+    if (settings.space == EEVEE_BAKE_AO_SPACE_WORLD) {
+      const float dir[3] = {world_dir.x, world_dir.y, world_dir.z};
+      RE_bake_normal_world_compress(dir, encoded, swizzle);
+    }
+    else {
+      const float3x3 world_to_object(object.world_to_object());
+      const float3 local = math::normalize(math::transform_direction(world_to_object, world_dir));
+      const float dir[3] = {local.x, local.y, local.z};
+      RE_bake_normal_world_compress(dir, encoded, swizzle);
+    }
+  };
+
+  if (settings.projected) {
+    /* Selected to Active: the destination resolve owns anti-aliasing, projection coverage and
+     * the low-poly tangent basis. Emit one raw world-space sample per window pixel. */
+    for (const int64_t t : IndexRange(texels)) {
+      float *dst = result + int64_t(indices[t]) * channels;
+      if (output == EEVEE_BAKE_AO_OUTPUT_AO) {
+        float v = visibility_sum[t] * inv_grid;
+        v = settings.invert ? 1.0f - v : v;
+        dst[0] = dst[1] = dst[2] = v;
+        if (channels > 3) {
+          dst[3] = 1.0f;
+        }
+      }
+      else if (output == EEVEE_BAKE_AO_OUTPUT_AMBIENT_APERTURE) {
+        /* Raw uniform visibility moments: the destination resolve combines the AA sub-pixels
+         * before applying the non-linear angle conversion. */
+        dst[0] = moment_sum[t].x;
+        dst[1] = moment_sum[t].y;
+        dst[2] = moment_sum[t].z;
+        if (channels > 3) {
+          dst[3] = visibility_sum[t];
+        }
+      }
+      else {
+        const float3 moment = float3(moment_sum[t].x, moment_sum[t].y, moment_sum[t].z);
+        float3 dir = safe_direction(moment, float3(0.0f));
+        if (math::is_zero(dir)) {
+          dir = safe_direction(
+              float3(reference_sum[t].x, reference_sum[t].y, reference_sum[t].z),
+              float3(0.0f, 0.0f, 1.0f));
+        }
+        dst[0] = dir.x;
+        dst[1] = dir.y;
+        dst[2] = dir.z;
+        if (channels > 3) {
+          dst[3] = visibility_sum[t] * inv_grid;
+        }
+      }
+    }
+    return true;
+  }
+
+  /* Direct UV bake: resolve the AA sub-pixels in world space and encode once per texel. */
+  Vector<float4> world_dirs(texels, float4(0.0f, 0.0f, 0.0f, 0.0f));
+  if (output == EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS ||
+      output == EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS_AO)
+  {
+    for (const int64_t t : IndexRange(texels)) {
+      const float3 moment = float3(moment_sum[t].x, moment_sum[t].y, moment_sum[t].z);
+      float3 dir = safe_direction(moment, float3(0.0f));
+      if (math::is_zero(dir)) {
+        dir = safe_direction(float3(reference_sum[t].x, reference_sum[t].y, reference_sum[t].z),
+                             float3(0.0f, 0.0f, 1.0f));
+      }
+      world_dirs[t] = float4(dir, visibility_sum[t] * inv_grid);
+    }
+  }
+
+  const bool tangent_space = (output == EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS ||
+                              output == EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS_AO) &&
+                             settings.space == EEVEE_BAKE_AO_SPACE_TANGENT;
+  Vector<float> tangent_encoded(tangent_space ? texels * 3 : 0);
+  if (tangent_space) {
+    RE_bake_direction_to_tangent(pixels.data(),
+                                 indices.data(),
+                                 size_t(texels),
+                                 reinterpret_cast<const float *>(world_dirs.data()),
+                                 tangent_encoded.data(),
+                                 const_cast<Mesh *>(&mesh),
+                                 swizzle,
+                                 reinterpret_cast<const float(*)[4]>(object.object_to_world().ptr()));
+  }
+
+  for (const int64_t t : IndexRange(texels)) {
+    float *dst = result + int64_t(indices[t]) * channels;
+    if (output == EEVEE_BAKE_AO_OUTPUT_AO) {
+      float v = visibility_sum[t] * inv_grid;
+      v = settings.invert ? 1.0f - v : v;
+      dst[0] = dst[1] = dst[2] = v;
+      if (channels > 3) {
+        dst[3] = 1.0f;
+      }
+    }
+    else if (output == EEVEE_BAKE_AO_OUTPUT_AMBIENT_APERTURE) {
+      float v = RE_bake_ambient_aperture(&moment_sum[t].x, visibility_sum[t]);
+      v = settings.invert ? 1.0f - v : v;
+      dst[0] = dst[1] = dst[2] = v;
+      if (channels > 3) {
+        dst[3] = 1.0f;
+      }
+    }
+    else {
+      const float ao = settings.invert ? 1.0f - world_dirs[t].w : world_dirs[t].w;
+      if (tangent_space) {
+        dst[0] = tangent_encoded[3 * t];
+        dst[1] = tangent_encoded[3 * t + 1];
+        dst[2] = tangent_encoded[3 * t + 2];
+      }
+      else {
+        float encoded[3];
+        encode_direction(float3(world_dirs[t].x, world_dirs[t].y, world_dirs[t].z), encoded);
+        dst[0] = encoded[0];
+        dst[1] = encoded[1];
+        dst[2] = encoded[2];
+      }
+      if (channels > 3) {
+        dst[3] = output == EEVEE_BAKE_AO_OUTPUT_BENT_NORMALS_AO ? ao : 1.0f;
+      }
+    }
+  }
+  return true;
 }
 
 void bake_contact_coverage(Instance &inst,
@@ -786,7 +1001,7 @@ void bake_gather_irradiance(Depsgraph *depsgraph,
 
 bool bake_scene_bvh_build(Depsgraph *depsgraph, Vector<float4> &tree)
 {
-  return bake_scene_bvh_pack(depsgraph, OB_HIDE_PROBE_VOLUME, nullptr, tree);
+  return bake_scene_bvh_pack(depsgraph, OB_HIDE_PROBE_VOLUME, nullptr, nullptr, tree);
 }
 
 void bake_radiance_cache_build(const Span<Surfel> surfels,

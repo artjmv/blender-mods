@@ -66,7 +66,31 @@ struct BakeIndirectOptions {
   }
 };
 
-/** Trace Above Surface AO from UV hits. Return false to use deferred capture instead. */
+/** Settings of one Ambient Occlusion bake request, shared by every output mode. */
+struct BakeAmbientVisibilitySettings {
+  /** Output selector (#eEEVEEBakeAOOutput). */
+  int output = 0;
+  /** Space of the Bent Normal outputs (#eEEVEEBakeAOSpace). */
+  int space = 0;
+  /** Occluder selection (#eEEVEEBakeAOOcclusion). */
+  int occlusion = 0;
+  /** Channel swizzle as #eBakeNormalSwizzle values. */
+  int swizzle[3] = {0, 1, 2};
+  bool invert = false;
+  bool relative = false;
+  bool smooth_normals = true;
+  /** Selected to Active: return raw world-space subsample values for the destination resolve. */
+  bool projected = false;
+  /** World units, or fractions of the object's largest bounding box extent if relative. */
+  float min_distance = 0.0f;
+  /** Zero means unlimited, matching the legacy `fast_gi_distance` convention. */
+  float max_distance = 0.0f;
+  /** Full sampling cone aperture in radians. Pi is the whole exterior hemisphere. */
+  float spread = 3.14159265358979323846f;
+};
+
+/** Trace the shared hemisphere visibility from UV hits and resolve the requested output.
+ * Return false when the BVH or GPU trace is unavailable. */
 bool bake_surface_ao(Depsgraph *depsgraph,
                      const Object &object,
                      const Mesh &mesh,
@@ -74,7 +98,7 @@ bool bake_surface_ao(Depsgraph *depsgraph,
                      Span<int> indices,
                      int aa,
                      int samples,
-                     float distance,
+                     const BakeAmbientVisibilitySettings &settings,
                      int channels,
                      float *result);
 

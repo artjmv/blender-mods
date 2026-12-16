@@ -49,7 +49,9 @@
  * For a complete implementation example look at the Cycles Bake commit.
  */
 
+#include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstring>
 
 #include "BLI_string_ref.hh"
@@ -60,6 +62,8 @@
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_task.hh"
+
+#include "DNA_scene_types.h"
 
 #include "BKE_attribute.hh"
 #include "BKE_bvhutils.hh"
@@ -1070,6 +1074,99 @@ void RE_bake_normal_world_to_tangent(const BakePixel pixel_array[],
   }
 }
 
+float RE_bake_ambient_aperture(const float direction_sum[3], const float visible_weight)
+{
+  if (!(visible_weight > 1e-12f)) {
+    return 0.0f;
+  }
+  float R = len_v3(direction_sum) / visible_weight;
+  R = R < 0.0f ? 0.0f : (R > 1.0f ? 1.0f : R);
+  const float cosine = std::min(std::max(2.0f * R - 1.0f, -1.0f), 1.0f);
+  const float theta = acosf(cosine);
+  return std::min(std::max(theta / (0.5f * float(M_PI)), 0.0f), 1.0f);
+}
+
+void RE_bake_direction_to_tangent(const BakePixel pixel_array[],
+                                  const int pixel_indices[],
+                                  const size_t count,
+                                  const float *directions,
+                                  float *encoded,
+                                  Mesh *mesh,
+                                  const eBakeNormalSwizzle normal_swizzle[3],
+                                  const float mat[4][4])
+{
+  Mesh *mesh_eval = BKE_mesh_copy_for_eval(*mesh);
+  TriTessFace *triangles = mesh_calc_tri_tessface(mesh, true, mesh_eval);
+  float imat[4][4];
+  invert_m4_m4(imat, mat);
+
+  for (size_t i = 0; i < count; i++) {
+    const BakePixel &pixel = pixel_array[pixel_indices ? pixel_indices[i] : int(i)];
+    float dir[3] = {directions[4 * i], directions[4 * i + 1], directions[4 * i + 2]};
+    if (pixel.primitive_id < 0 || len_squared_v3(dir) <= 1e-20f) {
+      encoded[3 * i] = 0.5f;
+      encoded[3 * i + 1] = 0.5f;
+      encoded[3 * i + 2] = 1.0f;
+      continue;
+    }
+
+    const TriTessFace &triangle = triangles[pixel.primitive_id];
+    const bool is_smooth = triangle.is_smooth;
+    float tangents[3][3];
+    float normals[3][3];
+    float signs[3];
+    for (int j = 0; j < 3; j++) {
+      if (is_smooth) {
+        if (triangle.loop_normal[j]) {
+          copy_v3_v3(normals[j], triangle.loop_normal[j]);
+        }
+        else {
+          copy_v3_v3(normals[j], triangle.vert_normals[j]);
+        }
+      }
+      const float4 &ts = triangle.tspace[j];
+      copy_v3_v3(tangents[j], ts.xyz());
+      signs[j] = ts.w;
+    }
+
+    const float u = pixel.uv[0];
+    const float v = pixel.uv[1];
+    const float w = 1.0f - u - v;
+    float normal[3];
+    if (is_smooth) {
+      interp_barycentric_tri_v3(normals, u, v, normal);
+    }
+    else {
+      copy_v3_v3(normal, triangle.normal);
+    }
+    float tangent[3];
+    interp_barycentric_tri_v3(tangents, u, v, tangent);
+    const float sign = (signs[0] * u + signs[1] * v + signs[2] * w) < 0.0f ? -1.0f : 1.0f;
+    float binormal[3];
+    cross_v3_v3v3(binormal, normal, tangent);
+    mul_v3_fl(binormal, sign);
+
+    float tsm[3][3];
+    copy_v3_v3(tsm[0], tangent);
+    copy_v3_v3(tsm[1], binormal);
+    copy_v3_v3(tsm[2], normal);
+    float itsm[3][3];
+    invert_m3_m3(itsm, tsm);
+
+    /* Directions transform with the inverse object transform (M^-1), not with the inverse
+     * transpose used for normals. Only the 3x3 linear part applies. */
+    mul_mat3_m4_v3(imat, dir);
+    mul_m3_v3(itsm, dir);
+    normalize_v3(dir);
+    normal_compress(&encoded[3 * i], dir, normal_swizzle);
+  }
+
+  MEM_delete(triangles);
+  if (mesh_eval) {
+    BKE_id_free(nullptr, mesh_eval);
+  }
+}
+
 void RE_bake_normal_world_to_object(const BakePixel pixel_array[],
                                     const size_t pixels_num,
                                     const int depth,
@@ -1200,6 +1297,19 @@ int RE_pass_depth(const eScenePassType pass_type)
       return 3;
     }
   }
+}
+
+int RE_bake_aa_samples_get(const Scene *scene)
+{
+  const SceneEEVEE &eevee = scene->eevee;
+  const int type = int(eevee.bake_type);
+  if (type >= 0 && type < EEVEE_BAKE_SAMPLING_SLOTS) {
+    const int override_aa = eevee.bake_sampling[type].aa_samples;
+    if (override_aa > 0) {
+      return std::clamp(override_aa, 1, 8);
+    }
+  }
+  return std::clamp(int(eevee.bake_aa_samples), 1, 8);
 }
 
 }  // namespace blender

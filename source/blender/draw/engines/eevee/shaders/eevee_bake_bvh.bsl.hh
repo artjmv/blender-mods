@@ -31,6 +31,7 @@ float3 bvh_inverse_direction(float3 direction)
                   int tree_size,
                   float3 origin,
                   float3 direction,
+                  float tmin,
                   float tmax)
 {
   float3 inv = bvh_inverse_direction(direction);
@@ -63,7 +64,7 @@ float3 bvh_inverse_direction(float3 direction)
       float u = dot(delta, p) / det;
       float v = dot(direction, q) / det;
       float t = dot(e2, q) / det;
-      if (u >= 0.0f && v >= 0.0f && u + v <= 1.0f && t > 0.0f && t < tmax) {
+      if (u >= 0.0f && v >= 0.0f && u + v <= 1.0f && t > tmin && t < tmax) {
         blocked = true;
       }
     }

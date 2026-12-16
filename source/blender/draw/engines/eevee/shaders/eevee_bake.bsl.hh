@@ -14,6 +14,7 @@
 #pragma once
 
 #include "eevee_bake_bvh.bsl.hh"
+#include "eevee_bake_geometry_lib.bsl.hh"
 #include "eevee_bake_shared.hh"
 #include "eevee_defines.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
@@ -273,6 +274,12 @@ struct Visibility {
   [[push_constant]] const int visibility_samples;
   [[push_constant]] const int visibility_size;
   [[push_constant]] const float visibility_radius;
+  [[push_constant]] const float visibility_min_distance;
+  /** Cosine of the half-angle of the sampling cone. -1 evaluates the full hemisphere. */
+  [[push_constant]] const float visibility_spread_cos;
+  /** 0: cosine-weighted AO, 1: cosine-weighted moment (Bent Normal), 2: uniform moment
+   *  (Ambient Aperture). Modes 1 and 2 write two float4 per request. */
+  [[push_constant]] const int visibility_mode;
 };
 
 /* Shared with the specular bake tracer: same packed tree, same traversal order. */
@@ -283,6 +290,7 @@ bool visibility_blocked(const Visibility &srt, float3 origin, float3 direction)
                       srt.visibility_size,
                       origin,
                       direction,
+                      srt.visibility_min_distance,
                       srt.visibility_radius);
 }
 
@@ -295,23 +303,63 @@ void visibility_trace([[resource_table]] Visibility &srt, [[global_invocation_id
   }
   float4 hit = srt.visibility_hits[2 * i];
   float4 n = srt.visibility_hits[2 * i + 1];
-  float3 axis = abs(n.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0);
-  float3 tangent = normalize(cross(n.xyz, axis));
-  float3 bitangent = cross(n.xyz, tangent);
-  int visible = 0;
+  float3 normal = normalize(n.xyz);
+  float3 axis = abs(normal.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0);
+  float3 tangent = normalize(cross(normal, axis));
+  float3 bitangent = cross(normal, tangent);
+  const float inv_samples = 1.0f / float(srt.visibility_samples);
+  const float cos_spread = clamp(srt.visibility_spread_cos, -1.0f, 1.0f);
+  const float sin2 = max(1.0f - cos_spread * cos_spread, 0.0f);
+
+  if (srt.visibility_mode == 0) {
+    /* Legacy cosine-weighted hemisphere. Restricted cones scale the projected disk to
+     * `sin^2(half angle)`, which keeps the estimator normalized over the sampled cone. */
+    int visible = 0;
+    for (int j = 0; j < srt.visibility_samples; j++) {
+      float r2 = ((float(j) + n.w) * inv_samples) * sin2;
+      float azimuth = float(j) * 2.39996323f + hit.w;
+      float3 dir = tangent * (sqrt(r2) * cos(azimuth)) + bitangent * (sqrt(r2) * sin(azimuth)) +
+                   normal * sqrt(max(0.0f, 1.0f - r2));
+      if (!visibility_blocked(srt, hit.xyz, dir)) {
+        visible++;
+      }
+    }
+    srt.visibility_output[i] = float4(float(visible) * inv_samples,
+                                      visibility_blocked(srt, hit.xyz, normal) ? 0.0f : 1.0f,
+                                      0.0f,
+                                      0.0f);
+    return;
+  }
+
+  bool use_uniform = srt.visibility_mode == 2;
+  int count = 0;
+  float3 direction_sum = float3(0.0f);
   for (int j = 0; j < srt.visibility_samples; j++) {
-    float r2 = (float(j) + n.w) / float(srt.visibility_samples);
+    float u = float(j) + n.w;
     float azimuth = float(j) * 2.39996323f + hit.w;
-    float3 dir = tangent * (sqrt(r2) * cos(azimuth)) + bitangent * (sqrt(r2) * sin(azimuth)) +
-                 n.xyz * sqrt(max(0.0f, 1.0f - r2));
+    float3 dir;
+    if (use_uniform) {
+      /* Uniform solid angle inside the cone. Stable second moment near the horizon. */
+      float cos_theta = 1.0f - (u * inv_samples) * (1.0f - cos_spread);
+      float sin_theta = sqrt(max(0.0f, 1.0f - cos_theta * cos_theta));
+      dir = tangent * (sin_theta * cos(azimuth)) + bitangent * (sin_theta * sin(azimuth)) +
+            normal * cos_theta;
+    }
+    else {
+      /* Cosine-weighted inside the cone: E[V * omega] estimates the cosine-weighted
+       * bent normal and the visible fraction is the ambient occlusion. */
+      float r2 = (u * inv_samples) * sin2;
+      dir = tangent * (sqrt(r2) * cos(azimuth)) + bitangent * (sqrt(r2) * sin(azimuth)) +
+            normal * sqrt(max(0.0f, 1.0f - r2));
+    }
     if (!visibility_blocked(srt, hit.xyz, dir)) {
-      visible++;
+      count++;
+      direction_sum += dir;
     }
   }
-  srt.visibility_output[i] = float4(float(visible) / float(srt.visibility_samples),
-                                    visibility_blocked(srt, hit.xyz, n.xyz) ? 0.0f : 1.0f,
-                                    0.0f,
-                                    0.0f);
+  float3 normal_safe = length(normal) > 0.0f ? normal : float3(0.0f, 0.0f, 1.0f);
+  srt.visibility_output[2 * i] = float4(direction_sum * inv_samples, float(count) * inv_samples);
+  srt.visibility_output[2 * i + 1] = float4(normal_safe, 0.0f);
 }
 
 PipelineCompute visibility(visibility_trace);
@@ -332,6 +380,7 @@ struct CurvatureVertOut {
   [[smooth]] float3 world_position;
   [[smooth]] float3 world_normal;
   [[flat]] float3 geometric_normal;
+  [[smooth]] float2 uv_local;
 };
 
 [[vertex]]
@@ -346,156 +395,19 @@ void curvature_vert([[resource_table]] const CurvatureResources &srt,
   v_out.geometric_normal = vert_in.geometric_normal;
 
   float2 uv_local = vert_in.clip - srt.curv_uni.params0.xy;
+  v_out.uv_local = uv_local;
   out_position = float4(uv_local * 2.0f - 1.0f, 0.0f, 1.0f);
 }
 
-struct CurvatureTriResult {
-  float dist2;
-  float3 point;
-  float3 normal;
-  float3 face_normal;
-};
-
-[[force_inline]] CurvatureTriResult curvature_closest_on_tri(float3 a,
-                                                             float3 e1,
-                                                             float3 e2,
-                                                             float3 p,
-                                                             float3 n0,
-                                                             float3 n1,
-                                                             float3 n2)
+/** Per-fragment decorrelation shifts of the progressive R2 sequence. */
+[[force_inline]] float2 geometry_sequence_shifts(const CurvatureUniform &uni, float2 uv_local)
 {
-  float3 b = a + e1;
-  float3 c = a + e2;
-  float3 ap = p - a;
-  float d1 = dot(e1, ap);
-  float d2 = dot(e2, ap);
-  float3 bp = p - b;
-  float d3 = dot(e1, bp);
-  float d4 = dot(e2, bp);
-  float3 cp = p - c;
-  float d5 = dot(e1, cp);
-  float d6 = dot(e2, cp);
-  float vc = d1 * d4 - d3 * d2;
-  float vb = d5 * d2 - d1 * d6;
-  float va = d3 * d6 - d5 * d4;
-  float w0 = 1.0f;
-  float w1 = 0.0f;
-  float w2 = 0.0f;
-  if (d1 <= 0.0f && d2 <= 0.0f) {
-    w0 = 1.0f;
-    w1 = 0.0f;
-    w2 = 0.0f;
-  }
-  else if (d3 >= 0.0f && d4 <= d3) {
-    w0 = 0.0f;
-    w1 = 1.0f;
-    w2 = 0.0f;
-  }
-  else if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-    float den = d1 - d3;
-    float v = den != 0.0f ? d1 / den : 0.0f;
-    w0 = 1.0f - v;
-    w1 = v;
-    w2 = 0.0f;
-  }
-  else if (d6 >= 0.0f && d5 <= d6) {
-    w0 = 0.0f;
-    w1 = 0.0f;
-    w2 = 1.0f;
-  }
-  else if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-    float den = d2 - d6;
-    float w = den != 0.0f ? d2 / den : 0.0f;
-    w0 = 1.0f - w;
-    w1 = 0.0f;
-    w2 = w;
-  }
-  else if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-    float den = (d4 - d3) + (d5 - d6);
-    float w = den != 0.0f ? (d4 - d3) / den : 0.0f;
-    w0 = 0.0f;
-    w1 = 1.0f - w;
-    w2 = w;
-  }
-  else {
-    float den = va + vb + vc;
-    float inv = den != 0.0f ? 1.0f / den : 0.0f;
-    float v = vb * inv;
-    float w = vc * inv;
-    w0 = 1.0f - v - w;
-    w1 = v;
-    w2 = w;
-  }
-  float3 q = a * w0 + b * w1 + c * w2;
-  float3 n = n0 * w0 + n1 * w1 + n2 * w2;
-  float3 face_n = normalize(cross(e1, e2));
-  if (dot(face_n, n) < 0.0f) {
-    face_n = -face_n;
-  }
-  n = dot(n, n) > 1e-20f ? normalize(n) : face_n;
-  CurvatureTriResult r;
-  r.dist2 = dot(q - p, q - p);
-  r.point = q;
-  r.normal = n;
-  r.face_normal = face_n;
-  return r;
-}
-
-struct CurvatureClosest {
-  bool hit;
-  float dist2;
-  float3 point;
-  float3 normal;
-  float3 face_normal;
-};
-
-[[force_inline]] CurvatureClosest curvature_bvh_closest(const float4 (&tree)[],
-                                                        int tree_size,
-                                                        float3 p,
-                                                        float max_dist)
-{
-  float best_d2 = max_dist * max_dist;
-  bool found = false;
-  float3 best_point = p;
-  float3 best_normal = float3(0.0f, 0.0f, 1.0f);
-  float3 best_face_normal = float3(0.0f, 0.0f, 1.0f);
-  int node = 0;
-  while (node < tree_size) {
-    float4 lower = tree[node];
-    float4 upper = tree[node + 1];
-    int next_node = int(floatBitsToUint(lower.w));
-    float3 d = max(max(lower.xyz - p, p - upper.xyz), float3(0.0f));
-    if (dot(d, d) > best_d2) {
-      node = next_node;
-      continue;
-    }
-    node += 2;
-    int count = int(upper.w);
-    for (int i = 0; i < count; i++) {
-      float3 a = tree[node].xyz;
-      float3 e1 = tree[node + 1].xyz;
-      float3 e2 = tree[node + 2].xyz;
-      float3 n0 = tree[node + 3].xyz;
-      float3 n1 = tree[node + 4].xyz;
-      float3 n2 = tree[node + 5].xyz;
-      node += 6;
-      CurvatureTriResult tri = curvature_closest_on_tri(a, e1, e2, p, n0, n1, n2);
-      if (tri.dist2 < best_d2) {
-        best_d2 = tri.dist2;
-        best_point = tri.point;
-        best_normal = tri.normal;
-        best_face_normal = tri.face_normal;
-        found = true;
-      }
-    }
-  }
-  CurvatureClosest r;
-  r.hit = found;
-  r.dist2 = best_d2;
-  r.point = best_point;
-  r.normal = best_normal;
-  r.face_normal = best_face_normal;
-  return r;
+  uint seed = floatBitsToUint(uv_local.x) * uint(73856093) ^
+              floatBitsToUint(uv_local.y) * uint(19349663) ^ floatBitsToUint(uni.params6.y);
+  float h0 = bake_hash_to_unit(seed);
+  float h1 = bake_hash_to_unit(seed ^ uint(0x7f4a7c15));
+  float2 shifted = float2(h0, h1);
+  return uni.params5.w > 0.5f ? shifted : float2(0.0f, 0.0f);
 }
 
 [[force_inline]] float curvature_scale(const float4 (&tree)[],
@@ -506,7 +418,9 @@ struct CurvatureClosest {
                                        float3 bitangent,
                                        float radius,
                                        int samples,
-                                       bool smooth_normals)
+                                       bool smooth_normals,
+                                       bool progressive,
+                                       float2 shifts)
 {
   if (tree_size <= 0 || radius <= 0.0f || samples <= 0) {
     return 0.0f;
@@ -516,9 +430,20 @@ struct CurvatureClosest {
   float inv_n = 1.0f / float(samples);
   for (int i = 0; i < samples; i++) {
     float fi = float(i);
-    float r = sqrt((fi + 0.5f) * inv_n);
+    float r;
+    float ang;
+    if (progressive) {
+      /* Prefix-stable R2 sequence: adding samples never moves the previous probes. */
+      float u = fract(0.5f + fi * 0.7548776662f + shifts.x);
+      float v = fract(0.5f + fi * 0.5698402910f + shifts.y);
+      r = sqrt(u);
+      ang = 6.28318530718f * v;
+    }
+    else {
+      r = sqrt((fi + 0.5f) * inv_n);
+      ang = fi * 2.39996323f;
+    }
     float dist = radius * (0.35f + 0.65f * r);
-    float ang = fi * 2.39996323f;
     float3 t = tangent * cos(ang) + bitangent * sin(ang);
     float3 probe = p + t * dist;
     CurvatureClosest c = curvature_bvh_closest(tree, tree_size, probe, dist * 1.25f);
@@ -557,6 +482,8 @@ void curvature_frag([[resource_table]] const CurvatureResources &srt,
   float3 bitangent = cross(n, tangent);
 
   int samples = int(uni.params0.w);
+  const bool progressive = uni.params5.w > 0.5f;
+  float2 shifts = geometry_sequence_shifts(uni, v_out.uv_local);
   float kappa = 0.0f;
   float ref_radius = uni.params1.x;
   if (uni.params2.w > 0.5f) {
@@ -569,20 +496,23 @@ void curvature_frag([[resource_table]] const CurvatureResources &srt,
     float wsum = wf + wm + wl;
     float kf = 0.0f;
     if (wf > 0.0f) {
-      float vf = curvature_scale(
-          srt.curv_tree, tree_size, v_out.world_position, n, tangent, bitangent, rf, samples, use_smooth);
+      float vf = curvature_scale(srt.curv_tree, tree_size,
+                                 v_out.world_position, n, tangent, bitangent, rf, samples,
+                                 use_smooth, progressive, shifts);
       kf = vf;
     }
     float km = 0.0f;
     if (wm > 0.0f) {
-      float vm = curvature_scale(
-          srt.curv_tree, tree_size, v_out.world_position, n, tangent, bitangent, rm, samples, use_smooth);
+      float vm = curvature_scale(srt.curv_tree, tree_size,
+                                 v_out.world_position, n, tangent, bitangent, rm, samples,
+                                 use_smooth, progressive, shifts);
       km = vm;
     }
     float kl = 0.0f;
     if (wl > 0.0f) {
-      float vl = curvature_scale(
-          srt.curv_tree, tree_size, v_out.world_position, n, tangent, bitangent, rl, samples, use_smooth);
+      float vl = curvature_scale(srt.curv_tree, tree_size,
+                                 v_out.world_position, n, tangent, bitangent, rl, samples,
+                                 use_smooth, progressive, shifts);
       kl = vl;
     }
     kappa = (wf * kf + wm * km + wl * kl) / max(wsum, 1e-6f);
@@ -597,7 +527,9 @@ void curvature_frag([[resource_table]] const CurvatureResources &srt,
                               bitangent,
                               uni.params1.x,
                               samples,
-                              use_smooth);
+                              use_smooth,
+                              progressive,
+                              shifts);
     kappa = v;
   }
 
@@ -638,57 +570,6 @@ void curvature_frag([[resource_table]] const CurvatureResources &srt,
 
 PipelineGraphic curvature(curvature_vert, curvature_frag);
 
-/* Unlike AO any-hit or the face-forwarded nearest hit, retain only outward crossings.
- * Moller-Trumbore det = -dot(direction, cross(e1, e2)). A miss contributes the cap. */
-[[force_inline]] float thickness_exit(const float4 (&tree)[],
-                                      int tree_size,
-                                      float3 origin,
-                                      float3 direction,
-                                      float tmin,
-                                      float tmax)
-{
-  float3 inv = bvh_inverse_direction(direction);
-  float best = tmax;
-  int node = 0;
-  while (node < tree_size) {
-    float4 lower = tree[node];
-    float4 upper = tree[node + 1];
-    float3 t0 = (lower.xyz - origin) * inv;
-    float3 t1 = (upper.xyz - origin) * inv;
-    int next_node = int(floatBitsToUint(lower.w));
-    /* Round the far slab outward: a shared edge can belong to two different leaves. */
-    float far_bound = reduce_min(max(t0, t1)) * 1.000001f;
-    if (max(reduce_max(min(t0, t1)), 0.0f) > min(far_bound, best)) {
-      node = next_node;
-      continue;
-    }
-    node += 2;
-    for (int i = 0; i < int(upper.w); i++) {
-      float3 a = tree[node].xyz;
-      float3 e1 = tree[node + 1].xyz;
-      float3 e2 = tree[node + 2].xyz;
-      node += 3;
-      float3 delta = origin - a;
-      float3 p = cross(direction, e2);
-      float det = dot(e1, p);
-      if (det >= 0.0f) {
-        continue;
-      }
-      float3 q = cross(delta, e1);
-      float u = dot(delta, p) / det;
-      float v = dot(direction, q) / det;
-      float t = dot(e2, q) / det;
-      /* Opposite edge tests can both round outside, causing a full-range miss. Expand
-       * only barycentrics, not the ray interval (thin shells must stay measurable). */
-      const float edge_eps = 0.00001f;
-      if (u >= -edge_eps && v >= -edge_eps && u + v <= 1.0f + edge_eps && t > tmin && t < best) {
-        best = t;
-      }
-    }
-  }
-  return best;
-}
-
 [[fragment]]
 void thickness_frag([[resource_table]] const CurvatureResources &srt,
                     [[in]] const CurvatureVertOut &v_out,
@@ -706,10 +587,22 @@ void thickness_frag([[resource_table]] const CurvatureResources &srt,
   float3 bitangent = cross(n, tangent);
   float total = 0.0f;
   float accepted = 0.0f;
+  const bool progressive = uni.params5.w > 0.5f;
+  float2 shifts = geometry_sequence_shifts(uni, v_out.uv_local);
   for (int i = 0; i < samples; i++) {
     /* Equal area spiral on the projected cone disk: cosine density in solid angle. */
-    float r2 = uni.params1.z * (float(i) + 0.5f) / float(samples);
-    float phi = float(i) * 2.39996323f;
+    float r2;
+    float phi;
+    if (progressive) {
+      float u = fract(0.5f + float(i) * 0.7548776662f + shifts.x);
+      float v = fract(0.5f + float(i) * 0.5698402910f + shifts.y);
+      r2 = uni.params1.z * u;
+      phi = 6.28318530718f * v;
+    }
+    else {
+      r2 = uni.params1.z * (float(i) + 0.5f) / float(samples);
+      phi = float(i) * 2.39996323f;
+    }
     float3 dir = sqrt(r2) * (cos(phi) * tangent + sin(phi) * bitangent) - sqrt(1.0f - r2) * n;
     if (dot(dir, face) >= 0.0f) {
       continue;
