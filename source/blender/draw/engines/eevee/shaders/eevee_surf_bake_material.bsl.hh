@@ -476,6 +476,10 @@ void surf_bake_material([[resource_table]] KernelGlobals &kg,
       value = bake_surface_normal(pipe, sd);
       break;
     }
+    case BAKE_MATERIAL_ALPHA:
+      /* Keep the attachment alpha reserved for raster coverage. */
+      value = float3(saturate(1.0f - average(sd.transmittance)));
+      break;
     case BAKE_MATERIAL_ROUGHNESS:
       /* Weighted average of the closure roughness, linear and without any LOD or
        * perceptual conversion. Cycles returns 1.0 when no closure contributed. */

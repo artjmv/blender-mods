@@ -119,6 +119,47 @@ void blo_do_versions_504(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
     }
   }
 
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 17)) {
+    for (Scene &scene : bmain->scenes) {
+      /* Preserve thresholds saved by local 504.16 builds with Alpha enabled. */
+      if (!scene.eevee.use_bake_alpha_binary && scene.eevee.bake_alpha_threshold == 0.0f) {
+        scene.eevee.bake_alpha_threshold = defaults.bake_alpha_threshold;
+      }
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 16)) {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.bake_thickness_samples = defaults.bake_thickness_samples;
+      scene.eevee.bake_thickness_min_distance = defaults.bake_thickness_min_distance;
+      scene.eevee.bake_thickness_max_distance = defaults.bake_thickness_max_distance;
+      scene.eevee.bake_thickness_spread = defaults.bake_thickness_spread;
+      scene.eevee.use_bake_thickness_relative = defaults.use_bake_thickness_relative;
+      scene.eevee.use_bake_thickness_smooth_normals = defaults.use_bake_thickness_smooth_normals;
+      scene.eevee.use_bake_thickness_invert = defaults.use_bake_thickness_invert;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 15)) {
+    for (Scene &scene : bmain->scenes) {
+      SceneEEVEE &eevee = scene.eevee;
+      eevee.bake_curvature_samples = defaults.bake_curvature_samples;
+      eevee.bake_curvature_radius = defaults.bake_curvature_radius;
+      eevee.bake_curvature_intensity = defaults.bake_curvature_intensity;
+      eevee.bake_curvature_contrast = defaults.bake_curvature_contrast;
+      eevee.bake_curvature_convex_intensity = defaults.bake_curvature_convex_intensity;
+      eevee.bake_curvature_concave_intensity = defaults.bake_curvature_concave_intensity;
+      eevee.bake_curvature_fine_radius = defaults.bake_curvature_fine_radius;
+      eevee.bake_curvature_medium_radius = defaults.bake_curvature_medium_radius;
+      eevee.bake_curvature_large_radius = defaults.bake_curvature_large_radius;
+      eevee.bake_curvature_fine_weight = defaults.bake_curvature_fine_weight;
+      eevee.bake_curvature_medium_weight = defaults.bake_curvature_medium_weight;
+      eevee.bake_curvature_large_weight = defaults.bake_curvature_large_weight;
+      eevee.use_bake_curvature_relative = defaults.use_bake_curvature_relative;
+      eevee.use_bake_curvature_smooth_normals = defaults.use_bake_curvature_smooth_normals;
+    }
+  }
+
   /* Disable "Set Background Value" input to keep old behavior of Deactivate Voxels node. */
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 1)) {
     for (bNodeTree &tree : bmain->nodetrees) {

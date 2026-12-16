@@ -316,4 +316,421 @@ void visibility_trace([[resource_table]] Visibility &srt, [[global_invocation_id
 
 PipelineCompute visibility(visibility_trace);
 
+
+/* -------------------------------------------------------------------- */
+/** \name Curvature pass
+ * Geometric curvature measured against the packed object BVH. For every shading point a set of
+ * tangent-plane probes locates the closest surface point. The normal difference across the
+ * tangential displacement gives the signed mean curvature: convex positive, concave negative.
+ * The result is independent of UV layout, mesh tessellation, camera and lighting. */
+struct CurvatureResources {
+  [[uniform(0)]] const CurvatureUniform &curv_uni;
+  [[storage(0, read)]] const float4 (&curv_tree)[];
+};
+
+struct CurvatureVertOut {
+  [[smooth]] float3 world_position;
+  [[smooth]] float3 world_normal;
+  [[flat]] float3 geometric_normal;
+};
+
+[[vertex]]
+void curvature_vert([[resource_table]] const CurvatureResources &srt,
+                    [[in]] const VertIn &vert_in,
+                    [[out]] CurvatureVertOut &v_out,
+                    [[position]] float4 &out_position)
+{
+  float4 world_position = srt.curv_uni.model_matrix * float4(vert_in.pos, 1.0f);
+  v_out.world_position = world_position.xyz;
+  v_out.world_normal = vert_in.nor;
+  v_out.geometric_normal = vert_in.geometric_normal;
+
+  float2 uv_local = vert_in.clip - srt.curv_uni.params0.xy;
+  out_position = float4(uv_local * 2.0f - 1.0f, 0.0f, 1.0f);
+}
+
+struct CurvatureTriResult {
+  float dist2;
+  float3 point;
+  float3 normal;
+  float3 face_normal;
+};
+
+[[force_inline]] CurvatureTriResult curvature_closest_on_tri(float3 a,
+                                                             float3 e1,
+                                                             float3 e2,
+                                                             float3 p,
+                                                             float3 n0,
+                                                             float3 n1,
+                                                             float3 n2)
+{
+  float3 b = a + e1;
+  float3 c = a + e2;
+  float3 ap = p - a;
+  float d1 = dot(e1, ap);
+  float d2 = dot(e2, ap);
+  float3 bp = p - b;
+  float d3 = dot(e1, bp);
+  float d4 = dot(e2, bp);
+  float3 cp = p - c;
+  float d5 = dot(e1, cp);
+  float d6 = dot(e2, cp);
+  float vc = d1 * d4 - d3 * d2;
+  float vb = d5 * d2 - d1 * d6;
+  float va = d3 * d6 - d5 * d4;
+  float w0 = 1.0f;
+  float w1 = 0.0f;
+  float w2 = 0.0f;
+  if (d1 <= 0.0f && d2 <= 0.0f) {
+    w0 = 1.0f;
+    w1 = 0.0f;
+    w2 = 0.0f;
+  }
+  else if (d3 >= 0.0f && d4 <= d3) {
+    w0 = 0.0f;
+    w1 = 1.0f;
+    w2 = 0.0f;
+  }
+  else if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+    float den = d1 - d3;
+    float v = den != 0.0f ? d1 / den : 0.0f;
+    w0 = 1.0f - v;
+    w1 = v;
+    w2 = 0.0f;
+  }
+  else if (d6 >= 0.0f && d5 <= d6) {
+    w0 = 0.0f;
+    w1 = 0.0f;
+    w2 = 1.0f;
+  }
+  else if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+    float den = d2 - d6;
+    float w = den != 0.0f ? d2 / den : 0.0f;
+    w0 = 1.0f - w;
+    w1 = 0.0f;
+    w2 = w;
+  }
+  else if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+    float den = (d4 - d3) + (d5 - d6);
+    float w = den != 0.0f ? (d4 - d3) / den : 0.0f;
+    w0 = 0.0f;
+    w1 = 1.0f - w;
+    w2 = w;
+  }
+  else {
+    float den = va + vb + vc;
+    float inv = den != 0.0f ? 1.0f / den : 0.0f;
+    float v = vb * inv;
+    float w = vc * inv;
+    w0 = 1.0f - v - w;
+    w1 = v;
+    w2 = w;
+  }
+  float3 q = a * w0 + b * w1 + c * w2;
+  float3 n = n0 * w0 + n1 * w1 + n2 * w2;
+  float3 face_n = normalize(cross(e1, e2));
+  if (dot(face_n, n) < 0.0f) {
+    face_n = -face_n;
+  }
+  n = dot(n, n) > 1e-20f ? normalize(n) : face_n;
+  CurvatureTriResult r;
+  r.dist2 = dot(q - p, q - p);
+  r.point = q;
+  r.normal = n;
+  r.face_normal = face_n;
+  return r;
+}
+
+struct CurvatureClosest {
+  bool hit;
+  float dist2;
+  float3 point;
+  float3 normal;
+  float3 face_normal;
+};
+
+[[force_inline]] CurvatureClosest curvature_bvh_closest(const float4 (&tree)[],
+                                                        int tree_size,
+                                                        float3 p,
+                                                        float max_dist)
+{
+  float best_d2 = max_dist * max_dist;
+  bool found = false;
+  float3 best_point = p;
+  float3 best_normal = float3(0.0f, 0.0f, 1.0f);
+  float3 best_face_normal = float3(0.0f, 0.0f, 1.0f);
+  int node = 0;
+  while (node < tree_size) {
+    float4 lower = tree[node];
+    float4 upper = tree[node + 1];
+    int next_node = int(floatBitsToUint(lower.w));
+    float3 d = max(max(lower.xyz - p, p - upper.xyz), float3(0.0f));
+    if (dot(d, d) > best_d2) {
+      node = next_node;
+      continue;
+    }
+    node += 2;
+    int count = int(upper.w);
+    for (int i = 0; i < count; i++) {
+      float3 a = tree[node].xyz;
+      float3 e1 = tree[node + 1].xyz;
+      float3 e2 = tree[node + 2].xyz;
+      float3 n0 = tree[node + 3].xyz;
+      float3 n1 = tree[node + 4].xyz;
+      float3 n2 = tree[node + 5].xyz;
+      node += 6;
+      CurvatureTriResult tri = curvature_closest_on_tri(a, e1, e2, p, n0, n1, n2);
+      if (tri.dist2 < best_d2) {
+        best_d2 = tri.dist2;
+        best_point = tri.point;
+        best_normal = tri.normal;
+        best_face_normal = tri.face_normal;
+        found = true;
+      }
+    }
+  }
+  CurvatureClosest r;
+  r.hit = found;
+  r.dist2 = best_d2;
+  r.point = best_point;
+  r.normal = best_normal;
+  r.face_normal = best_face_normal;
+  return r;
+}
+
+[[force_inline]] float curvature_scale(const float4 (&tree)[],
+                                       int tree_size,
+                                       float3 p,
+                                       float3 n,
+                                       float3 tangent,
+                                       float3 bitangent,
+                                       float radius,
+                                       int samples,
+                                       bool smooth_normals)
+{
+  if (tree_size <= 0 || radius <= 0.0f || samples <= 0) {
+    return 0.0f;
+  }
+  float sum = 0.0f;
+  int valid = 0;
+  float inv_n = 1.0f / float(samples);
+  for (int i = 0; i < samples; i++) {
+    float fi = float(i);
+    float r = sqrt((fi + 0.5f) * inv_n);
+    float dist = radius * (0.35f + 0.65f * r);
+    float ang = fi * 2.39996323f;
+    float3 t = tangent * cos(ang) + bitangent * sin(ang);
+    float3 probe = p + t * dist;
+    CurvatureClosest c = curvature_bvh_closest(tree, tree_size, probe, dist * 1.25f);
+    if (c.hit) {
+      float3 sample_normal = smooth_normals ? c.normal : c.face_normal;
+      float dn = dot(sample_normal - n, t);
+      /* Directional derivative of the normal along the tangent probe direction. Averaged
+       * uniformly over the tangent directions this is the signed mean curvature. */
+      sum += dn / dist;
+      valid += 1;
+    }
+  }
+  return valid > 0 ? sum / float(valid) : 0.0f;
+}
+
+[[fragment]]
+void curvature_frag([[resource_table]] const CurvatureResources &srt,
+                    [[in]] const CurvatureVertOut &v_out,
+                    [[out]] FragOut &frag_out)
+{
+  const CurvatureUniform &uni = srt.curv_uni;
+  int tree_size = int(uni.params3.w);
+  float3 n_geom = v_out.geometric_normal;
+  float3 n_smooth = v_out.world_normal;
+  if (dot(n_geom, n_geom) < 1e-12f) {
+    n_geom = n_smooth;
+  }
+  if (dot(n_geom, n_geom) < 1e-12f) {
+    n_geom = float3(0.0f, 0.0f, 1.0f);
+  }
+  n_geom = normalize(n_geom);
+  const bool use_smooth = uni.params4.w > 0.5f && dot(n_smooth, n_smooth) > 1e-12f;
+  float3 n = use_smooth ? normalize(n_smooth) : n_geom;
+  float3 axis = abs(n.z) < 0.9f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+  float3 tangent = normalize(cross(n, axis));
+  float3 bitangent = cross(n, tangent);
+
+  int samples = int(uni.params0.w);
+  float kappa = 0.0f;
+  float ref_radius = uni.params1.x;
+  if (uni.params2.w > 0.5f) {
+    float rf = uni.params3.x;
+    float rm = uni.params3.y;
+    float rl = uni.params3.z;
+    float wf = max(uni.params4.x, 0.0f);
+    float wm = max(uni.params4.y, 0.0f);
+    float wl = max(uni.params4.z, 0.0f);
+    float wsum = wf + wm + wl;
+    float kf = 0.0f;
+    if (wf > 0.0f) {
+      float vf = curvature_scale(
+          srt.curv_tree, tree_size, v_out.world_position, n, tangent, bitangent, rf, samples, use_smooth);
+      kf = vf;
+    }
+    float km = 0.0f;
+    if (wm > 0.0f) {
+      float vm = curvature_scale(
+          srt.curv_tree, tree_size, v_out.world_position, n, tangent, bitangent, rm, samples, use_smooth);
+      km = vm;
+    }
+    float kl = 0.0f;
+    if (wl > 0.0f) {
+      float vl = curvature_scale(
+          srt.curv_tree, tree_size, v_out.world_position, n, tangent, bitangent, rl, samples, use_smooth);
+      kl = vl;
+    }
+    kappa = (wf * kf + wm * km + wl * kl) / max(wsum, 1e-6f);
+    ref_radius = rm;
+  }
+  else {
+    float v = curvature_scale(srt.curv_tree,
+                              tree_size,
+                              v_out.world_position,
+                              n,
+                              tangent,
+                              bitangent,
+                              uni.params1.x,
+                              samples,
+                              use_smooth);
+    kappa = v;
+  }
+
+  float k = kappa * ref_radius;
+  if (!(k == k)) {
+    k = 0.0f;
+  }
+  float s = sign(k) * sqrt(min(abs(k), 1.0f));
+  if (s > 0.0f) {
+    s *= uni.params2.x;
+  }
+  else {
+    s *= uni.params2.y;
+  }
+  s *= uni.params1.y;
+  s = clamp(s, -1.0f, 1.0f);
+  float contrast = max(uni.params1.z, 0.05f);
+  s = sign(s) * pow(abs(s), contrast);
+
+  int mode = int(uni.params0.z);
+  float value = 0.5f + 0.5f * s;
+  if (mode == BAKE_CURVATURE_CONVEX) {
+    value = max(s, 0.0f);
+  }
+  else if (mode == BAKE_CURVATURE_CONCAVE) {
+    value = max(-s, 0.0f);
+  }
+  value += uni.params1.w;
+  if (uni.params2.z > 0.5f) {
+    value = 1.0f - value;
+  }
+  value = clamp(value, 0.0f, 1.0f);
+  if (!(value == value)) {
+    value = 0.5f;
+  }
+  frag_out.result = float4(value, value, value, 1.0f);
+}
+
+PipelineGraphic curvature(curvature_vert, curvature_frag);
+
+/* Unlike AO any-hit or the face-forwarded nearest hit, retain only outward crossings.
+ * Moller-Trumbore det = -dot(direction, cross(e1, e2)). A miss contributes the cap. */
+[[force_inline]] float thickness_exit(const float4 (&tree)[],
+                                      int tree_size,
+                                      float3 origin,
+                                      float3 direction,
+                                      float tmin,
+                                      float tmax)
+{
+  float3 inv = bvh_inverse_direction(direction);
+  float best = tmax;
+  int node = 0;
+  while (node < tree_size) {
+    float4 lower = tree[node];
+    float4 upper = tree[node + 1];
+    float3 t0 = (lower.xyz - origin) * inv;
+    float3 t1 = (upper.xyz - origin) * inv;
+    int next_node = int(floatBitsToUint(lower.w));
+    /* Round the far slab outward: a shared edge can belong to two different leaves. */
+    float far_bound = reduce_min(max(t0, t1)) * 1.000001f;
+    if (max(reduce_max(min(t0, t1)), 0.0f) > min(far_bound, best)) {
+      node = next_node;
+      continue;
+    }
+    node += 2;
+    for (int i = 0; i < int(upper.w); i++) {
+      float3 a = tree[node].xyz;
+      float3 e1 = tree[node + 1].xyz;
+      float3 e2 = tree[node + 2].xyz;
+      node += 3;
+      float3 delta = origin - a;
+      float3 p = cross(direction, e2);
+      float det = dot(e1, p);
+      if (det >= 0.0f) {
+        continue;
+      }
+      float3 q = cross(delta, e1);
+      float u = dot(delta, p) / det;
+      float v = dot(direction, q) / det;
+      float t = dot(e2, q) / det;
+      /* Opposite edge tests can both round outside, causing a full-range miss. Expand
+       * only barycentrics, not the ray interval (thin shells must stay measurable). */
+      const float edge_eps = 0.00001f;
+      if (u >= -edge_eps && v >= -edge_eps && u + v <= 1.0f + edge_eps && t > tmin && t < best) {
+        best = t;
+      }
+    }
+  }
+  return best;
+}
+
+[[fragment]]
+void thickness_frag([[resource_table]] const CurvatureResources &srt,
+                    [[in]] const CurvatureVertOut &v_out,
+                    [[out]] FragOut &frag_out)
+{
+  const CurvatureUniform &uni = srt.curv_uni;
+  int samples = int(uni.params0.w);
+  float3 face = safe_normalize(v_out.geometric_normal);
+  float3 n = safe_normalize(v_out.world_normal);
+  if (uni.params1.w < 0.5f || dot(n, face) < 0.5f) {
+    n = face;
+  }
+  float3 axis = abs(n.z) < 0.9f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+  float3 tangent = safe_normalize(cross(n, axis));
+  float3 bitangent = cross(n, tangent);
+  float total = 0.0f;
+  float accepted = 0.0f;
+  for (int i = 0; i < samples; i++) {
+    /* Equal area spiral on the projected cone disk: cosine density in solid angle. */
+    float r2 = uni.params1.z * (float(i) + 0.5f) / float(samples);
+    float phi = float(i) * 2.39996323f;
+    float3 dir = sqrt(r2) * (cos(phi) * tangent + sin(phi) * bitangent) - sqrt(1.0f - r2) * n;
+    if (dot(dir, face) >= 0.0f) {
+      continue;
+    }
+    /* The originating triangle is an entry, so no offset that can jump a thin wall. */
+    float d = thickness_exit(srt.curv_tree,
+                             int(uni.params0.z),
+                             v_out.world_position,
+                             dir,
+                             uni.params1.x,
+                             uni.params1.y);
+    total += d / uni.params1.y;
+    accepted += 1.0f;
+  }
+  float value = accepted > 0.0f ? clamp(total / accepted, 0.0f, 1.0f) : 1.0f;
+  if (uni.params2.x > 0.5f) {
+    value = 1.0f - value;
+  }
+  frag_out.result = float4(value, value, value, 1.0f);
+}
+
+PipelineGraphic thickness(curvature_vert, thickness_frag);
+
 }  // namespace eevee::bake

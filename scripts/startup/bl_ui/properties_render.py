@@ -980,6 +980,13 @@ class RENDER_PT_eevee_bake(RenderButtonsPanel, Panel):
         row.enabled = False
         row.prop(settings, "use_multires")
         layout.prop(scene.eevee, "bake_type")
+        if bake_type == 'ALPHA':
+            ee = scene.eevee
+            layout.prop(ee, "bake_alpha_source")
+            layout.prop(ee, "use_bake_alpha_binary")
+            if ee.use_bake_alpha_binary:
+                layout.prop(ee, "bake_alpha_threshold")
+            layout.prop(ee, "use_bake_alpha_invert")
         if bake_type == 'AO':
             col = layout.column(align=True)
             col.prop(scene.eevee, "fast_gi_distance", text="Distance")
@@ -1085,6 +1092,82 @@ class RENDER_PT_eevee_bake_influence(RenderButtonsPanel, Panel):
             return
 
 
+class RENDER_PT_eevee_bake_thickness(RenderButtonsPanel, Panel):
+    bl_label = "Thickness Settings"
+    bl_parent_id = "RENDER_PT_eevee_bake"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES and
+                context.scene.eevee.bake_type == 'THICKNESS')
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False  # No animation.
+
+        eevee = context.scene.eevee
+        col = layout.column()
+        row = col.row()
+        row.active = eevee.bake_thickness_spread > 0.0
+        row.prop(eevee, "bake_thickness_samples")
+        col.prop(eevee, "bake_thickness_min_distance")
+        col.prop(eevee, "bake_thickness_max_distance")
+        col.prop(eevee, "bake_thickness_spread")
+        col.prop(eevee, "use_bake_thickness_relative")
+        col.prop(eevee, "use_bake_thickness_smooth_normals")
+        col.prop(eevee, "use_bake_thickness_invert")
+
+
+class RENDER_PT_eevee_bake_curvature(RenderButtonsPanel, Panel):
+    bl_label = "Curvature Settings"
+    bl_parent_id = "RENDER_PT_eevee_bake"
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES and
+                context.scene.eevee.bake_type == 'CURVATURE')
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False  # No animation.
+
+        eevee = context.scene.eevee
+        col = layout.column()
+        col.prop(eevee, "bake_curvature_mode")
+        col.prop(eevee, "bake_curvature_radius")
+        col.prop(eevee, "use_bake_curvature_relative")
+        col.prop(eevee, "bake_curvature_samples")
+        col.separator()
+        col.prop(eevee, "bake_curvature_intensity")
+        col.prop(eevee, "bake_curvature_contrast")
+        col.prop(eevee, "bake_curvature_bias")
+        col.prop(eevee, "bake_curvature_convex_intensity")
+        col.prop(eevee, "bake_curvature_concave_intensity")
+        col.separator()
+        col.prop(eevee, "use_bake_curvature_smooth_normals")
+        col.prop(eevee, "use_bake_curvature_invert")
+
+        box = layout.box()
+        box.prop(eevee, "use_bake_curvature_multiscale")
+        sub = box.column()
+        sub.active = eevee.use_bake_curvature_multiscale
+        col_fine = sub.column(align=True)
+        col_fine.prop(eevee, "bake_curvature_fine_radius")
+        col_fine.prop(eevee, "bake_curvature_fine_weight")
+        col_medium = sub.column(align=True)
+        col_medium.prop(eevee, "bake_curvature_medium_radius")
+        col_medium.prop(eevee, "bake_curvature_medium_weight")
+        col_large = sub.column(align=True)
+        col_large.prop(eevee, "bake_curvature_large_radius")
+        col_large.prop(eevee, "bake_curvature_large_weight")
+        if not eevee.use_bake_curvature_multiscale:
+            sub.label(text="Multi-scale uses the Medium Radius as reference scale")
+
+
 class RENDER_PT_eevee_bake_selected_to_active(RenderButtonsPanel, Panel):
     bl_label = "Selected to Active"
     bl_parent_id = "RENDER_PT_eevee_bake"
@@ -1141,8 +1224,11 @@ class RENDER_PT_eevee_bake_output(RenderButtonsPanel, Panel):
         cbk = scene.render.bake
 
         col = layout.column()
-        col.prop(cbk, "margin")
-        col.prop(cbk, "margin_type")
+        if eevee.bake_type == 'ALPHA':
+            col.label(text="Alpha uses zero margin")
+        else:
+            col.prop(cbk, "margin")
+            col.prop(cbk, "margin_type")
         col.prop(eevee, "bake_antialiasing")
 
 
@@ -1430,6 +1516,8 @@ classes = (
 
     RENDER_PT_eevee_bake,
     RENDER_PT_eevee_bake_influence,
+    RENDER_PT_eevee_bake_thickness,
+    RENDER_PT_eevee_bake_curvature,
     RENDER_PT_eevee_bake_selected_to_active,
     RENDER_PT_eevee_bake_output,
 

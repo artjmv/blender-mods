@@ -485,7 +485,10 @@ static bool is_noncolor_pass(eScenePassType pass_type)
               SCE_PASS_VECTOR,
               SCE_PASS_INDEXOB,
               SCE_PASS_UV,
-              SCE_PASS_INDEXMA);
+              SCE_PASS_INDEXMA,
+              SCE_PASS_CURVATURE,
+              SCE_PASS_ALPHA,
+              SCE_PASS_THICKNESS);
 }
 
 /* if all is good tag image and return true */
@@ -1446,6 +1449,9 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
                                    BakeTargets &targets,
                                    char *mask)
 {
+  const bool alpha = bkr->pass_type == SCE_PASS_ALPHA;
+  const auto source = bkr->scene->eevee.bake_alpha_source;
+  const bool geometry_mask = alpha && source == EEVEE_ALPHA_GEOMETRY;
   const int aa = std::clamp(int(bkr->scene->eevee.bake_aa_samples), 1, 8);
   const int side = 512 / aa;
   int64_t completed = 0;
@@ -1471,6 +1477,7 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
         tile.height = std::min(side, image.height - y) * aa;
         const int count = tile.width * tile.height;
         window.pixels_num = count;
+        window.curvature_cache = targets.curvature_cache;
         Array<BakePixel> dst(count), hits(count);
         Array<float> samples(count * channels, 0.0f);
         window.result = samples.data();
@@ -1478,45 +1485,81 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
         const double time_populate_start = BLI_time_now_seconds();
         RE_bake_pixels_populate(
             cage_mesh && !cage ? cage_mesh : mesh, dst.data(), count, &window, bkr->uv_layer, 0);
-        if (!RE_bake_pixels_populate_from_objects(mesh,
-                                                  dst.data(),
-                                                  hits.data(),
-                                                  sources,
-                                                  source_count,
-                                                  count,
-                                                  cage != nullptr,
-                                                  bkr->cage_extrusion,
-                                                  bkr->max_ray_distance,
-                                                  low->object_to_world().ptr(),
-                                                  (cage ? cage : low)->object_to_world().ptr(),
-                                                  cage_mesh))
-        {
-          return false;
-        }
-        time_populate += BLI_time_now_seconds() - time_populate_start;
-        const double time_engine_start = BLI_time_now_seconds();
-        Array<bool> used(source_count, false);
-        for (const BakePixel &hit : hits) {
-          if (hit.primitive_id >= 0) {
-            used[hit.object_id] = true;
-          }
-        }
-        for (int i = 0; i < source_count; i++) {
-          if (used[i] && !RE_bake_engine(bkr->render,
-                                         depsgraph,
-                                         sources[i].ob_eval,
-                                         i,
-                                         hits.data(),
-                                         &window,
-                                         bkr->pass_type,
-                                         bkr->pass_filter,
-                                         true,
-                                         window.result))
+        /* Preserve first-hit coverage while compositing opacity front to back. */
+        const bool layered = alpha && !geometry_mask;
+        Array<float> offsets(layered ? count : 0, 0.0f);
+        Array<float> opacity(layered ? count : 0, -1.0f);
+        constexpr int max_alpha_layers = 32;
+        for (int layer = 0; layer < max_alpha_layers; layer++) {
+          const double populate_start = layer ? BLI_time_now_seconds() : time_populate_start;
+          if (!RE_bake_pixels_populate_from_objects(mesh,
+                                                    dst.data(),
+                                                    hits.data(),
+                                                    sources,
+                                                    source_count,
+                                                    count,
+                                                    cage != nullptr,
+                                                    bkr->cage_extrusion,
+                                                    bkr->max_ray_distance,
+                                                    low->object_to_world().ptr(),
+                                                    (cage ? cage : low)->object_to_world().ptr(),
+                                                    cage_mesh,
+                                                    layered ? offsets.data() : nullptr))
           {
             return false;
           }
+          time_populate += BLI_time_now_seconds() - populate_start;
+          const double time_engine_start = BLI_time_now_seconds();
+          Array<bool> used(source_count, false);
+          for (const BakePixel &hit : hits) {
+            if (hit.primitive_id >= 0) {
+              used[hit.object_id] = true;
+            }
+          }
+          for (int i = 0; i < source_count; i++) {
+            if (geometry_mask || !used[i]) {
+              continue;
+            }
+            if (!RE_bake_engine(bkr->render,
+                                depsgraph,
+                                sources[i].ob_eval,
+                                i,
+                                hits.data(),
+                                &window,
+                                bkr->pass_type,
+                                bkr->pass_filter,
+                                true,
+                                window.result))
+            {
+              return false;
+            }
+          }
+          targets.curvature_cache = window.curvature_cache;
+          time_engine += BLI_time_now_seconds() - time_engine_start;
+          if (!layered) {
+            break;
+          }
+          bool more = false;
+          for (int k = 0; k < count; k++) {
+            if (hits[k].primitive_id < 0) {
+              dst[k].primitive_id = -1;
+              continue;
+            }
+            float &value = opacity[k];
+            value = std::max(value, 0.0f);
+            value += (1.0f - value) * samples[k * channels];
+            if (value >= 1.0f) {
+              dst[k].primitive_id = -1;
+            }
+            else {
+              more = true;
+            }
+          }
+          if (!more || bake_has_been_canceled(bkr)) {
+            break;
+          }
+          samples.fill(0.0f);
         }
-        time_engine += BLI_time_now_seconds() - time_engine_start;
         const double time_resolve_start = BLI_time_now_seconds();
         if (bkr->pass_type == SCE_PASS_NORMAL) {
           if (bkr->normal_space == R_BAKE_SPACE_TANGENT) {
@@ -1532,17 +1575,13 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
             RE_bake_normal_world_to_object(
                 dst.data(), count, channels, window.result, low, bkr->normal_swizzle);
           }
-          else if (bkr->normal_swizzle[0] != R_BAKE_POSX ||
-                   bkr->normal_swizzle[1] != R_BAKE_POSY || bkr->normal_swizzle[2] != R_BAKE_POSZ)
-          {
-            RE_bake_normal_world_to_world(
-                dst.data(), count, channels, window.result, bkr->normal_swizzle);
-          }
+          /* World normals are averaged and normalized in world space during resolve,
+           * then swizzled and encoded once per texel. */
         }
         for (int j = 0; j < tile.height; j += aa) {
           for (int i = 0; i < tile.width; i += aa) {
             const size_t out = image.offset + (y + j / aa) * image.width + x + i / aa;
-            /* Resolve over the valid spatial samples only. Subpixels outside the UV
+            /* Except for Alpha coverage, resolve over the valid spatial samples only. Subpixels outside the UV
              * island or whose projection ray missed the source are not samples at all;
              * including them as black darkened every partially covered texel and the
              * margins then propagated that contaminated color. A valid sample whose
@@ -1552,19 +1591,31 @@ static bool bake_projected_windows(const BakeAPIRender *bkr,
             for (int v = 0; v < aa; v++) {
               for (int u = 0; u < aa; u++) {
                 const int k = (j + v) * tile.width + i + u;
-                if (hits[k].primitive_id < 0) {
+                if (layered ? opacity[k] < 0.0f : hits[k].primitive_id < 0) {
                   continue;
                 }
                 hit_count++;
                 mask[out] = FILTER_MASK_USED;
                 for (int c = 0; c < channels; c++) {
-                  targets.result[out * channels + c] += samples[k * channels + c];
+                  const float sample = layered ? opacity[k] : samples[k * channels + c];
+                  targets.result[out * channels + c] += geometry_mask ? 1.0f : sample;
                 }
               }
             }
             if (hit_count != 0) {
               for (int c = 0; c < channels; c++) {
-                targets.result[out * channels + c] /= float(hit_count);
+                /* Misses contribute transparent black to silhouette coverage. */
+                const int divisor = alpha && source != EEVEE_ALPHA_MATERIAL ? aa * aa : hit_count;
+                targets.result[out * channels + c] /= float(divisor);
+              }
+              if (bkr->pass_type == SCE_PASS_NORMAL &&
+                  bkr->normal_space == R_BAKE_SPACE_WORLD && channels >= 3)
+              {
+                float *dst = targets.result + out * channels;
+                const float normal[3] = {dst[0], dst[1], dst[2]};
+                float encoded[3];
+                RE_bake_normal_world_compress(normal, encoded, bkr->normal_swizzle);
+                copy_v3_v3(dst, encoded);
               }
             }
           }
@@ -1960,12 +2011,8 @@ static bool bake(const BakeAPIRender *bkr,
   if (ok && !windows && bkr->pass_type == SCE_PASS_NORMAL) {
     switch (bkr->normal_space) {
       case R_BAKE_SPACE_WORLD: {
-        /* Cycles internal format */
-        if ((bkr->normal_swizzle[0] == R_BAKE_POSX) && (bkr->normal_swizzle[1] == R_BAKE_POSY) &&
-            (bkr->normal_swizzle[2] == R_BAKE_POSZ))
-        {
-          break;
-        }
+        /* Both Cycles and EEVEE return world-space normals; normalize and encode them
+         * with the configured swizzle, including the default +X +Y +Z layout. */
         RE_bake_normal_world_to_world(pixel_array_low,
                                       targets.pixels_num,
                                       targets.channels_num,
@@ -2047,6 +2094,20 @@ static bool bake(const BakeAPIRender *bkr,
   }
   else {
     /* save the results */
+    if (eevee_image && bkr->pass_type == SCE_PASS_ALPHA) {
+      const SceneEEVEE &settings = scene->eevee;
+      for (const int64_t i : IndexRange(targets.pixels_num)) {
+        float *pixel = targets.result + i * targets.channels_num;
+        float value = coverage[i] ? pixel[0] : 0.0f;
+        if (settings.use_bake_alpha_binary) {
+          value = value > 0.0f && value >= settings.bake_alpha_threshold ? 1.0f : 0.0f;
+        }
+        pixel[0] = pixel[1] = pixel[2] = settings.use_bake_alpha_invert ? 1.0f - value : value;
+        if (targets.channels_num == 4) {
+          pixel[3] = 1.0f;
+        }
+      }
+    }
     ok = bake_targets_output(bkr,
                              &targets,
                              ob_low,
@@ -2111,7 +2172,8 @@ static void bake_init_api_data(wmOperator *op, bContext *C, BakeAPIRender *bkr)
 
   bkr->pass_type = RNA_enum_get<eScenePassType>(op->ptr, "type");
   bkr->pass_filter = RNA_enum_get(op->ptr, "pass_filter");
-  bkr->margin = RNA_int_get(op->ptr, "margin");
+  /* Dilation would grow silhouettes into holes in the alpha mask. */
+  bkr->margin = bkr->pass_type == SCE_PASS_ALPHA ? 0 : RNA_int_get(op->ptr, "margin");
   bkr->margin_type = RNA_enum_get<eBakeMarginType>(op->ptr, "margin_type");
 
   bkr->save_mode = RNA_enum_get<eBakeSaveMode>(op->ptr, "save_mode");

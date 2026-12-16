@@ -106,12 +106,12 @@ enum eScenePassType : uint32_t {
   SCE_PASS_POSITION = (1 << 7),
   SCE_PASS_NORMAL = (1 << 8),
   SCE_PASS_VECTOR = (1 << 9),
-  SCE_PASS_UNUSED_5 = (1 << 10), /* REFRACT */
+  SCE_PASS_ALPHA = (1 << 10),
   SCE_PASS_INDEXOB = (1 << 11),
   SCE_PASS_UV = (1 << 12),
-  SCE_PASS_UNUSED_6 = (1 << 13), /* INDIRECT */
+  SCE_PASS_CURVATURE = (1 << 13),
   SCE_PASS_MIST = (1 << 14),
-  SCE_PASS_UNUSED_7 = (1 << 15), /* RAYHITS */
+  SCE_PASS_THICKNESS = (1 << 15),
   SCE_PASS_EMIT = (1 << 16),
   SCE_PASS_ENVIRONMENT = (1 << 17),
   SCE_PASS_INDEXMA = (1 << 18),

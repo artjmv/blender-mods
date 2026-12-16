@@ -31,6 +31,9 @@ class Instance;
 struct BakeUniform;
 struct Surfel;
 
+/** Same layout as AO, but only the source object, with translation removed for precision. */
+Vector<float4> bake_exit_tree(const Object &object, const Mesh &mesh);
+
 /** Capture and resolve must agree on the number of directional moments per texel. */
 struct BakeIndirectOptions {
   bool shadow_reference;

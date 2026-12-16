@@ -328,7 +328,8 @@ static bool cast_ray_highpoly(const bke::bvh::Tree **treeData,
                               const float co[3],
                               const float dir[3],
                               const int pixel_id,
-                              const float max_ray_distance)
+                              const float max_ray_distance,
+                              float *ray_offset)
 {
   int hit_mesh = -1;
   float hit_distance_squared = max_ray_distance * max_ray_distance;
@@ -368,6 +369,12 @@ static bool cast_ray_highpoly(const bke::bvh::Tree **treeData,
   }
 
   if (hit_mesh != -1) {
+    if (ray_offset) {
+      /* Resume behind this layer, retaining the original world-space distance limit. */
+      const float distance = sqrtf(hit_distance_squared);
+      const float scale = max_ff(fabsf(co[0]), max_ff(fabsf(co[1]), fabsf(co[2])));
+      *ray_offset += distance + 8.0f * FLT_EPSILON * max_ff(0.01f, max_ff(scale, distance));
+    }
     int primitive_id_high = hits[hit_mesh]->index;
     TriTessFace *triangle_high = &triangles[hit_mesh][primitive_id_high];
     BakePixel *pixel_low = &pixel_array_low[pixel_id];
@@ -550,7 +557,8 @@ bool RE_bake_pixels_populate_from_objects(Mesh *me_low,
                                           const float max_ray_distance,
                                           const float mat_low[4][4],
                                           const float mat_cage[4][4],
-                                          Mesh *me_cage)
+                                          Mesh *me_cage,
+                                          float *ray_offsets)
 {
   float imat_low[4][4];
   bool is_cage = me_cage != nullptr;
@@ -630,6 +638,14 @@ bool RE_bake_pixels_populate_from_objects(Mesh *me_low,
         tri_low = &tris_low[primitive_id];
       }
 
+      const float offset = ray_offsets ? ray_offsets[i] : 0.0f;
+      if (offset > 0.0f) {
+        if (max_ray_distance > 0.0f && offset >= max_ray_distance) {
+          pixel_array_to[i].primitive_id = -1;
+          continue;
+        }
+        madd_v3_v3fl(co, dir, offset);
+      }
       /* cast ray */
       if (!cast_ray_highpoly(treeData.data(),
                              tri_low,
@@ -643,7 +659,8 @@ bool RE_bake_pixels_populate_from_objects(Mesh *me_low,
                              co,
                              dir,
                              i,
-                             max_ray_distance))
+                             max_ray_distance > 0.0f ? max_ray_distance - offset : 0.0f,
+                             ray_offsets ? &ray_offsets[i] : nullptr))
       {
         /* if it fails mask out the original pixel array */
         pixel_array_from[i].primitive_id = -1;
@@ -1082,6 +1099,16 @@ void RE_bake_normal_world_to_object(const BakePixel pixel_array[],
   }
 }
 
+void RE_bake_normal_world_compress(const float normal[3],
+                                   float result[3],
+                                   const eBakeNormalSwizzle normal_swizzle[3])
+{
+  float nor[3];
+  copy_v3_v3(nor, normal);
+  normalize_v3(nor);
+  normal_compress(result, nor, normal_swizzle);
+}
+
 void RE_bake_normal_world_to_world(const BakePixel pixel_array[],
                                    const size_t pixels_num,
                                    const int depth,
@@ -1093,6 +1120,7 @@ void RE_bake_normal_world_to_world(const BakePixel pixel_array[],
   for (i = 0; i < pixels_num; i++) {
     size_t offset;
     float nor[3];
+    float encoded[3];
 
     if (pixel_array[i].primitive_id == -1) {
       continue;
@@ -1101,8 +1129,9 @@ void RE_bake_normal_world_to_world(const BakePixel pixel_array[],
     offset = i * depth;
     copy_v3_v3(nor, &result[offset]);
 
-    /* save back the values */
-    normal_compress(&result[offset], nor, normal_swizzle);
+    /* Normalize before encoding: averaged samples can be shortened vectors. */
+    RE_bake_normal_world_compress(nor, encoded, normal_swizzle);
+    copy_v3_v3(&result[offset], encoded);
   }
 }
 

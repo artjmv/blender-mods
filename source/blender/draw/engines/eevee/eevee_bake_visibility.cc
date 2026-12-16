@@ -331,6 +331,37 @@ static bool bake_mesh_is_closed(const Mesh &mesh)
 
 }  // namespace
 
+Vector<float4> bake_exit_tree(const Object &object, const Mesh &mesh)
+{
+  const double start = BLI_time_now_seconds();
+  const float3x3 linear(object.object_to_world());
+  const bool reverse = math::is_negative(linear);
+  const Span<int> corners = mesh.corner_verts();
+  const Span<float3> positions = mesh.vert_positions();
+  Vector<BakeTriangle> triangles;
+  triangles.reserve(mesh.corner_tris().size());
+  for (const int3 tri : mesh.corner_tris()) {
+    const float3 a = linear * positions[corners[tri.x]];
+    const float3 b = linear * positions[corners[tri.y]];
+    const float3 c = linear * positions[corners[tri.z]];
+    triangles.append(BakeTriangle{a, reverse ? c : b, reverse ? b : c});
+  }
+  const double prepared = BLI_time_now_seconds();
+  Vector<float4> tree;
+  if (!triangles.is_empty()) {
+    tree.reserve(5 * triangles.size());
+    bake_visibility_pack(triangles.as_mutable_span(), tree);
+  }
+  if (BLI_getenv("BLENDER_EEVEE_BAKE_STATS")) {
+    printf("Thickness triangles=%d bytes=%lld prepare_ms=%.4f bvh_ms=%.4f\n",
+           int(triangles.size()),
+           static_cast<long long>(tree.size() * sizeof(float4)),
+           (prepared - start) * 1000.0,
+           (BLI_time_now_seconds() - prepared) * 1000.0);
+  }
+  return tree;
+}
+
 bool bake_surface_ao(Depsgraph *depsgraph,
                      const Object &object,
                      const Mesh &mesh,

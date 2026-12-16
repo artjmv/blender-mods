@@ -89,6 +89,7 @@
 #include "RE_pipeline.h"
 
 #include "eevee_bake.hh"
+#include "eevee_bake_curvature.hh"
 #include "eevee_bake_shared.hh"
 #include "eevee_bake_visibility.hh"
 #include "eevee_instance.hh"
@@ -141,6 +142,10 @@ static const char *bake_pass_name_get(const eScenePassType pass_type)
       return "Diffuse Color";
     case SCE_PASS_COMBINED:
       return "Combined";
+    case SCE_PASS_THICKNESS:
+      return "Thickness";
+    case SCE_PASS_CURVATURE:
+      return "Curvature";
     default:
       return "Unknown";
   }
@@ -166,7 +171,8 @@ static bool bake_verts_build(const Mesh &mesh,
                              const BakeTargets &targets,
                              const BakeImage &image,
                              const float3x3 *normal_matrix,
-                             Vector<BakeVert> &verts)
+                             Vector<BakeVert> &verts,
+                             const Span<float3> normal_override = {})
 {
   const bke::AttributeAccessor attributes = mesh.attributes();
   const StringRef raster_name = targets.uv_layer.is_empty() ? StringRef(mesh.active_uv_map_name()) :
@@ -193,7 +199,10 @@ static bool bake_verts_build(const Mesh &mesh,
   bke::mesh::corner_tris_calc(
       mesh.vert_positions(), mesh.faces(), mesh.corner_verts(), corner_tris);
 
-  const Span<float3> normals = normal_matrix ? mesh.corner_normals() : Span<float3>();
+  const Span<float3> normals = normal_matrix ?
+                                    (normal_override.is_empty() ? mesh.corner_normals() :
+                                                                  normal_override) :
+                                    Span<float3>();
   const Span<int> tri_faces = mesh.corner_tri_faces();
   const Span<float3> vert_positions = mesh.vert_positions();
   const Span<int> corner_verts = mesh.corner_verts();
@@ -235,6 +244,13 @@ static bool bake_verts_build(const Mesh &mesh,
       continue;
     }
 
+    float3 face_normal(0.0f);
+    if (normal_matrix) {
+      const float3 pa = vert_positions[corner_verts[tri[0]]];
+      const float3 pb = vert_positions[corner_verts[tri[1]]];
+      const float3 pc = vert_positions[corner_verts[tri[2]]];
+      face_normal = math::normalize(*normal_matrix * math::cross(pb - pa, pc - pa));
+    }
     for (int a = 0; a < 3; a++) {
       const int corner = tri[a];
       const float3 &pos = vert_positions[corner_verts[corner]];
@@ -248,6 +264,7 @@ static bool bake_verts_build(const Mesh &mesh,
       copy_v2_v2(vert.clip, uv);
       if (normal_matrix) {
         copy_v3_v3(vert.nor, math::normalize(*normal_matrix * normals[corner]));
+        copy_v3_v3(vert.geometric_normal, face_normal);
       }
       verts.append(vert);
     }
@@ -281,7 +298,8 @@ static void bake_points_build(const Object &object,
                               const BakeImage &image,
                               const BakePixel *pixels,
                               const int object_id,
-                              Vector<BakeVert> &verts)
+                              Vector<BakeVert> &verts,
+                              const Span<float3> normal_override = {})
 {
   const Span<int3> triangles = mesh.corner_tris();
   const int triangles_num = int(triangles.size());
@@ -290,7 +308,8 @@ static void bake_points_build(const Object &object,
   }
   const Span<int> corner_verts = mesh.corner_verts();
   const Span<float3> positions = mesh.vert_positions();
-  const Span<float3> corner_normals = mesh.corner_normals();
+  const Span<float3> corner_normals = normal_override.is_empty() ? mesh.corner_normals() :
+                                                                   normal_override;
   const bke::AttributeAccessor attributes = mesh.attributes();
   const StringRefNull uv_map_name = mesh.default_uv_map_name();
   const VArraySpan<float2> uv_map = *attributes.lookup<float2>(uv_map_name,
@@ -388,6 +407,8 @@ static int bake_material_channel_get(const eScenePassType pass_type)
   switch (pass_type) {
     case SCE_PASS_NORMAL:
       return BAKE_MATERIAL_NORMAL;
+    case SCE_PASS_ALPHA:
+      return BAKE_MATERIAL_ALPHA;
     case SCE_PASS_ROUGHNESS:
       return BAKE_MATERIAL_ROUGHNESS;
     case SCE_PASS_SHADOW:
@@ -436,6 +457,42 @@ static const BakeSceneBvh &bake_scene_bvh_get(BakeTargets &targets, Depsgraph *d
   cache->valid = bake_scene_bvh_build(depsgraph, cache->tree);
   targets.scene_cache = cache;
   return *cache;
+}
+
+/** Curvature BVH cached across the windows and images baked from the same object. */
+struct BakeCurvatureCache {
+  const Object *object = nullptr;
+  bool smooth_normals = false;
+  bool thickness = false;
+  BakeCurvatureBvh bvh;
+};
+
+static const BakeCurvatureBvh &bake_curvature_bvh_get(BakeTargets &targets,
+                                                     const Object &object,
+                                                     const Mesh &mesh,
+                                                     const bool thickness,
+                                                     const bool smooth_normals)
+{
+  if (targets.curvature_cache) {
+    const auto *existing = static_cast<const BakeCurvatureCache *>(targets.curvature_cache.get());
+    if (existing->object == &object && existing->smooth_normals == smooth_normals &&
+        existing->thickness == thickness) {
+      return existing->bvh;
+    }
+  }
+  auto cache = std::make_shared<BakeCurvatureCache>();
+  cache->object = &object;
+  cache->smooth_normals = smooth_normals;
+  cache->thickness = thickness;
+  if (thickness) {
+    cache->bvh.tree = bake_exit_tree(object, mesh);
+    cache->bvh.valid = !cache->bvh.tree.is_empty();
+  }
+  else {
+    bake_curvature_bvh_build(object, mesh, smooth_normals, cache->bvh);
+  }
+  targets.curvature_cache = cache;
+  return cache->bvh;
 }
 
 /** Draw mesh surface materials in the active UV map instead of camera space. */
@@ -2026,7 +2083,9 @@ void bake_from_object(RenderEngine *engine,
   const bool material_pass = channel >= 0;
   const int shader_pass = bake_shader_pass_get(scene_pass);
   const bool environment = scene_pass == SCE_PASS_ENVIRONMENT;
-  if (!material_pass && !environment && shader_pass == -1) {
+  const bool thickness = scene_pass == SCE_PASS_THICKNESS;
+  const bool geometry_pass = thickness || scene_pass == SCE_PASS_CURVATURE;
+  if (!material_pass && !environment && shader_pass == -1 && !geometry_pass) {
     BKE_reportf(engine->reports,
                 RPT_ERROR,
                 "EEVEE bake: the \"%s\" pass is not supported yet",
@@ -2070,14 +2129,56 @@ void bake_from_object(RenderEngine *engine,
   /* Diffuse and Glossy rasterize their lighting in UV space, which is the readback pass that
    * reports progress per row. */
   const bool surface_uv = channel == BAKE_MATERIAL_DIFFUSE || channel == BAKE_MATERIAL_GLOSSY;
+  const bool report_rows = surface_uv || geometry_pass;
+
+  const BakeCurvatureBvh *curv_bvh = nullptr;
+  bool curvature_smooth = true;
+  if (geometry_pass) {
+    const SceneEEVEE &eevee_settings = RE_GetScene(engine->re)->eevee;
+    curvature_smooth = thickness ? eevee_settings.use_bake_thickness_smooth_normals != 0 :
+                                   eevee_settings.use_bake_curvature_smooth_normals != 0;
+    if (thickness && eevee_settings.bake_thickness_min_distance >=
+                         eevee_settings.bake_thickness_max_distance)
+    {
+      BKE_report(engine->reports, RPT_ERROR, "Thickness: Max Distance must exceed Min Distance");
+      return;
+    }
+    curv_bvh = &bake_curvature_bvh_get(*targets, *object, *mesh, thickness, curvature_smooth);
+    if (!curv_bvh->valid) {
+      BKE_report(engine->reports,
+                 RPT_ERROR,
+                 "EEVEE bake: could not build the geometry BVH for this object");
+      return;
+    }
+    if (curv_bvh->tree.size() >= (int64_t(1) << 24)) {
+      BKE_report(engine->reports,
+                 RPT_ERROR,
+                 "EEVEE bake: the geometry BVH exceeds the addressable range");
+      return;
+    }
+  }
 
   Vector<BakeVert> verts;
   if (projected && !material_pass && !ao) {
     bake_points_build(
-        *object, *mesh, image, engine->bake.pixels + image.offset, engine->bake.object_id, verts);
+        *object,
+        *mesh,
+        image,
+        engine->bake.pixels + image.offset,
+        engine->bake.object_id,
+        verts,
+        curv_bvh ? Span<float3>(curv_bvh->corner_normals) : Span<float3>());
   }
   else {
-    if (!material_pass && !ao && !bake_verts_build(*mesh, *targets, image, nullptr, verts)) {
+    const float3x3 normal_matrix = math::transpose(float3x3(object->world_to_object()));
+    if (!material_pass && !ao &&
+        !bake_verts_build(*mesh,
+                          *targets,
+                          image,
+                          geometry_pass ? &normal_matrix : nullptr,
+                          verts,
+                          curv_bvh ? Span<float3>(curv_bvh->corner_normals) : Span<float3>()))
+    {
       BKE_reportf(engine->reports,
                   RPT_ERROR,
                   "EEVEE bake: object \"%s\" has no UV map to bake to",
@@ -2160,7 +2261,92 @@ void bake_from_object(RenderEngine *engine,
   gpu::Shader *shader = nullptr;
   gpu::UniformBuf *ubo = nullptr;
   gpu::Batch *batch = nullptr;
-  if (!material_pass && !environment) {
+  gpu::StorageBuf *curv_tree_buf = nullptr;
+  if (geometry_pass) {
+    const SceneEEVEE &eevee = RE_GetScene(engine->re)->eevee;
+    const bool smooth_normals = curvature_smooth;
+    const BakeCurvatureBvh &bvh = *curv_bvh;
+    if (bvh.tree.size() * sizeof(float4) > GPU_max_storage_buffer_size()) {
+      BKE_report(engine->reports,
+                 RPT_ERROR,
+                 "EEVEE bake: the geometry BVH exceeds the GPU storage buffer limit");
+      return;
+    }
+    shader = GPU_shader_create_from_info_name(thickness ? "eevee_bake_thickness" :
+                                                          "eevee_bake_curvature");
+    if (shader == nullptr) {
+      BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the geometry shader");
+      return;
+    }
+    CurvatureUniform curv_uni = {};
+    curv_uni.model_matrix = float4x4(object->object_to_world());
+    if (thickness) {
+      curv_uni.model_matrix.location() = float3(0.0f);
+      const float diagonal = math::length(bvh.tree[1].xyz() - bvh.tree[0].xyz());
+      const float scale = eevee.use_bake_thickness_relative ? diagonal : 1.0f;
+      const float sine = sinf(0.5f * eevee.bake_thickness_spread);
+      curv_uni.params0 = float4(image.uv_offset[0],
+                                image.uv_offset[1],
+                                float(bvh.tree.size()),
+                                sine == 0.0f ? 1.0f : float(eevee.bake_thickness_samples));
+      curv_uni.params1 = float4(eevee.bake_thickness_min_distance * scale,
+                                std::max(eevee.bake_thickness_max_distance * scale, 1e-30f),
+                                sine * sine,
+                                float(smooth_normals));
+      curv_uni.params2.x = float(eevee.use_bake_thickness_invert);
+    }
+    else {
+      const bool relative = eevee.use_bake_curvature_relative != 0;
+      const auto resolve_radius = [&](const float value) {
+        const float radius = relative ? value * bvh.max_extent : value;
+        return std::max(radius, std::max(bvh.max_extent * 1e-5f, 1e-6f));
+      };
+      const float radius = resolve_radius(eevee.bake_curvature_radius);
+      const float radius_fine = resolve_radius(eevee.bake_curvature_fine_radius);
+      const float radius_medium = resolve_radius(eevee.bake_curvature_medium_radius);
+      const float radius_large = resolve_radius(eevee.bake_curvature_large_radius);
+      const bool multiscale = eevee.use_bake_curvature_multiscale != 0;
+      curv_uni.params0 = float4(image.uv_offset[0],
+                                image.uv_offset[1],
+                                float(eevee.bake_curvature_mode),
+                                float(clamp_i(eevee.bake_curvature_samples, 1, 1024)));
+      curv_uni.params1 = float4(radius,
+                                eevee.bake_curvature_intensity,
+                                eevee.bake_curvature_contrast,
+                                eevee.bake_curvature_bias);
+      curv_uni.params2 = float4(eevee.bake_curvature_convex_intensity,
+                                eevee.bake_curvature_concave_intensity,
+                                eevee.use_bake_curvature_invert ? 1.0f : 0.0f,
+                                multiscale ? 1.0f : 0.0f);
+      curv_uni.params3 = float4(
+          radius_fine, radius_medium, radius_large, float(bvh.tree.size()));
+      curv_uni.params4 = float4(eevee.bake_curvature_fine_weight,
+                                eevee.bake_curvature_medium_weight,
+                                eevee.bake_curvature_large_weight,
+                                smooth_normals ? 1.0f : 0.0f);
+      if (BLI_getenv("BLENDER_EEVEE_BAKE_STATS")) {
+        printf("Bake curvature tris=%d tree=%zu tree_kb=%.1f smooth=%d mode=%d samples=%.0f "
+               "radius=%.5f multiscale=%d keys=(%.1f,%.1f,%.1f)\n",
+               int(mesh->corner_tris().size()),
+               bvh.tree.size(),
+               bvh.tree.size() * sizeof(float4) / 1024.0,
+               int(smooth_normals),
+               eevee.bake_curvature_mode,
+               curv_uni.params0.w,
+               radius,
+               int(multiscale),
+               curv_uni.params4.x,
+               curv_uni.params4.y,
+               curv_uni.params4.z);
+      }
+    }
+    ubo = GPU_uniformbuf_create_ex(
+        sizeof(CurvatureUniform), &curv_uni, "eevee_bake_curvature_uniform");
+    curv_tree_buf = GPU_storagebuf_create_ex(
+        bvh.tree.size() * sizeof(float4), bvh.tree.data(), GPU_USAGE_STATIC, "Bake geometry tree");
+    batch = bake_batch_create(verts, projected);
+  }
+  else if (!material_pass && !environment) {
     shader = GPU_shader_create_from_info_name("eevee_bake_data");
     if (shader == nullptr) {
       BKE_report(engine->reports, RPT_ERROR, "EEVEE bake: failed to compile the bake shader");
@@ -2191,6 +2377,10 @@ void bake_from_object(RenderEngine *engine,
                                                  err_out);
   if (offscreen == nullptr) {
     BKE_reportf(engine->reports, RPT_ERROR, "EEVEE bake: %s", err_out);
+    if (curv_tree_buf) {
+      GPU_storagebuf_unbind(curv_tree_buf);
+      GPU_storagebuf_free(curv_tree_buf);
+    }
     if (batch) {
       GPU_batch_discard(batch);
       GPU_uniformbuf_free(ubo);
@@ -2199,7 +2389,7 @@ void bake_from_object(RenderEngine *engine,
     return;
   }
 
-  if (surface_uv) {
+  if (report_rows) {
     RE_engine_update_progress(engine, 0.75f);
   }
   GPU_offscreen_bind(offscreen, false);
@@ -2218,7 +2408,73 @@ void bake_from_object(RenderEngine *engine,
 
   GPU_framebuffer_clear_color(GPU_framebuffer_active_get(), double4(0.0));
   Array<uint64_t> coverage;
-  if (material_pass || environment) {
+  const bool measure_thickness = thickness && BLI_getenv("BLENDER_EEVEE_BAKE_STATS");
+  const double trace_start = measure_thickness ? BLI_time_now_seconds() : 0.0;
+  if (geometry_pass) {
+    const int ubo_binding = GPU_shader_get_ubo_binding(shader, "curv_uni");
+    int tree_binding = GPU_shader_get_ssbo_binding(shader, "curv_tree");
+    if (tree_binding < 0) {
+      tree_binding = 0;
+    }
+    const auto bind_curvature_resources = [&]() {
+      GPU_batch_set_shader(batch, shader);
+      if (ubo_binding >= 0) {
+        GPU_uniformbuf_bind(ubo, ubo_binding);
+      }
+      GPU_storagebuf_bind(curv_tree_buf, tree_binding);
+    };
+    bind_curvature_resources();
+    /* Bound each GPU submission so progress and Escape remain responsive at high sample
+     * counts or resolutions. Scissoring keeps the result identical to a single draw. */
+    const SceneEEVEE &settings = RE_GetScene(engine->re)->eevee;
+    const int rays = thickness ? (settings.bake_thickness_spread == 0.0f ?
+                                      1 : settings.bake_thickness_samples) :
+                                 settings.bake_curvature_samples;
+    const int64_t row_cost = int64_t(tex_width) * clamp_i(rays, 1, 1024);
+    const int64_t budget = (thickness ? 4LL : 16LL) * 1024 * 1024;
+    const int strip_rows = int(std::clamp<int64_t>(
+        budget / std::max<int64_t>(1, row_cost), 1, tex_height));
+    if (strip_rows < tex_height) {
+      gpu::FrameBuffer *target = GPU_framebuffer_active_get();
+      const bool interactive = !BLI_thread_is_main();
+      double last_yield = BLI_time_now_seconds();
+      GPU_scissor_test(true);
+      for (int y = 0; y < tex_height; y += strip_rows) {
+        if (RE_engine_test_break(engine)) {
+          break;
+        }
+        const int rows = std::min(strip_rows, tex_height - y);
+        GPU_scissor(0, y, tex_width, rows);
+        GPU_batch_draw(batch);
+        GPU_flush();
+        if (interactive) {
+          GPU_finish();
+          GPU_render_step();
+        }
+        if (interactive && BLI_time_now_seconds() - last_yield >= 0.1) {
+          DRW_render_context_disable(engine->re);
+          DRW_render_context_enable(engine->re);
+          GPU_framebuffer_bind(target);
+          GPU_framebuffer_viewport_set(target, 0, 0, tex_width, tex_height);
+          GPU_scissor_test(true);
+          bind_curvature_resources();
+          last_yield = BLI_time_now_seconds();
+        }
+        RE_engine_update_progress(
+            engine, 0.25f + 0.5f * float(y + rows) / float(tex_height));
+        if (interactive) {
+          GPU_render_step();
+        }
+      }
+      GPU_scissor_test(false);
+      GPU_framebuffer_bind(target);
+      GPU_framebuffer_viewport_set(target, 0, 0, tex_width, tex_height);
+    }
+    else {
+      GPU_batch_draw(batch);
+    }
+  }
+  else if (material_pass || environment) {
     const int2 extent(tex_width, tex_height);
     const bool success =
         environment ?
@@ -2228,6 +2484,10 @@ void bake_from_object(RenderEngine *engine,
     if (!success) {
       GPU_offscreen_unbind(offscreen, false);
       GPU_offscreen_free(offscreen);
+      if (curv_tree_buf) {
+        GPU_storagebuf_unbind(curv_tree_buf);
+        GPU_storagebuf_free(curv_tree_buf);
+      }
       return;
     }
   }
@@ -2242,6 +2502,12 @@ void bake_from_object(RenderEngine *engine,
     GPU_batch_draw(batch);
   }
   GPU_finish();
+  if (measure_thickness) {
+    printf("Thickness draw_sync_ms=%.4f\n", (BLI_time_now_seconds() - trace_start) * 1000.0);
+  }
+  if (curv_tree_buf) {
+    GPU_storagebuf_unbind(curv_tree_buf);
+  }
   GPU_offscreen_unbind(offscreen, false);
 
   /* Read complete sample rows in strips. A single 64x readback of a 2K bake would require
@@ -2269,7 +2535,7 @@ void bake_from_object(RenderEngine *engine,
     const float *pixels = readback.data();
     const int channels_num = targets->channels_num;
 
-    if (surface_uv) {
+    if (report_rows) {
       RE_engine_update_progress(
           engine, 0.75f + 0.25f * float(start + count) / float(height));
     }
@@ -2309,7 +2575,17 @@ void bake_from_object(RenderEngine *engine,
             }
           }
           if (valid_count > 0) {
-            accumulated /= float(valid_count);
+            if (channel == BAKE_MATERIAL_ALPHA &&
+                scene->eevee.bake_alpha_source != EEVEE_ALPHA_MATERIAL)
+            {
+              if (scene->eevee.bake_alpha_source == EEVEE_ALPHA_GEOMETRY) {
+                accumulated = float4(float(valid_count));
+              }
+              accumulated /= float(aa_samples * aa_samples);
+            }
+            else {
+              accumulated /= float(valid_count);
+            }
             if (channel == BAKE_MATERIAL_NORMAL) {
               const float3 normal = math::normalize(
                   float3(accumulated.x, accumulated.y, accumulated.z));
@@ -2339,6 +2615,9 @@ void bake_from_object(RenderEngine *engine,
   }
 
   GPU_offscreen_free(offscreen);
+  if (curv_tree_buf) {
+    GPU_storagebuf_free(curv_tree_buf);
+  }
   if (batch) {
     GPU_batch_discard(batch);
     GPU_uniformbuf_free(ubo);

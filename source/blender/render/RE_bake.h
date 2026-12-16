@@ -46,6 +46,9 @@ struct BakeTargets {
   /** Engine-owned scene data (packed bake BVH) shared by the windows of one bake operation. */
   std::shared_ptr<void> scene_cache;
 
+  /** Engine-owned curvature geometry cached across windows and images of one bake operation. */
+  std::shared_ptr<void> curvature_cache;
+
   /* Raster window within a supersampled tile. Zero extent uses the full image. */
   int raster_width = 0, raster_height = 0;
   int raster_x = 0, raster_y = 0;
@@ -129,7 +132,8 @@ bool RE_bake_pixels_populate_from_objects(struct Mesh *me_low,
                                           float max_ray_distance,
                                           const float mat_low[4][4],
                                           const float mat_cage[4][4],
-                                          struct Mesh *me_cage);
+                                          struct Mesh *me_cage,
+                                          float *ray_offsets = nullptr);
 
 void RE_bake_pixels_populate(struct Mesh *mesh,
                              struct BakePixel *pixel_array,
@@ -169,6 +173,13 @@ void RE_bake_normal_world_to_world(const BakePixel pixel_array[],
                                    size_t pixels_num,
                                    int depth,
                                    float result[],
+                                   const eBakeNormalSwizzle normal_swizzle[3]);
+/**
+ * Normalize a world-space normal, apply the channel swizzle and encode it
+ * as RGB = normal * 0.5 + 0.5 without color transforms.
+ */
+void RE_bake_normal_world_compress(const float normal[3],
+                                   float result[3],
                                    const eBakeNormalSwizzle normal_swizzle[3]);
 
 void RE_bake_ibuf_clear(struct Image *image, bool is_tangent);

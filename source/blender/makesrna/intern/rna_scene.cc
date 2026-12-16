@@ -437,8 +437,13 @@ const EnumPropertyItem rna_enum_image_color_depth_items[] = {
 };
 
 const EnumPropertyItem rna_enum_normal_space_items[] = {
-    {R_BAKE_SPACE_OBJECT, "OBJECT", 0, "Object", "Bake the normals in object space"},
     {R_BAKE_SPACE_TANGENT, "TANGENT", 0, "Tangent", "Bake the normals in tangent space"},
+    {R_BAKE_SPACE_OBJECT, "OBJECT", 0, "Object", "Bake the normals in object space"},
+    {R_BAKE_SPACE_WORLD,
+     "WORLD",
+     0,
+     "World",
+     "Bake the normals in world space, aligned to the scene axes"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -8664,6 +8669,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {EEVEE_BAKE_NORMAL, "NORMAL", 0, "Normal", "Bake the world space normals"},
       {EEVEE_BAKE_POSITION, "POSITION", 0, "Position", "Bake the world space positions"},
       {EEVEE_BAKE_UV, "UV", 0, "UV", "Bake the UV coordinates"},
+      {EEVEE_BAKE_ALPHA, "ALPHA", 0, "Alpha", "Bake surface opacity as a grayscale mask"},
       {EEVEE_BAKE_ROUGHNESS, "ROUGHNESS", 0, "Roughness", "Bake the material roughness"},
       {EEVEE_BAKE_ENVIRONMENT,
        "ENVIRONMENT",
@@ -8674,6 +8680,19 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       {EEVEE_BAKE_DIFFUSE, "DIFFUSE", 0, "Diffuse", "Bake diffuse lighting or material color"},
       {EEVEE_BAKE_GLOSSY, "GLOSSY", 0, "Glossy", "Bake glossy lighting or material color"},
       {EEVEE_BAKE_TRANSMISSION, "TRANSMISSION", 0, "Transmission", "Bake transmission lighting or material color"},
+      {EEVEE_BAKE_THICKNESS, "THICKNESS", 0, "Thickness", "Bake inward exit distances"},
+      {EEVEE_BAKE_CURVATURE,
+       "CURVATURE",
+       0,
+       "Curvature",
+       "Bake geometric surface curvature: convex white, concave black, flat neutral gray"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem eevee_bake_curvature_mode_items[] = {
+      {0, "COMBINED", 0, "Combined", "Convex regions white, concave regions black, flat neutral gray"},
+      {1, "CONVEX", 0, "Convex", "Mask of edges and convex regions"},
+      {2, "CONCAVE", 0, "Concave", "Mask of cavities and concave regions"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -8841,6 +8860,186 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_enum_sdna(prop, nullptr, "bake_type");
   RNA_def_property_enum_items(prop, eevee_bake_type_items);
   RNA_def_property_ui_text(prop, "Bake Type", "Type of pass to bake");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem alpha_sources[] = {
+      {EEVEE_ALPHA_COMBINED, "COMBINED", 0, "Combined", "Opacity including geometric coverage"},
+      {EEVEE_ALPHA_GEOMETRY, "GEOMETRY", 0, "Geometry", "Surface coverage ignoring material opacity"},
+      {EEVEE_ALPHA_MATERIAL, "MATERIAL", 0, "Material", "Average opacity over covered samples only"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "bake_alpha_source", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, alpha_sources);
+  RNA_def_property_ui_text(prop, "Source", "Source of the alpha mask");
+
+  prop = RNA_def_property(srna, "use_bake_alpha_binary", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_alpha_binary", 1);
+  RNA_def_property_ui_text(prop, "Binary", "Threshold the resolved opacity");
+
+  prop = RNA_def_property(srna, "bake_alpha_threshold", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Threshold", "Minimum opacity for an opaque pixel");
+
+  prop = RNA_def_property(srna, "use_bake_alpha_invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_alpha_invert", 1);
+  RNA_def_property_ui_text(prop, "Invert", "Invert the resolved mask");
+
+  prop = RNA_def_property(srna, "bake_thickness_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 1024);
+  RNA_def_property_ui_text(prop, "Samples",
+                           "Cosine-weighted rays per surface point");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_thickness_min_distance", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.0f, 1e10f);
+  RNA_def_property_ui_text(prop, "Min Distance",
+                           "Ignore exits closer than this distance");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_thickness_max_distance", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 1e-9f, 1e10f);
+  RNA_def_property_ui_text(prop, "Max Distance",
+                           "Distance mapped to white; rays without a valid exit saturate");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_thickness_spread", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_range(prop, 0.0f, 3.141592654f);
+  RNA_def_property_ui_text(prop, "Spread Angle",
+                           "Full cone angle; zero casts one inward normal ray");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_thickness_relative", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_thickness_relative", 1);
+  RNA_def_property_ui_text(prop, "Relative to Bounding Box",
+                           "Scale distances by the source world bounding box diagonal");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_thickness_smooth_normals", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_thickness_smooth_normals", 1);
+  RNA_def_property_ui_text(prop, "Use Smooth Normals",
+                           "Guide the cone with evaluated corner normals inside the face");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_thickness_invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_thickness_invert", 1);
+  RNA_def_property_ui_text(prop, "Invert",
+                           "Make thin regions bright");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "bake_curvature_mode");
+  RNA_def_property_enum_items(prop, eevee_bake_curvature_mode_items);
+  RNA_def_property_ui_text(prop, "Mode", "Output encoding of the curvature pass");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_radius", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_radius");
+  RNA_def_property_range(prop, 0.00001f, 1000.0f);
+  RNA_def_property_float_default(prop, 0.01f);
+  RNA_def_property_ui_text(
+      prop,
+      "Radius",
+      "Spatial scale of the curvature probes in world units, or as a fraction of the "
+      "object bounding box when Relative to Bounding Box is enabled");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_curvature_relative", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_curvature_relative", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Relative to Bounding Box",
+      "Express all radii as a fraction of the object bounding box largest extent");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "bake_curvature_samples");
+  RNA_def_property_range(prop, 1, 1024);
+  RNA_def_property_ui_text(prop, "Samples", "Spatial probes distributed around each surface point");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_intensity", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_intensity");
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(prop, "Intensity", "Strength of the curvature response");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_contrast", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_contrast");
+  RNA_def_property_range(prop, 0.1f, 10.0f);
+  RNA_def_property_ui_text(prop, "Contrast", "Power curve applied around the neutral value");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_bias", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_bias");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Bias", "Constant offset added to the final value");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_convex_intensity", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_convex_intensity");
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(prop, "Convex Intensity", "Strength of convex regions");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_concave_intensity", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_concave_intensity");
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(prop, "Concave Intensity", "Strength of concave regions");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_curvature_smooth_normals", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_curvature_smooth_normals", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Use Smooth Normals",
+      "Measure curvature with the evaluated smooth, sharp and custom normals instead of face normals");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_curvature_invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_curvature_invert", 1);
+  RNA_def_property_ui_text(prop, "Invert", "Invert the final grayscale value");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bake_curvature_multiscale", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_bake_curvature_multiscale", 1);
+  RNA_def_property_ui_text(
+      prop, "Enable Multi-Scale", "Combine curvature measured at fine, medium and large radii");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_fine_radius", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_fine_radius");
+  RNA_def_property_range(prop, 0.00001f, 1000.0f);
+  RNA_def_property_ui_text(prop, "Fine Radius", "Fine detail curvature probe radius");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_medium_radius", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_medium_radius");
+  RNA_def_property_range(prop, 0.00001f, 1000.0f);
+  RNA_def_property_ui_text(prop, "Medium Radius", "Medium detail curvature probe radius");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_large_radius", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_large_radius");
+  RNA_def_property_range(prop, 0.00001f, 1000.0f);
+  RNA_def_property_ui_text(prop, "Large Radius", "Large shape curvature probe radius");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_fine_weight", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_fine_weight");
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(prop, "Fine Weight", "Weight of the fine scale");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_medium_weight", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_medium_weight");
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(prop, "Medium Weight", "Weight of the medium scale");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "bake_curvature_large_weight", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_large_weight");
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(prop, "Large Weight", "Weight of the large scale");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "use_combined_bake_albedo", PROP_BOOLEAN, PROP_NONE);

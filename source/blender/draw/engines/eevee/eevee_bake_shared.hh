@@ -37,6 +37,7 @@ static constexpr int BAKE_MATERIAL_TRANSMISSION = 5;
 
 static constexpr int BAKE_MATERIAL_COMBINED = 6;
 static constexpr int BAKE_MATERIAL_SHADOW = 7;
+static constexpr int BAKE_MATERIAL_ALPHA = 8;
 static constexpr int BAKE_DIRECT_DIFFUSE = 1 << 0;
 static constexpr int BAKE_DIRECT_GLOSSY = 1 << 1;
 static constexpr int BAKE_DIRECT_TRANSMISSION = 1 << 2;
@@ -95,6 +96,27 @@ struct BakeUniform {
   /** One of the `BAKE_PASS_*` constants. */
   int pass_type;
   int has_source_uv;
+};
+
+/* Curvature pass modes, shared by RNA, the host and the fragment shader. */
+static constexpr int BAKE_CURVATURE_COMBINED = 0;
+static constexpr int BAKE_CURVATURE_CONVEX = 1;
+static constexpr int BAKE_CURVATURE_CONCAVE = 2;
+
+/* Curvature pass parameters. All fields are float4 so the layout is identical in C++ and BSL. */
+struct CurvatureUniform {
+  /** Object to world matrix, used to rasterize the mesh into the bake UVs. */
+  float4x4 model_matrix;
+  /** x, y: UDIM tile offset. z: mode. w: spatial sample count. */
+  float4 params0;
+  /** x: world probe radius. y: intensity. z: contrast. w: bias. */
+  float4 params1;
+  /** x: convex intensity. y: concave intensity. z: invert. w: multi-scale enabled. */
+  float4 params2;
+  /** x, y, z: fine, medium and large world radii. w: BVH tree size in float4. */
+  float4 params3;
+  /** x, y, z: fine, medium and large weights. w: reference world radius for normalization. */
+  float4 params4;
 };
 
 #ifndef GPU_SHADER

@@ -2740,6 +2740,15 @@ enum eEEVEEBakeType : int {
   EEVEE_BAKE_SHADOW = 9,
   EEVEE_BAKE_AO = 10,
   EEVEE_BAKE_ENVIRONMENT = 11,
+  EEVEE_BAKE_CURVATURE = 12,
+  EEVEE_BAKE_THICKNESS = 13,
+  EEVEE_BAKE_ALPHA = 14,
+};
+
+enum eEEVEEBakeAlphaSource : int8_t {
+  EEVEE_ALPHA_COMBINED = 0,
+  EEVEE_ALPHA_GEOMETRY = 1,
+  EEVEE_ALPHA_MATERIAL = 2,
 };
 
 struct SceneEEVEE {
@@ -2835,6 +2844,43 @@ struct SceneEEVEE {
   int bake_combined_samples = 512;
   /** Transmission lighting samples per texel, distributed over the AA subpixels. */
   int bake_transmission_samples = 512;
+
+  /** Curvature bake mode: 0 combined, 1 convex mask, 2 concave mask. */
+  int bake_curvature_mode = 0;
+  /** Spatial probes per evaluation. */
+  int bake_curvature_samples = 64;
+  /** Probe radius in world units or fraction of the object bounding box max extent. */
+  float bake_curvature_radius = 0.01f;
+  float bake_curvature_intensity = 1.0f;
+  float bake_curvature_contrast = 1.0f;
+  float bake_curvature_bias = 0.0f;
+  float bake_curvature_convex_intensity = 1.0f;
+  float bake_curvature_concave_intensity = 1.0f;
+  float bake_curvature_fine_radius = 0.002f;
+  float bake_curvature_medium_radius = 0.01f;
+  float bake_curvature_large_radius = 0.05f;
+  float bake_curvature_fine_weight = 1.0f;
+  float bake_curvature_medium_weight = 1.0f;
+  float bake_curvature_large_weight = 0.5f;
+  char use_bake_curvature_relative = 1;
+  char use_bake_curvature_smooth_normals = 1;
+  char use_bake_curvature_invert = 0;
+  char use_bake_curvature_multiscale = 0;
+  char _pad_curvature[4] = {};
+
+  int bake_thickness_samples = 64;
+  float bake_thickness_min_distance = 0.0f;
+  float bake_thickness_max_distance = 0.1f;
+  float bake_thickness_spread = 1.570796327f;
+  char use_bake_thickness_relative = 1;
+  char use_bake_thickness_smooth_normals = 1;
+  char use_bake_thickness_invert = 0;
+  eEEVEEBakeAlphaSource bake_alpha_source = EEVEE_ALPHA_COMBINED;
+  char use_bake_alpha_binary = 0;
+  char use_bake_alpha_invert = 0;
+  char _pad_alpha[2] = {};
+  float bake_alpha_threshold = 0.5f;
+  char _pad_alpha_end[4] = {};
 };
 
 struct SceneGpencil {
