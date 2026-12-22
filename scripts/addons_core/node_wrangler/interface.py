@@ -31,6 +31,14 @@ def drawlayout(context, layout, mode='non-panel'):
     col.menu(NWMergeNodesMenu.bl_idname)
     col.separator()
 
+    if tree_type == 'TextureNodeTree':
+        col = layout.column(align=True)
+        col.operator_context = 'INVOKE_DEFAULT'
+        col.operator("node.nw_texture_mapping")
+        col.operator("node.nw_texture_output", text="Connect to Image Output").image = True
+        col.operator("node.nw_bake_selected")
+        col.separator()
+
     if tree_type == 'ShaderNodeTree':
         col = layout.column(align=True)
         col.operator("node.nw_add_texture", icon='NODE_SEL')
@@ -46,6 +54,8 @@ def drawlayout(context, layout, mode='non-panel'):
     col = layout.column(align=True)
     col.menu(NWLinkActiveToSelectedMenu.bl_idname, icon='LINKED')
     if tree_type != 'GeometryNodeTree':
+        if tree_type == 'TextureNodeTree':
+            col.operator_context = 'INVOKE_DEFAULT'
         col.operator("node.nw_link_out", icon='DRIVER')
     col.separator()
 

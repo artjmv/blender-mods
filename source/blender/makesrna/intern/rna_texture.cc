@@ -6,11 +6,15 @@
  * \ingroup RNA
  */
 
+#include <algorithm>
 #include <cfloat>
+#include <climits>
 #include <cstdlib>
 
 #include "DNA_texture_types.h"
 
+#include "BKE_main_invariants.hh"
+#include "BKE_node_tree_update.hh"
 #include "BKE_paint.hh"
 
 #include "BLT_translation.hh"
@@ -65,6 +69,11 @@ const EnumPropertyItem rna_enum_texture_type_items[] = {
      "Procedural - random noise, gives a different result every time, for every frame, for every "
      "pixel"},
     {TEX_STUCCI, "STUCCI", ICON_TEXTURE, "Stucci", "Procedural - create a fractal noise texture"},
+    {TEX_NODES,
+     "NODES",
+     ICON_NODETREE,
+     "Texture Nodes",
+     "Node-based texture evaluated by the Texture Node Editor"},
     {TEX_VORONOI,
      "VORONOI",
      ICON_TEXTURE,
@@ -116,6 +125,7 @@ static const EnumPropertyItem blend_type_items[] = {
 #  include "MEM_guardedalloc.h"
 
 #  include "RNA_access.hh"
+#  include "RNA_prototypes.hh"
 
 #  include "BLI_string.hh"
 
@@ -129,11 +139,11 @@ static const EnumPropertyItem blend_type_items[] = {
 #  include "BKE_node_runtime.hh"
 #  include "BKE_node_tree_update.hh"
 #  include "BKE_texture.h"
+#  include "NOD_texture.h"
 
 #  include "DEG_depsgraph.hh"
 #  include "DEG_depsgraph_build.hh"
 
-#  include "ED_node.hh"
 #  include "ED_render.hh"
 
 namespace blender {
@@ -177,6 +187,13 @@ static void rna_Texture_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
   if (GS(id->name) == ID_TE) {
     Tex *tex = id_cast<Tex *>(ptr->owner_id);
 
+    /* Parameters of procedural texture nodes live on the embedded #Tex storage. Keep the
+     * owning node tree updated so cached previews/viewers are invalidated and redrawn. */
+    if (tex->nodetree != nullptr) {
+      BKE_ntree_update_tag_all(tex->nodetree);
+      BKE_main_ensure_invariants(*bmain, tex->nodetree->id);
+    }
+
     DEG_id_tag_update(&tex->id, 0);
     DEG_id_tag_update(&tex->id, ID_RECALC_EDITORS);
     WM_main_add_notifier(NC_TEXTURE, tex);
@@ -184,6 +201,7 @@ static void rna_Texture_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
   }
   else if (GS(id->name) == ID_NT) {
     bNodeTree *ntree = id_cast<bNodeTree *>(ptr->owner_id);
+    BKE_ntree_update_tag_all(ntree);
     BKE_main_ensure_invariants(*bmain, ntree->id);
   }
 }
@@ -216,13 +234,26 @@ static void rna_Color_mapping_update(Main * /*bmain*/, Scene * /*scene*/, Pointe
 }
 
 /* Used for Texture Properties, used (also) for/in Nodes */
-static void rna_Texture_nodes_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
+static void rna_Texture_nodes_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
 {
-  Tex *tex = id_cast<Tex *>(ptr->owner_id);
+  ID *id = ptr->owner_id;
 
+  if (GS(id->name) == ID_NT) {
+    bNodeTree *ntree = id_cast<bNodeTree *>(id);
+    BKE_ntree_update_tag_all(ntree);
+    BKE_main_ensure_invariants(*bmain, ntree->id);
+    return;
+  }
+
+  Tex *tex = id_cast<Tex *>(id);
   DEG_id_tag_update(&tex->id, 0);
   DEG_id_tag_update(&tex->id, ID_RECALC_EDITORS);
   WM_main_add_notifier(NC_TEXTURE | ND_NODES, tex);
+
+  if (tex->nodetree != nullptr) {
+    BKE_ntree_update_tag_all(tex->nodetree);
+    BKE_main_ensure_invariants(*bmain, tex->nodetree->id);
+  }
 }
 
 static void rna_Texture_type_set(PointerRNA *ptr, int value)
@@ -351,66 +382,73 @@ static void rna_TextureSlot_name_get(PointerRNA *ptr, char *value)
   }
 }
 
-static int rna_TextureSlot_output_node_get(PointerRNA *ptr)
+static int valid_output_id(const Tex *tex, const int id)
 {
-  MTex *mtex = static_cast<MTex *>(ptr->data);
-  Tex *tex = mtex->tex;
-  int cur = mtex->which_output;
-
-  if (tex) {
-    bNodeTree *ntree = tex->nodetree;
-    bNode *node;
-    if (ntree) {
-      for (node = ntree->nodes.first(); node; node = node->next) {
-        if (node->type_legacy == TEX_NODE_OUTPUT) {
-          if (cur == node->custom1) {
-            return cur;
-          }
-        }
-      }
+  if (tex == nullptr || id == 0 || tex->type != TEX_NODES || !tex->nodetree) {
+    return 0;
+  }
+  for (const bNode &node : tex->nodetree->nodes) {
+    if (node.identifier == id && node.type_legacy == TEX_NODE_OUTPUT) {
+      return id;
     }
   }
-
-  mtex->which_output = 0;
+  /* Keep the stored ID for undo or relinking, but expose a valid enum item. */
   return 0;
 }
 
-static const EnumPropertyItem *rna_TextureSlot_output_node_itemf(bContext * /*C*/,
-                                                                 PointerRNA *ptr,
-                                                                 PropertyRNA * /*prop*/,
-                                                                 bool *r_free)
+static const EnumPropertyItem *texture_outputs(const Tex *tex, bool *r_free, const bool local)
 {
-  MTex *mtex = static_cast<MTex *>(ptr->data);
-  Tex *tex = mtex->tex;
-  EnumPropertyItem *item = nullptr;
-  int totitem = 0;
-
-  if (tex) {
-    bNodeTree *ntree = tex->nodetree;
-    if (ntree) {
-      EnumPropertyItem tmp = {0, "", 0, "", ""};
-      bNode *node;
-
-      tmp.value = 0;
-      tmp.name = "Not Specified";
-      tmp.identifier = "NOT_SPECIFIED";
-      RNA_enum_item_add(&item, &totitem, &tmp);
-
-      for (node = ntree->nodes.first(); node; node = node->next) {
-        if (node->type_legacy == TEX_NODE_OUTPUT) {
-          tmp.value = node->custom1;
-          tmp.name = (static_cast<TexNodeOutput *>(node->storage))->name;
-          tmp.identifier = tmp.name;
-          RNA_enum_item_add(&item, &totitem, &tmp);
+  EnumPropertyItem *items = nullptr;
+  int count = 0;
+  EnumPropertyItem item = {
+      0, "DEFAULT", 0, local ? "Default (All)" : "Default (Automatic)",
+      local ? "Publish all outputs" : "Follow the default texture output"};
+  RNA_enum_item_add(&items, &count, &item);
+  if (tex && tex->type == TEX_NODES && tex->nodetree) {
+    for (const bNode &node : tex->nodetree->nodes) {
+      if (node.type_legacy == TEX_NODE_OUTPUT && node.storage) {
+        item.value = node.identifier;
+        item.name = static_cast<const TexNodeOutput *>(node.storage)->name;
+        if (!item.name[0]) {
+          item.name = node.name;
         }
+        item.identifier = node.name;
+        item.description = "";
+        RNA_enum_item_add(&items, &count, &item);
       }
     }
   }
-
-  RNA_enum_item_end(&item, &totitem);
+  RNA_enum_item_end(&items, &count);
   *r_free = true;
+  return items;
+}
 
-  return item;
+int rna_texture_output_get(PointerRNA *ptr)
+{
+  const Tex *tex = static_cast<const Tex *>(ptr->data);
+  return valid_output_id(tex, tex ? tex->texture_output_id : 0);
+}
+
+const EnumPropertyItem *rna_texture_outputs(bContext *, PointerRNA *ptr, PropertyRNA *, bool *r_free)
+{
+  return texture_outputs(static_cast<const Tex *>(ptr->data), r_free, false);
+}
+
+int rna_consumer_output_get(PointerRNA *ptr)
+{
+  const bNode &node = *static_cast<const bNode *>(ptr->data);
+  return valid_output_id(id_cast<const Tex *>(node.id), tex_consumer_output_id(node));
+}
+
+void rna_consumer_output_set(PointerRNA *ptr, int value)
+{
+  tex_consumer_output_id_set(*static_cast<bNode *>(ptr->data), value);
+}
+
+const EnumPropertyItem *rna_consumer_outputs(bContext *, PointerRNA *ptr, PropertyRNA *, bool *r_free)
+{
+  const bNode &node = *static_cast<const bNode *>(ptr->data);
+  return texture_outputs(id_cast<const Tex *>(node.id), r_free, true);
 }
 
 static void rna_Texture_use_color_ramp_set(PointerRNA *ptr, bool value)
@@ -433,15 +471,67 @@ static void rna_Texture_use_nodes_update(bContext *C, PointerRNA *ptr)
 {
   Tex *tex = static_cast<Tex *>(ptr->data);
 
+  /* Keep the legacy use_nodes flag and the native Texture Nodes type in sync. */
   if (tex->use_nodes) {
-    tex->type = eTex_Type{};
-
-    if (tex->nodetree == nullptr) {
-      ED_node_texture_default(C, tex);
-    }
+    BKE_texture_type_set(tex, TEX_NODES);
+  }
+  else if (tex->type == TEX_NODES) {
+    BKE_texture_type_set(tex, TEX_NONE);
   }
 
   rna_Texture_nodes_update(CTX_data_main(C), CTX_data_scene(C), ptr);
+}
+
+static int rna_Tex_cache_stat_to_int(const uint64_t value)
+{
+  return int(std::min<uint64_t>(value, uint64_t(INT_MAX)));
+}
+
+static TexMaterializeCacheStats rna_Tex_materialize_cache_stats()
+{
+  TexMaterializeCacheStats stats;
+  tex_material_cache_stats_get(&stats);
+  return stats;
+}
+
+static int rna_Tex_eval_cache_lookups_get(PointerRNA * /*ptr*/)
+{
+  return rna_Tex_cache_stat_to_int(rna_Tex_materialize_cache_stats().lookups);
+}
+
+static int rna_Tex_eval_cache_reuses_get(PointerRNA * /*ptr*/)
+{
+  return rna_Tex_cache_stat_to_int(rna_Tex_materialize_cache_stats().reuses);
+}
+
+static int rna_Tex_eval_cache_generations_get(PointerRNA * /*ptr*/)
+{
+  return rna_Tex_cache_stat_to_int(rna_Tex_materialize_cache_stats().generations);
+}
+
+static int rna_Tex_eval_cache_invalidations_get(PointerRNA * /*ptr*/)
+{
+  return rna_Tex_cache_stat_to_int(rna_Tex_materialize_cache_stats().invalidations);
+}
+
+static int rna_Tex_eval_cache_entry_releases_get(PointerRNA * /*ptr*/)
+{
+  return rna_Tex_cache_stat_to_int(rna_Tex_materialize_cache_stats().entry_releases);
+}
+
+static int rna_Tex_eval_cache_buffer_releases_get(PointerRNA * /*ptr*/)
+{
+  return rna_Tex_cache_stat_to_int(rna_Tex_materialize_cache_stats().buffer_releases);
+}
+
+static int rna_Tex_eval_cache_live_entries_get(PointerRNA * /*ptr*/)
+{
+  return rna_Tex_cache_stat_to_int(rna_Tex_materialize_cache_stats().live_entries);
+}
+
+static int rna_Tex_eval_cache_live_bytes_get(PointerRNA * /*ptr*/)
+{
+  return rna_Tex_cache_stat_to_int(rna_Tex_materialize_cache_stats().live_bytes);
 }
 
 }  // namespace blender
@@ -670,16 +760,6 @@ static void rna_def_mtex(BlenderRNA *brna)
       prop,
       "Default Value",
       "Value to use for Ref, Spec, Amb, Emit, Alpha, RayMir, TransLu and Hard");
-  RNA_def_property_update(prop, 0, "rna_TextureSlot_update");
-
-  prop = RNA_def_property(srna, "output_node", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "which_output");
-  RNA_def_property_enum_items(prop, rna_enum_dummy_DEFAULT_items);
-  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
-  RNA_def_property_enum_funcs(
-      prop, "rna_TextureSlot_output_node_get", nullptr, "rna_TextureSlot_output_node_itemf");
-  RNA_def_property_ui_text(
-      prop, "Output Node", "Which output node to use, for node-based textures");
   RNA_def_property_update(prop, 0, "rna_TextureSlot_update");
 }
 
@@ -1581,6 +1661,24 @@ static void rna_def_texture(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Show Alpha", "Show Alpha in Preview Render");
   RNA_def_property_update(prop, 0, "rna_Texture_update");
 
+  /* Tileable procedural output */
+  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "tile_flags", TEX_TILE_ON);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop, "Tileable", "Generate a periodic texture that repeats seamlessly");
+  RNA_def_property_update(prop, 0, "rna_Texture_update");
+
+  prop = RNA_def_property(srna, "tile_x", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "tile_flags", TEX_TILE_X_OFF);
+  RNA_def_property_ui_text(prop, "Tile X", "Repeat seamlessly along the X axis");
+  RNA_def_property_update(prop, 0, "rna_Texture_update");
+
+  prop = RNA_def_property(srna, "tile_y", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "tile_flags", TEX_TILE_Y_OFF);
+  RNA_def_property_ui_text(prop, "Tile Y", "Repeat seamlessly along the Y axis");
+  RNA_def_property_update(prop, 0, "rna_Texture_update");
+
   /* nodetree */
   prop = RNA_def_property(srna, "use_nodes", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "use_nodes", 1);
@@ -1594,6 +1692,105 @@ static void rna_def_texture(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_ui_text(prop, "Node Tree", "Node tree for node-based textures");
   RNA_def_property_update(prop, 0, "rna_Texture_nodes_update");
+
+  prop = RNA_def_property(srna, "output", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "texture_output_id");
+  RNA_def_property_enum_items(prop, rna_enum_dummy_DEFAULT_items);
+  RNA_def_property_enum_funcs(prop, "rna_texture_output_get", nullptr, "rna_texture_outputs");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop, "Output", "Selected classic output shared by consumers of this texture");
+  RNA_def_property_update(prop, NC_TEXTURE | NA_EDITED, "rna_Texture_update");
+
+  /* Texture evaluation (procedural GPU evaluator) */
+  static const EnumPropertyItem rna_enum_texture_eval_backend_items[] = {
+      {0, "AUTO", 0, "Auto", "Use the GPU evaluator when supported, else fall back to CPU"},
+      {1, "CPU", 0, "CPU", "Force the CPU procedural evaluator"},
+      {2, "GPU", 0, "GPU", "Force the GPU procedural evaluator"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "eval_backend", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "eval_backend");
+  RNA_def_property_enum_items(prop, rna_enum_texture_eval_backend_items);
+  RNA_def_property_ui_text(
+      prop, "Evaluation Backend", "Backend used to evaluate the procedural texture");
+  RNA_def_property_update(prop, 0, "rna_Texture_update");
+
+  static const EnumPropertyItem rna_enum_texture_eval_precision_items[] = {
+      {0, "FLOAT32", 0, "Float32", "Full single precision evaluation"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "eval_precision", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "eval_precision");
+  RNA_def_property_enum_items(prop, rna_enum_texture_eval_precision_items);
+  RNA_def_property_ui_text(prop, "Evaluation Precision", "Precision used by the GPU evaluator");
+  RNA_def_property_update(prop, 0, "rna_Texture_update");
+
+  /* Runtime diagnostics of the last evaluation (read-only). */
+  prop = RNA_def_property(srna, "eval_backend_requested", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "runtime.eval_backend_requested");
+  RNA_def_property_ui_text(prop,
+                           "Requested Backend",
+                           "Backend requested for the last evaluation (0 Auto, 1 CPU, 2 GPU)");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  prop = RNA_def_property(srna, "eval_backend_used", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "runtime.eval_backend_used");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  prop = RNA_def_property(srna, "eval_fallback_reason", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "runtime.eval_fallback_reason");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  prop = RNA_def_property(srna, "eval_nodes", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "runtime.eval_nodes");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  prop = RNA_def_property(srna, "eval_cache_hit", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "runtime.eval_cache_hit", 1);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  prop = RNA_def_property(srna, "eval_compile_time", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "runtime.eval_compile_ms");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  prop = RNA_def_property(srna, "eval_eval_time", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "runtime.eval_time_ms");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  prop = RNA_def_property(srna, "eval_transfer_time", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "runtime.eval_transfer_ms");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  prop = RNA_def_property(srna, "eval_vram_mb", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "runtime.eval_vram_mb");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+
+  /* Process-wide materialized output cache counters (read-only). */
+  auto def_cache_stat = [&](const char *name,
+                            const char *description,
+                            const char *getter) {
+    PropertyRNA *cache_prop = RNA_def_property(srna, name, PROP_INT, PROP_NONE);
+    RNA_def_property_clear_flag(cache_prop, PROP_EDITABLE);
+    RNA_def_property_int_funcs(cache_prop, getter, nullptr, nullptr);
+    RNA_def_property_ui_text(cache_prop, name, description);
+  };
+  def_cache_stat("eval_cache_lookups",
+                 "Materialized output cache requests",
+                 "rna_Tex_eval_cache_lookups_get");
+  def_cache_stat("eval_cache_reuses",
+                 "Requests reused from the materialized output cache without regeneration",
+                 "rna_Tex_eval_cache_reuses_get");
+  def_cache_stat("eval_cache_generations",
+                 "Materialized output pixel buffers generated",
+                 "rna_Tex_eval_cache_generations_get");
+  def_cache_stat("eval_cache_invalidations",
+                 "Published materialized buffers invalidated and released before regeneration",
+                 "rna_Tex_eval_cache_invalidations_get");
+  def_cache_stat("eval_cache_entry_releases",
+                 "Materialized output cache entries freed",
+                 "rna_Tex_eval_cache_entry_releases_get");
+  def_cache_stat("eval_cache_buffer_releases",
+                 "Materialized output pixel buffers released",
+                 "rna_Tex_eval_cache_buffer_releases_get");
+  def_cache_stat("eval_cache_live_entries",
+                 "Materialized output cache entries currently allocated",
+                 "rna_Tex_eval_cache_live_entries_get");
+  def_cache_stat("eval_cache_live_bytes",
+                 "Pixel bytes currently held by materialized output cache entries",
+                 "rna_Tex_eval_cache_live_bytes_get");
 
   rna_def_animdata_common(srna);
 

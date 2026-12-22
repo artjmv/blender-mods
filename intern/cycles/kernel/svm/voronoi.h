@@ -28,6 +28,8 @@ CCL_NAMESPACE_BEGIN
  */
 
 struct VoronoiParams {
+  int tile_axes;
+  int cell_period;
   float scale;
   float detail;
   float roughness;
@@ -40,6 +42,104 @@ struct VoronoiParams {
   NodeVoronoiFeature feature;
   NodeVoronoiDistanceMetric metric;
 };
+
+ccl_device float4 voronoi_octave_ratio(ccl_private VoronoiParams &params, float scale)
+{
+  float4 ratio = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+  if (params.tile_axes == 0) {
+    return ratio;
+  }
+  float f = fabsf(params.scale * scale);
+  int cells = f == 0.0f ? 0 : int(min(2147483520.0f, max(1.0f, floorf(2.0f * f + 0.5f))));
+  params.cell_period = cells;
+  float factor = cells == 0 ? 1.0f : float(cells) / (2.0f * f);
+  if ((params.tile_axes & 1) != 0) {
+    ratio.x = factor;
+  }
+  if ((params.tile_axes & 2) != 0) {
+    ratio.y = factor;
+  }
+  if ((params.tile_axes & 4) != 0) {
+    ratio.z = factor;
+  }
+  return ratio;
+}
+
+ccl_device float voronoi_rescale(float coord, float4 ratio)
+{
+  return coord;
+}
+
+ccl_device float2 voronoi_rescale(float2 coord, float4 ratio)
+{
+  coord.x *= ratio.x;
+  coord.y *= ratio.y;
+  return coord;
+}
+
+ccl_device float3 voronoi_rescale(float3 coord, float4 ratio)
+{
+  coord.x *= ratio.x;
+  coord.y *= ratio.y;
+  coord.z *= ratio.z;
+  return coord;
+}
+
+ccl_device float4 voronoi_rescale(float4 coord, float4 ratio)
+{
+  coord.x *= ratio.x;
+  coord.y *= ratio.y;
+  coord.z *= ratio.z;
+  return coord;
+}
+
+ccl_device int voronoi_wrap_index(int key, int period)
+{
+  if (period <= 0) {
+    return key;
+  }
+  int m = key % period;
+  return m < 0 ? m + period : m;
+}
+
+ccl_device int2 voronoi_key(const ccl_private VoronoiParams &params, int2 key)
+{
+  if ((params.tile_axes & 1) != 0) {
+    key.x = voronoi_wrap_index(key.x, params.cell_period);
+  }
+  if ((params.tile_axes & 2) != 0) {
+    key.y = voronoi_wrap_index(key.y, params.cell_period);
+  }
+  return key;
+}
+
+ccl_device int3 voronoi_key(const ccl_private VoronoiParams &params, int3 key)
+{
+  if ((params.tile_axes & 1) != 0) {
+    key.x = voronoi_wrap_index(key.x, params.cell_period);
+  }
+  if ((params.tile_axes & 2) != 0) {
+    key.y = voronoi_wrap_index(key.y, params.cell_period);
+  }
+  if ((params.tile_axes & 4) != 0) {
+    key.z = voronoi_wrap_index(key.z, params.cell_period);
+  }
+  return key;
+}
+
+ccl_device int4 voronoi_key(const ccl_private VoronoiParams &params, int4 key)
+{
+  if ((params.tile_axes & 1) != 0) {
+    key.x = voronoi_wrap_index(key.x, params.cell_period);
+  }
+  if ((params.tile_axes & 2) != 0) {
+    key.y = voronoi_wrap_index(key.y, params.cell_period);
+  }
+  if ((params.tile_axes & 4) != 0) {
+    key.z = voronoi_wrap_index(key.z, params.cell_period);
+  }
+  return key;
+}
 
 struct VoronoiOutput {
   float distance = 0.0f;
@@ -279,7 +379,7 @@ ccl_device VoronoiOutput voronoi_f1(const ccl_private VoronoiParams &params, con
     for (int i = -1; i <= 1; i++) {
       const int2 cellOffset = make_int2(i, j);
       const float2 pointPosition = make_float2(cellOffset) +
-                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                   hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) *
                                        params.randomness;
       const float distanceToPoint = voronoi_distance_bound(pointPosition, localPosition, params);
       if (distanceToPoint < minDistance) {
@@ -292,7 +392,7 @@ ccl_device VoronoiOutput voronoi_f1(const ccl_private VoronoiParams &params, con
 
   VoronoiOutput octave;
   octave.distance = voronoi_distance(targetPosition, localPosition, params);
-  octave.color = hash_int2_to_float3(cellPosition + targetOffset);
+  octave.color = hash_int2_to_float3(voronoi_key(params, cellPosition + targetOffset));
   octave.position = voronoi_position(targetPosition + cellPosition_f);
   return octave;
 }
@@ -312,7 +412,7 @@ ccl_device VoronoiOutput voronoi_smooth_f1(const ccl_private VoronoiParams &para
     for (int i = -2; i <= 2; i++) {
       const int2 cellOffset = make_int2(i, j);
       const float2 pointPosition = make_float2(cellOffset) +
-                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                   hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) *
                                        params.randomness;
       const float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
       h = h == -1.0f ?
@@ -323,7 +423,7 @@ ccl_device VoronoiOutput voronoi_smooth_f1(const ccl_private VoronoiParams &para
       float correctionFactor = params.smoothness * h * (1.0f - h);
       smoothDistance = mix(smoothDistance, distanceToPoint, h) - correctionFactor;
       correctionFactor /= 1.0f + 3.0f * params.smoothness;
-      const float3 cellColor = hash_int2_to_float3(cellPosition + cellOffset);
+      const float3 cellColor = hash_int2_to_float3(voronoi_key(params, cellPosition + cellOffset));
       smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
       smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
     }
@@ -352,7 +452,7 @@ ccl_device VoronoiOutput voronoi_f2(const ccl_private VoronoiParams &params, con
     for (int i = -1; i <= 1; i++) {
       const int2 cellOffset = make_int2(i, j);
       const float2 pointPosition = make_float2(cellOffset) +
-                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                   hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) *
                                        params.randomness;
       const float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
       if (distanceToPoint < distanceF1) {
@@ -373,7 +473,7 @@ ccl_device VoronoiOutput voronoi_f2(const ccl_private VoronoiParams &params, con
 
   VoronoiOutput octave;
   octave.distance = distanceF2;
-  octave.color = hash_int2_to_float3(cellPosition + offsetF2);
+  octave.color = hash_int2_to_float3(voronoi_key(params, cellPosition + offsetF2));
   octave.position = voronoi_position(positionF2 + cellPosition_f);
   return octave;
 }
@@ -391,7 +491,7 @@ ccl_device float voronoi_distance_to_edge(const ccl_private VoronoiParams &param
     for (int i = -1; i <= 1; i++) {
       const int2 cellOffset = make_int2(i, j);
       const float2 vectorToPoint = make_float2(cellOffset) +
-                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                   hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) *
                                        params.randomness -
                                    localPosition;
       const float distanceToPoint = dot(vectorToPoint, vectorToPoint);
@@ -407,7 +507,7 @@ ccl_device float voronoi_distance_to_edge(const ccl_private VoronoiParams &param
     for (int i = -1; i <= 1; i++) {
       const int2 cellOffset = make_int2(i, j);
       const float2 vectorToPoint = make_float2(cellOffset) +
-                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                   hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) *
                                        params.randomness -
                                    localPosition;
       const float2 perpendicularToEdge = vectorToPoint - vectorToClosest;
@@ -436,7 +536,7 @@ ccl_device float voronoi_n_sphere_radius(const ccl_private VoronoiParams &params
     for (int i = -1; i <= 1; i++) {
       const int2 cellOffset = make_int2(i, j);
       const float2 pointPosition = make_float2(cellOffset) +
-                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                   hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) *
                                        params.randomness;
       const float distanceToPointSq = len_squared(pointPosition - localPosition);
       if (distanceToPointSq < minDistanceSq) {
@@ -456,7 +556,7 @@ ccl_device float voronoi_n_sphere_radius(const ccl_private VoronoiParams &params
       }
       const int2 cellOffset = make_int2(i, j) + closestPointOffset;
       const float2 pointPosition = make_float2(cellOffset) +
-                                   hash_int2_to_float2(cellPosition + cellOffset) *
+                                   hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) *
                                        params.randomness;
       const float distanceToPointSq = len_squared(closestPoint - pointPosition);
       if (distanceToPointSq < minDistanceSq) {
@@ -490,7 +590,7 @@ ccl_device VoronoiOutput voronoi_f1(const ccl_private VoronoiParams &params, con
       for (int i = -1; i <= 1; i++) {
         const int3 cellOffset = make_int3(i, j, k);
         const float3 pointPosition = make_float3(cellOffset) +
-                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                     hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) *
                                          params.randomness;
         const float distanceToPoint = voronoi_distance_bound(pointPosition, localPosition, params);
         if (distanceToPoint < minDistance) {
@@ -504,7 +604,7 @@ ccl_device VoronoiOutput voronoi_f1(const ccl_private VoronoiParams &params, con
 
   VoronoiOutput octave;
   octave.distance = voronoi_distance(targetPosition, localPosition, params);
-  octave.color = hash_int3_to_float3(cellPosition + targetOffset);
+  octave.color = hash_int3_to_float3(voronoi_key(params, cellPosition + targetOffset));
   octave.position = voronoi_position(targetPosition + cellPosition_f);
   return octave;
 }
@@ -525,7 +625,7 @@ ccl_device VoronoiOutput voronoi_smooth_f1(const ccl_private VoronoiParams &para
       for (int i = -2; i <= 2; i++) {
         const int3 cellOffset = make_int3(i, j, k);
         const float3 pointPosition = make_float3(cellOffset) +
-                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                     hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) *
                                          params.randomness;
         const float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
         h = h == -1.0f ?
@@ -536,7 +636,7 @@ ccl_device VoronoiOutput voronoi_smooth_f1(const ccl_private VoronoiParams &para
         float correctionFactor = params.smoothness * h * (1.0f - h);
         smoothDistance = mix(smoothDistance, distanceToPoint, h) - correctionFactor;
         correctionFactor /= 1.0f + 3.0f * params.smoothness;
-        const float3 cellColor = hash_int3_to_float3(cellPosition + cellOffset);
+        const float3 cellColor = hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset));
         smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
         smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
       }
@@ -567,7 +667,7 @@ ccl_device VoronoiOutput voronoi_f2(const ccl_private VoronoiParams &params, con
       for (int i = -1; i <= 1; i++) {
         const int3 cellOffset = make_int3(i, j, k);
         const float3 pointPosition = make_float3(cellOffset) +
-                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                     hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) *
                                          params.randomness;
         const float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
         if (distanceToPoint < distanceF1) {
@@ -589,7 +689,7 @@ ccl_device VoronoiOutput voronoi_f2(const ccl_private VoronoiParams &params, con
 
   VoronoiOutput octave;
   octave.distance = distanceF2;
-  octave.color = hash_int3_to_float3(cellPosition + offsetF2);
+  octave.color = hash_int3_to_float3(voronoi_key(params, cellPosition + offsetF2));
   octave.position = voronoi_position(positionF2 + cellPosition_f);
   return octave;
 }
@@ -608,7 +708,7 @@ ccl_device float voronoi_distance_to_edge(const ccl_private VoronoiParams &param
       for (int i = -1; i <= 1; i++) {
         const int3 cellOffset = make_int3(i, j, k);
         const float3 vectorToPoint = make_float3(cellOffset) +
-                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                     hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) *
                                          params.randomness -
                                      localPosition;
         const float distanceToPoint = dot(vectorToPoint, vectorToPoint);
@@ -626,7 +726,7 @@ ccl_device float voronoi_distance_to_edge(const ccl_private VoronoiParams &param
       for (int i = -1; i <= 1; i++) {
         const int3 cellOffset = make_int3(i, j, k);
         const float3 vectorToPoint = make_float3(cellOffset) +
-                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                     hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) *
                                          params.randomness -
                                      localPosition;
         const float3 perpendicularToEdge = vectorToPoint - vectorToClosest;
@@ -657,7 +757,7 @@ ccl_device float voronoi_n_sphere_radius(const ccl_private VoronoiParams &params
       for (int i = -1; i <= 1; i++) {
         const int3 cellOffset = make_int3(i, j, k);
         const float3 pointPosition = make_float3(cellOffset) +
-                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                     hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) *
                                          params.randomness;
         const float distanceToPointSq = len_squared(pointPosition - localPosition);
         if (distanceToPointSq < minDistanceSq) {
@@ -679,7 +779,7 @@ ccl_device float voronoi_n_sphere_radius(const ccl_private VoronoiParams &params
         }
         const int3 cellOffset = make_int3(i, j, k) + closestPointOffset;
         const float3 pointPosition = make_float3(cellOffset) +
-                                     hash_int3_to_float3(cellPosition + cellOffset) *
+                                     hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) *
                                          params.randomness;
         const float distanceToPointSq = len_squared(closestPoint - pointPosition);
         if (distanceToPointSq < minDistanceSq) {
@@ -715,7 +815,7 @@ ccl_device VoronoiOutput voronoi_f1(const ccl_private VoronoiParams &params, con
         for (int i = -1; i <= 1; i++) {
           const int4 cellOffset = make_int4(i, j, k, u);
           const float4 pointPosition = make_float4(cellOffset) +
-                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                       hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                            params.randomness;
           const float distanceToPoint = voronoi_distance_bound(
               pointPosition, localPosition, params);
@@ -731,7 +831,7 @@ ccl_device VoronoiOutput voronoi_f1(const ccl_private VoronoiParams &params, con
 
   VoronoiOutput octave;
   octave.distance = voronoi_distance(targetPosition, localPosition, params);
-  octave.color = hash_int4_to_float3(cellPosition + targetOffset);
+  octave.color = hash_int4_to_float3(voronoi_key(params, cellPosition + targetOffset));
   octave.position = voronoi_position(targetPosition + cellPosition_f);
   return octave;
 }
@@ -753,7 +853,7 @@ ccl_device VoronoiOutput voronoi_smooth_f1(const ccl_private VoronoiParams &para
         for (int i = -2; i <= 2; i++) {
           const int4 cellOffset = make_int4(i, j, k, u);
           const float4 pointPosition = make_float4(cellOffset) +
-                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                       hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                            params.randomness;
           const float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
           h = h == -1.0f ?
@@ -764,7 +864,7 @@ ccl_device VoronoiOutput voronoi_smooth_f1(const ccl_private VoronoiParams &para
           float correctionFactor = params.smoothness * h * (1.0f - h);
           smoothDistance = mix(smoothDistance, distanceToPoint, h) - correctionFactor;
           correctionFactor /= 1.0f + 3.0f * params.smoothness;
-          const float3 cellColor = hash_int4_to_float3(cellPosition + cellOffset);
+          const float3 cellColor = hash_int4_to_float3(voronoi_key(params, cellPosition + cellOffset));
           smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
           smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
         }
@@ -797,7 +897,7 @@ ccl_device VoronoiOutput voronoi_f2(const ccl_private VoronoiParams &params, con
         for (int i = -1; i <= 1; i++) {
           const int4 cellOffset = make_int4(i, j, k, u);
           const float4 pointPosition = make_float4(cellOffset) +
-                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                       hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                            params.randomness;
           const float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
           if (distanceToPoint < distanceF1) {
@@ -820,7 +920,7 @@ ccl_device VoronoiOutput voronoi_f2(const ccl_private VoronoiParams &params, con
 
   VoronoiOutput octave;
   octave.distance = distanceF2;
-  octave.color = hash_int4_to_float3(cellPosition + offsetF2);
+  octave.color = hash_int4_to_float3(voronoi_key(params, cellPosition + offsetF2));
   octave.position = voronoi_position(positionF2 + cellPosition_f);
   return octave;
 }
@@ -840,7 +940,7 @@ ccl_device float voronoi_distance_to_edge(const ccl_private VoronoiParams &param
         for (int i = -1; i <= 1; i++) {
           const int4 cellOffset = make_int4(i, j, k, u);
           const float4 vectorToPoint = make_float4(cellOffset) +
-                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                       hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                            params.randomness -
                                        localPosition;
           const float distanceToPoint = dot(vectorToPoint, vectorToPoint);
@@ -860,7 +960,7 @@ ccl_device float voronoi_distance_to_edge(const ccl_private VoronoiParams &param
         for (int i = -1; i <= 1; i++) {
           const int4 cellOffset = make_int4(i, j, k, u);
           const float4 vectorToPoint = make_float4(cellOffset) +
-                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                       hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                            params.randomness -
                                        localPosition;
           const float4 perpendicularToEdge = vectorToPoint - vectorToClosest;
@@ -893,7 +993,7 @@ ccl_device float voronoi_n_sphere_radius(const ccl_private VoronoiParams &params
         for (int i = -1; i <= 1; i++) {
           const int4 cellOffset = make_int4(i, j, k, u);
           const float4 pointPosition = make_float4(cellOffset) +
-                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                       hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                            params.randomness;
           const float distanceToPointSq = len_squared(pointPosition - localPosition);
           if (distanceToPointSq < minDistanceSq) {
@@ -917,7 +1017,7 @@ ccl_device float voronoi_n_sphere_radius(const ccl_private VoronoiParams &params
           }
           const int4 cellOffset = make_int4(i, j, k, u) + closestPointOffset;
           const float4 pointPosition = make_float4(cellOffset) +
-                                       hash_int4_to_float4(cellPosition + cellOffset) *
+                                       hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                            params.randomness;
           const float distanceToPointSq = len_squared(closestPoint - pointPosition);
           if (distanceToPointSq < minDistanceSq) {
@@ -937,9 +1037,10 @@ ccl_device float voronoi_n_sphere_radius(const ccl_private VoronoiParams &params
 /* The fractalization logic is the same as for fBM Noise, except that some additions are replaced
  * by lerps. */
 template<typename T>
-ccl_device VoronoiOutput fractal_voronoi_x_fx(const ccl_private VoronoiParams &params,
+ccl_device VoronoiOutput fractal_voronoi_x_fx(const ccl_private VoronoiParams &base_params,
                                               const T coord)
 {
+  VoronoiParams params = base_params;
   float amplitude = 1.0f;
   float max_amplitude = 0.0f;
   float scale = 1.0f;
@@ -948,13 +1049,15 @@ ccl_device VoronoiOutput fractal_voronoi_x_fx(const ccl_private VoronoiParams &p
   const bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceilf(params.detail); ++i) {
+    float4 ratio = voronoi_octave_ratio(params, scale);
     VoronoiOutput octave = (params.feature == NODE_VORONOI_F2) ?
-                               voronoi_f2(params, coord * scale) :
+                               voronoi_f2(params, voronoi_rescale(coord * scale, ratio)) :
                            (params.feature == NODE_VORONOI_SMOOTH_F1 &&
                             params.smoothness != 0.0f) ?
-                               voronoi_smooth_f1(params, coord * scale) :
-                               voronoi_f1(params, coord * scale);
+                               voronoi_smooth_f1(params, voronoi_rescale(coord * scale, ratio)) :
+                               voronoi_f1(params, voronoi_rescale(coord * scale, ratio));
 
+    octave.position = octave.position / ratio;
     if (zero_input) {
       max_amplitude = 1.0f;
       output = octave;
@@ -994,9 +1097,10 @@ ccl_device VoronoiOutput fractal_voronoi_x_fx(const ccl_private VoronoiParams &p
 /* The fractalization logic is the same as for fBM Noise, except that some additions are replaced
  * by lerps. */
 template<typename T>
-ccl_device float fractal_voronoi_distance_to_edge(const ccl_private VoronoiParams &params,
+ccl_device float fractal_voronoi_distance_to_edge(const ccl_private VoronoiParams &base_params,
                                                   const T coord)
 {
+  VoronoiParams params = base_params;
   float amplitude = 1.0f;
   float max_amplitude = params.max_distance;
   float scale = 1.0f;
@@ -1005,7 +1109,8 @@ ccl_device float fractal_voronoi_distance_to_edge(const ccl_private VoronoiParam
   const bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceilf(params.detail); ++i) {
-    const float octave_distance = voronoi_distance_to_edge(params, coord * scale);
+    float4 ratio = voronoi_octave_ratio(params, scale);
+    const float octave_distance = voronoi_distance_to_edge(params, voronoi_rescale(coord * scale, ratio));
 
     if (zero_input) {
       distance = octave_distance;
@@ -1072,6 +1177,8 @@ ccl_device_noinline void svm_node_tex_voronoi(
   VoronoiParams params;
   params.feature = node.feature;
   params.metric = node.metric;
+  params.tile_axes = int(node.dimensions >> 8);
+  params.cell_period = 0;
   params.scale = stack_load(stack, node.scale);
   params.detail = stack_load(stack, node.detail);
   params.roughness = stack_load(stack, node.roughness);
@@ -1095,7 +1202,7 @@ ccl_device_noinline void svm_node_tex_voronoi(
     case NODE_VORONOI_DISTANCE_TO_EDGE: {
       float distance = 0.0f;
       params.max_distance = 0.5f + 0.5f * params.randomness;
-      switch (node.dimensions) {
+      switch (node.dimensions & 255u) {
         case 1:
           distance = fractal_voronoi_distance_to_edge(params, w);
           break;
@@ -1118,18 +1225,19 @@ ccl_device_noinline void svm_node_tex_voronoi(
     }
     case NODE_VORONOI_N_SPHERE_RADIUS: {
       float radius = 0.0f;
-      switch (node.dimensions) {
+      float4 radius_ratio = voronoi_octave_ratio(params, 1.0f);
+      switch (node.dimensions & 255u) {
         case 1:
-          radius = voronoi_n_sphere_radius(params, w);
+          radius = voronoi_n_sphere_radius(params, voronoi_rescale(w, radius_ratio));
           break;
         case 2:
-          radius = voronoi_n_sphere_radius(params, make_float2(coord));
+          radius = voronoi_n_sphere_radius(params, voronoi_rescale(make_float2(coord), radius_ratio));
           break;
         case 3:
-          radius = voronoi_n_sphere_radius(params, coord);
+          radius = voronoi_n_sphere_radius(params, voronoi_rescale(coord, radius_ratio));
           break;
         case 4:
-          radius = voronoi_n_sphere_radius(params, make_float4(coord, w));
+          radius = voronoi_n_sphere_radius(params, voronoi_rescale(make_float4(coord, w), radius_ratio));
           break;
         default:
           kernel_assert(0);
@@ -1141,7 +1249,7 @@ ccl_device_noinline void svm_node_tex_voronoi(
     }
     default: {
       VoronoiOutput output;
-      switch (node.dimensions) {
+      switch (node.dimensions & 255u) {
         case 1:
           params.max_distance = (0.5f + 0.5f * params.randomness) *
                                 ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);

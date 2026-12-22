@@ -116,8 +116,8 @@ bool BKE_image_has_gpu_texture(Image *ima)
 bool BKE_image_has_gpu_texture_premultiplied_alpha(Image *image, ImBuf *ibuf)
 {
   if (image) {
-    /* Render result and compositor output are always premultiplied */
-    if (ELEM(image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE)) {
+    /* Render result, compositor output and texture viewer are always premultiplied */
+    if (ELEM(image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER)) {
       return true;
     }
     /* Generated images use pre multiplied float buffer, but straight alpha for byte buffers. */
@@ -395,7 +395,7 @@ enum class ImageLoadError {
 
 static void image_gpu_log_load_error_once(Image *ima, ImageUser *iuser, ImageLoadError error)
 {
-  if (ELEM(ima->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE)) {
+  if (ELEM(ima->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER)) {
     return;
   }
   if (ima->runtime->gpu_load_error_logged) {

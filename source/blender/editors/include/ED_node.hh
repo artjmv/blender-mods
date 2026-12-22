@@ -24,6 +24,8 @@
 
 #include "ED_node_c.hh"
 
+#include "DNA_node_types.h"
+
 #include "UI_interface_layout.hh"
 
 namespace blender {
@@ -100,6 +102,10 @@ void node_draw_nodesocket(const rctf *rect,
                           float aspect);
 
 void std_node_socket_colors_get(int socket_type, float *r_color);
+
+/** Resolve the semantic drawing color of a socket override. Returns false when the socket uses
+ * the default color of its data type. */
+bool std_node_socket_color_override_get(eNodeSocketColorOverride color_override, float *r_color);
 
 /**
  * Find the nested node id of a currently visible node in the root tree.

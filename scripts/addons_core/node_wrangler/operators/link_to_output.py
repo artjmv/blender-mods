@@ -34,6 +34,12 @@ class NODE_OT_link_to_output(Operator):
                 and nw_check_active(cls, context)
                 and nw_check_visible_outputs(cls, context))
 
+    def invoke(self, context, event):
+        tree = context.space_data.edit_tree
+        if tree.bl_idname == 'TextureNodeTree' and sum(n.type == 'OUTPUT' for n in tree.nodes) > 1:
+            return bpy.ops.node.nw_texture_output('INVOKE_DEFAULT')
+        return self.execute(context)
+
     def execute(self, context):
         tree = context.space_data.edit_tree
         nodes = tree.nodes

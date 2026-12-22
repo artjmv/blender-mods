@@ -116,6 +116,7 @@ set(SRC
   intern/mesh_intersect.cc
   intern/noise.cc
   intern/noise_c.cc
+  intern/noise_periodic.cc
   intern/offset_indices.cc
   intern/ordered_edge.cc
   intern/path_utils.cc

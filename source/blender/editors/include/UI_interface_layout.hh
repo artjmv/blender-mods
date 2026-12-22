@@ -37,6 +37,7 @@ struct PropertyRNA;
 struct StructRNA;
 struct wmOperatorType;
 struct TextboxState;
+struct rcti;
 
 namespace wm {
 enum class OpCallContext : int8_t;
@@ -439,6 +440,18 @@ struct Layout : public Item, NonCopyable, NonMovable {
    * \return False if no image could be created.
    */
   bool image(StringRef key, FunctionRef<ImBuf *()> create_fn);
+
+  /**
+   * Adds a custom drawn preview block whose height follows the resolved width through
+   * \a aspect (width / height).
+   */
+  void preview(float aspect, std::function<void(const bContext *C, rcti *rect)> draw_fn);
+
+  /**
+   * Resolve item heights after the final width is known, for items whose height depends on
+   * their width (for example aspect ratio locked previews).
+   */
+  void dynamic_height_enable();
 
   /**
    * Adds link item, displays a url that can be clicked in the layout.

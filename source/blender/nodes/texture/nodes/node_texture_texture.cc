@@ -8,6 +8,7 @@
 
 #include "node_texture_util.hh"
 
+#include "BKE_texture.h"
 #include "BKE_material.hh"
 #include "BKE_node_runtime.hh"
 
@@ -22,44 +23,63 @@ namespace blender {
 static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_RGBA, N_("Color1"), 1.0f, 1.0f, 1.0f, 1.0f},
     {SOCK_RGBA, N_("Color2"), 0.0f, 0.0f, 0.0f, 1.0f},
+    {SOCK_VECTOR, N_("Vector")},
     {-1, ""},
 };
 
 static bke::bNodeSocketTemplate outputs[] = {
     {SOCK_RGBA, N_("Color")},
+    {SOCK_FLOAT, N_("Value")},
+    {SOCK_FLOAT, N_("Alpha")},
     {-1, ""},
 };
 
-static void colorfn(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
+enum class Channel { Color, Value, Alpha };
+
+template<Channel channel>
+static void sample(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
 {
-  Tex *nodetex = id_cast<Tex *>(node->id);
-  static float red[] = {1, 0, 0, 1};
-  static float white[] = {1, 1, 1, 1};
-  float co[3];
-
-  copy_v3_v3(co, p->co);
-
-  if (node->custom2 || node->runtime->need_exec == 0) {
-    /* this node refers to its own texture tree! */
-    copy_v4_v4(out, (fabsf(co[0] - co[1]) < 0.01f) ? white : red);
-  }
-  else if (nodetex) {
-    TexResult texres;
-    int textype;
-    float col1[4], col2[4];
-
-    tex_input_rgba(col1, in[0], p, thread);
-    tex_input_rgba(col2, in[1], p, thread);
-
-    textype = multitex_nodes(nodetex, co, &texres, thread, 0, p->mtex, nullptr);
-
-    if (textype & TEX_RGB) {
-      copy_v4_v4(out, texres.trgba);
+  Tex *texture = id_cast<Tex *>(node->id);
+  if (!texture || node->custom2 || !node->runtime->need_exec) {
+    if constexpr (channel == Channel::Color) {
+      zero_v4(out);
     }
     else {
-      copy_v4_v4(out, col1);
-      ramp_blend(MA_RAMP_BLEND, out, texres.tin, col2);
+      *out = 0;
     }
+    return;
+  }
+
+  float co[3];
+  const bNodeSocket *vec_socket = static_cast<const bNodeSocket *>(node->inputs.first());
+  for (int i = 0; vec_socket != nullptr && i < 2; i++) {
+    vec_socket = static_cast<const bNodeSocket *>(vec_socket->next);
+  }
+  const bool vector_linked = vec_socket != nullptr && vec_socket->link != nullptr &&
+                             !(vec_socket->link->flag & NODE_LINK_MUTED) &&
+                             vec_socket->link->fromnode != nullptr;
+  if (vector_linked && in[2] != nullptr) {
+    tex_input_vec(co, in[2], p, thread);
+  }
+  else {
+    copy_v3_v3(co, p->co);
+  }
+  TexResult result{};
+  const int type = multitex_nodes(texture, co, &result, thread, nullptr, nullptr);
+  if constexpr (channel == Channel::Value) {
+    *out = result.tin;
+  }
+  else if constexpr (channel == Channel::Alpha) {
+    *out = result.talpha ? result.trgba[3] : 1.0f;
+  }
+  else if (type & TEX_RGB) {
+    copy_v4_v4(out, result.trgba);
+  }
+  else {
+    float col2[4];
+    tex_input_rgba(out, in[0], p, thread);
+    tex_input_rgba(col2, in[1], p, thread);
+    ramp_blend(MA_RAMP_BLEND, out, result.tin, col2);
   }
 }
 
@@ -70,7 +90,10 @@ static void exec(void *data,
                  bNodeStack **in,
                  bNodeStack **out)
 {
-  tex_output(node, execdata, in, out[0], &colorfn, static_cast<TexCallData *>(data));
+  auto *call = static_cast<TexCallData *>(data);
+  tex_output(node, execdata, in, out[0], &sample<Channel::Color>, call);
+  tex_output(node, execdata, in, out[1], &sample<Channel::Value>, call);
+  tex_output(node, execdata, in, out[2], &sample<Channel::Alpha>, call);
 }
 
 void register_node_type_tex_texture()
@@ -79,6 +102,7 @@ void register_node_type_tex_texture()
 
   tex_node_type_base(&ntype, "TextureNodeTexture"_ustr, TEX_NODE_TEXTURE);
   ntype.ui_name = "Texture";
+  ntype.default_width = bke::NodeWidth::_240;
   ntype.enum_name_legacy = "TEXTURE";
   ntype.nclass = NODE_CLASS_INPUT;
   bke::node_type_socket_templates(&ntype, inputs, outputs);

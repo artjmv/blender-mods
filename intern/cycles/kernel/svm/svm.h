@@ -42,6 +42,8 @@
 #include "kernel/svm/bump.h"
 #include "kernel/svm/camera.h"
 #include "kernel/svm/checker.h"
+#include "kernel/svm/classic.h"
+#include "kernel/svm/shape.h"
 #include "kernel/svm/clamp.h"
 #include "kernel/svm/closure.h"
 #include "kernel/svm/convert.h"
@@ -512,6 +514,12 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
       break;
       SVM_CASE(NODE_TEX_CHECKER)
       svm_node_tex_checker(stack, svm_node_get<SVMNodeTexChecker>(kg, &offset));
+      break;
+      SVM_CASE(NODE_TEX_CLASSIC)
+      svm_node_tex_classic(stack, svm_node_get<SVMNodeTexClassic>(kg, &offset));
+      break;
+      SVM_CASE(NODE_TEX_SHAPE)
+      svm_node_tex_shape(stack, svm_node_get<SVMNodeTexShape>(kg, &offset));
       break;
       SVM_CASE(NODE_TEX_BRICK)
       svm_node_tex_brick(stack, svm_node_get<SVMNodeTexBrick>(kg, &offset));

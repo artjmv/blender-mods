@@ -6,6 +6,7 @@
 
 #include "kernel/svm/node_types.h"
 #include "kernel/svm/util.h"
+#include "kernel/svm/modern_periodic.h"
 #include "util/hash.h"
 
 CCL_NAMESPACE_BEGIN
@@ -14,8 +15,20 @@ ccl_device_noinline void svm_node_tex_white_noise(
     ccl_private float *ccl_restrict stack,
     const ccl_global SVMNodeTexWhiteNoise &ccl_restrict node)
 {
-  const float3 vector = stack_load(stack, node.vector);
+  float3 vector = stack_load(stack, node.vector);
   const float w = stack_load(stack, node.w);
+  const int axes = node.tile_axes & 7;
+  if (node.dimensions > 1 && axes != 0) {
+    if ((axes & 1) != 0) {
+      vector.x = ccl_tile_wrap_period(vector.x);
+    }
+    if ((axes & 2) != 0) {
+      vector.y = ccl_tile_wrap_period(vector.y);
+    }
+    if ((axes & 4) != 0) {
+      vector.z = ccl_tile_wrap_period(vector.z);
+    }
+  }
 
   if (stack_valid(node.color_offset)) {
     float3 color;

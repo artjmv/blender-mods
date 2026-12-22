@@ -148,6 +148,7 @@
 #include "gpu_shader_material_tex_sky.bsl.hh"                  /* IWYU pragma: export */
 #include "gpu_shader_material_tex_voronoi.bsl.hh"              /* IWYU pragma: export */
 #include "gpu_shader_material_tex_wave.bsl.hh"                 /* IWYU pragma: export */
+#include "gpu_shader_material_tileable.bsl.hh"                /* IWYU pragma: export */
 #include "gpu_shader_material_tex_white_noise.bsl.hh"          /* IWYU pragma: export */
 #include "gpu_shader_material_texture_coordinates.bsl.hh"      /* IWYU pragma: export */
 #include "gpu_shader_material_toon.bsl.hh"                     /* IWYU pragma: export */

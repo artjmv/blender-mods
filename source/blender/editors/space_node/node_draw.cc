@@ -1264,6 +1264,19 @@ static void node_update_basis_from_socket_lists(TreeDrawContext &tree_draw_ctx,
     /* Clear flag, conventional drawing does not support panels. */
     socket->flag &= ~SOCK_PANEL_COLLAPSED;
 
+    /* Scatter's pattern count belongs with the repeated input groups. Draw it separately
+     * from the socket row so links stay aligned even when the first color is connected. */
+    if (ntree.type == NTREE_TEXTURE && node.type_legacy == TEX_NODE_SCATTER &&
+        STREQ(socket->identifier, "Color"))
+    {
+      node_update_basis_buttons(
+          C, ntree, node,
+          [](ui::Layout &layout, bContext *, PointerRNA *ptr) {
+            layout.prop(ptr, "pattern_inputs", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Patterns"), ICON_NONE);
+          },
+          block, locy);
+    }
+
     if (socket->is_visible() && (add_input_space || add_before_first_input)) {
       locy -= NODE_ITEM_SPACING_Y;
     }
@@ -1523,6 +1536,10 @@ void node_socket_color_get(const bContext &C,
                            const bNodeSocket &sock,
                            float r_color[4])
 {
+  if (std_node_socket_color_override_get(sock.color_override, r_color)) {
+    return;
+  }
+
   if (!sock.typeinfo->draw_color) {
     /* Fall back to the simple variant. If not defined either, fall back to a magenta color. */
     if (sock.typeinfo->draw_color_simple) {
@@ -1687,6 +1704,67 @@ static void node_draw_preview(const Scene *scene, const ImBuf *preview, const rc
   draw_rect.ymin -= outline_width;
   draw_rect.ymax += outline_width;
   ui::draw_roundbox_4fv(&draw_rect, false, BASIS_RAD / 2, black);
+}
+
+void node_draw_texture_viewer_preview(const bContext &C,
+                                      const ImBuf *preview,
+                                      const rcti &rect)
+{
+  rctf full_rect = {
+      float(rect.xmin),
+      float(rect.xmax),
+      float(rect.ymin),
+      float(rect.ymax),
+  };
+  if (preview == nullptr || preview->x <= 0 || preview->y <= 0) {
+    node_draw_preview_background(&full_rect);
+    return;
+  }
+
+  const float xrect = BLI_rctf_size_x(&full_rect);
+  const float yrect = BLI_rctf_size_y(&full_rect);
+  const float xscale = xrect / float(preview->x);
+  const float yscale = yrect / float(preview->y);
+  rctf draw_rect = full_rect;
+  float scale;
+  if (xscale < yscale) {
+    const float offset = 0.5f * (yrect - float(preview->y) * xscale);
+    draw_rect.ymin += offset;
+    draw_rect.ymax -= offset;
+    scale = xscale;
+  }
+  else {
+    const float offset = 0.5f * (xrect - float(preview->x) * yscale);
+    draw_rect.xmin += offset;
+    draw_rect.xmax -= offset;
+    scale = yscale;
+  }
+
+  node_draw_preview_background(&full_rect);
+
+  const Scene *scene = CTX_data_scene(&C);
+  if (scene == nullptr) {
+    return;
+  }
+  GPU_blend(GPU_BLEND_ALPHA);
+  ED_draw_imbuf(preview,
+                draw_rect.xmin,
+                draw_rect.ymin,
+                false,
+                &scene->view_settings,
+                &scene->display_settings,
+                scale,
+                scale);
+  GPU_blend(GPU_BLEND_NONE);
+
+  float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  const float outline_width = 1.0f;
+  draw_rect.xmin -= outline_width;
+  draw_rect.xmax += outline_width;
+  draw_rect.ymin -= outline_width;
+  draw_rect.ymax += outline_width;
+  ui::draw_roundbox_corner_set(ui::CNR_ALL);
+  ui::draw_roundbox_4fv(&draw_rect, false, BASIS_RAD / 4, black);
 }
 
 /* Common handle function for operator buttons that need to select the node first. */
@@ -2893,6 +2971,11 @@ static void node_draw_basis(const bContext &C,
                  tree_draw_ctx.depsgraph,
                  &block);
     return;
+  }
+
+  if (ntree.type == NTREE_TEXTURE && node.type_legacy == TEX_NODE_VIEWER) {
+    /* Requested only for Viewers that are actually inside the visible view. */
+    ed::space_node::texture_viewer_preview_request(C, snode, ntree, node);
   }
 
   /* Shadow. */
@@ -5029,7 +5112,13 @@ void node_draw_space(const bContext &C, ARegion &region)
         GPU_matrix_projection_set(original_proj);
       }
 
+      if (ntree->type == NTREE_TEXTURE) {
+        ed::space_node::texture_viewer_previews_begin_draw(snode, *ntree);
+      }
       draw_nodetree(C, region, *ntree);
+      if (ntree->type == NTREE_TEXTURE) {
+        ed::space_node::texture_viewer_previews_end_draw(C, snode, *ntree);
+      }
     }
 
     /* Temporary links. */

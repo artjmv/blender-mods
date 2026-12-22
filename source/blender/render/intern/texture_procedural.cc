@@ -25,10 +25,12 @@
 
 #include "BKE_colorband.hh"
 #include "BKE_image.hh"
+#include "BKE_texture.h"
 
 #include "NOD_texture.h"
 
 #include "texture_common.h"
+#include "texture_periodic.hh"
 
 #include "RE_texture.h"
 
@@ -704,91 +706,107 @@ static int multitex(Tex *tex,
                     const float texvec[3],
                     TexResult *texres,
                     const short thread,
-                    const short which_output,
                     ImagePool *pool,
                     const bool skip_load_image,
-                    const bool texnode_preview,
-                    const bool use_nodes)
+                    const bool texnode_preview)
 {
   float tmpvec[3];
   int retval = 0; /* return value, TEX_INT or TEX_RGB. */
 
+  /* The native texture type is the single source of truth for evaluation and resources. */
+  *texres = TexResult{};
   texres->talpha = false; /* Is set when image texture returns alpha (considered pre-multiplied) */
 
-  if (use_nodes && tex->use_nodes && tex->nodetree) {
-    const float cfra = 1.0f; /* This was only set for Blender Internal render before. */
-    retval = ntreeTexExecTree(
-        tex->nodetree, texres, texvec, thread, tex, which_output, cfra, texnode_preview, nullptr);
-  }
-  else {
-    if (tex->type == eTex_Type(0)) {
+  switch (tex->type) {
+    case TEX_NONE:
       texres->tin = 0.0f;
       return 0;
+    case TEX_NODES: {
+      if (tex->nodetree == nullptr) {
+        return 0;
+      }
+      const float cfra = 1.0f; /* This was only set for Blender Internal render before. */
+      const bNode *output = BKE_texture_selected_output_node(tex);
+      retval = ntreeTexExecTree(
+          tex->nodetree, texres, texvec, thread, output, cfra, texnode_preview, nullptr);
+      break;
     }
-    switch (tex->type) {
-      case TEX_CLOUDS:
-        retval = clouds(tex, texvec, texres);
-        break;
-      case TEX_WOOD:
-        retval = wood(tex, texvec, texres);
-        break;
-      case TEX_MARBLE:
-        retval = marble(tex, texvec, texres);
-        break;
-      case TEX_MAGIC:
-        retval = magic(tex, texvec, texres);
-        break;
-      case TEX_BLEND:
-        retval = blend(tex, texvec, texres);
-        break;
-      case TEX_STUCCI:
-        retval = stucci(tex, texvec, texres);
-        break;
-      case TEX_NOISE:
-        retval = texnoise(tex, texres, thread);
-        break;
-      case TEX_IMAGE:
-        retval = imagewrap(tex, tex->ima, texvec, texres, pool, skip_load_image);
-        break;
-      case TEX_MUSGRAVE:
-        /* newnoise: musgrave types */
+    default: {
+      const char tile_flags = tex->tile_flags;
+      const bool tile_x = (tile_flags & TEX_TILE_ON) && !(tile_flags & TEX_TILE_X_OFF);
+      const bool tile_y = (tile_flags & TEX_TILE_ON) && !(tile_flags & TEX_TILE_Y_OFF);
+      if ((tile_x || tile_y) && tex_periodic_supported(tex->type)) {
+        retval = tex_periodic_eval(tex, texvec, texres, tile_x, tile_y);
+      }
+      else switch (tex->type) {
+        case TEX_CLOUDS:
+          retval = clouds(tex, texvec, texres);
+          break;
+        case TEX_WOOD:
+          retval = wood(tex, texvec, texres);
+          break;
+        case TEX_MARBLE:
+          retval = marble(tex, texvec, texres);
+          break;
+        case TEX_MAGIC:
+          retval = magic(tex, texvec, texres);
+          break;
+        case TEX_BLEND:
+          retval = blend(tex, texvec, texres);
+          break;
+        case TEX_STUCCI:
+          retval = stucci(tex, texvec, texres);
+          break;
+        case TEX_NOISE:
+          retval = texnoise(tex, texres, thread);
+          break;
+        case TEX_IMAGE:
+          /* Image or Movie recognizes only its own image resource, never its inert tree. */
+          retval = imagewrap(tex, tex->ima, texvec, texres, pool, skip_load_image);
+          break;
+        case TEX_MUSGRAVE:
+          /* newnoise: musgrave types */
 
-        /* NOTE(@ton): added this, for Blender convention reason.
-         * NOTE(@artificer): added the use of tmpvec to avoid scaling texvec. */
-        copy_v3_v3(tmpvec, texvec);
-        mul_v3_fl(tmpvec, 1.0f / tex->noisesize);
+          /* NOTE(@ton): added this, for Blender convention reason.
+           * NOTE(@artificer): added the use of tmpvec to avoid scaling texvec. */
+          copy_v3_v3(tmpvec, texvec);
+          mul_v3_fl(tmpvec, 1.0f / tex->noisesize);
 
-        switch (tex->stype) {
-          case TEX_MFRACTAL:
-          case TEX_FBM:
-            retval = mg_mFractalOrfBmTex(tex, tmpvec, texres);
-            break;
-          case TEX_RIDGEDMF:
-          case TEX_HYBRIDMF:
-            retval = mg_ridgedOrHybridMFTex(tex, tmpvec, texres);
-            break;
-          case TEX_HTERRAIN:
-            retval = mg_HTerrainTex(tex, tmpvec, texres);
-            break;
-        }
-        break;
-      /* newnoise: voronoi type */
-      case TEX_VORONOI:
-        /* NOTE(@ton): added this, for Blender convention reason.
-         * NOTE(@artificer): added the use of tmpvec to avoid scaling texvec. */
-        copy_v3_v3(tmpvec, texvec);
-        mul_v3_fl(tmpvec, 1.0f / tex->noisesize);
+          switch (tex->stype) {
+            case TEX_MFRACTAL:
+            case TEX_FBM:
+              retval = mg_mFractalOrfBmTex(tex, tmpvec, texres);
+              break;
+            case TEX_RIDGEDMF:
+            case TEX_HYBRIDMF:
+              retval = mg_ridgedOrHybridMFTex(tex, tmpvec, texres);
+              break;
+            case TEX_HTERRAIN:
+              retval = mg_HTerrainTex(tex, tmpvec, texres);
+              break;
+          }
+          break;
+        /* newnoise: voronoi type */
+        case TEX_VORONOI:
+          /* NOTE(@ton): added this, for Blender convention reason.
+           * NOTE(@artificer): added the use of tmpvec to avoid scaling texvec. */
+          copy_v3_v3(tmpvec, texvec);
+          mul_v3_fl(tmpvec, 1.0f / tex->noisesize);
 
-        retval = voronoiTex(tex, tmpvec, texres);
-        break;
-      case TEX_DISTNOISE:
-        /* NOTE(@ton): added this, for Blender convention reason.
-         * NOTE(@artificer): added the use of tmpvec to avoid scaling texvec. */
-        copy_v3_v3(tmpvec, texvec);
-        mul_v3_fl(tmpvec, 1.0f / tex->noisesize);
+          retval = voronoiTex(tex, tmpvec, texres);
+          break;
+        case TEX_DISTNOISE:
+          /* NOTE(@ton): added this, for Blender convention reason.
+           * NOTE(@artificer): added the use of tmpvec to avoid scaling texvec. */
+          copy_v3_v3(tmpvec, texvec);
+          mul_v3_fl(tmpvec, 1.0f / tex->noisesize);
 
-        retval = mg_distNoiseTex(tex, tmpvec, texres);
-        break;
+          retval = mg_distNoiseTex(tex, tmpvec, texres);
+          break;
+        default:
+          break;
+      }
+      break;
     }
   }
 
@@ -807,21 +825,15 @@ static int multitex_nodes_intern(Tex *tex,
                                  const float texvec[3],
                                  TexResult *texres,
                                  const short thread,
-                                 short which_output,
                                  const MTex *mtex,
                                  ImagePool *pool,
                                  const bool scene_color_manage,
                                  const bool skip_load_image,
-                                 const bool texnode_preview,
-                                 const bool use_nodes)
+                                 const bool texnode_preview)
 {
   if (tex == nullptr) {
     memset(texres, 0, sizeof(TexResult));
     return 0;
-  }
-
-  if (mtex) {
-    which_output = mtex->which_output;
   }
 
   if (tex->type == TEX_IMAGE) {
@@ -836,11 +848,9 @@ static int multitex_nodes_intern(Tex *tex,
                         texvec_l,
                         texres,
                         thread,
-                        which_output,
                         pool,
                         skip_load_image,
-                        texnode_preview,
-                        use_nodes);
+                        texnode_preview);
 
       if (mtex->mapto & MAP_COL) {
         ImBuf *ibuf = BKE_image_pool_acquire_ibuf(tex->ima, &tex->iuser, pool);
@@ -873,11 +883,9 @@ static int multitex_nodes_intern(Tex *tex,
                         texvec_l,
                         texres,
                         thread,
-                        which_output,
                         pool,
                         skip_load_image,
-                        texnode_preview,
-                        use_nodes);
+                        texnode_preview);
 
       {
         ImBuf *ibuf = BKE_image_pool_acquire_ibuf(tex->ima, &tex->iuser, pool);
@@ -901,23 +909,19 @@ static int multitex_nodes_intern(Tex *tex,
                   texvec,
                   texres,
                   thread,
-                  which_output,
                   pool,
                   skip_load_image,
-                  texnode_preview,
-                  use_nodes);
+                  texnode_preview);
 }
 
 int multitex_nodes(Tex *tex,
                    const float texvec[3],
                    TexResult *texres,
                    const short thread,
-                   short which_output,
                    const MTex *mtex,
                    ImagePool *pool)
 {
-  return multitex_nodes_intern(
-      tex, texvec, texres, thread, which_output, mtex, pool, true, false, false, true);
+  return multitex_nodes_intern(tex, texvec, texres, thread, mtex, pool, true, false, false);
 }
 
 int multitex_ext(Tex *tex,
@@ -932,13 +936,11 @@ int multitex_ext(Tex *tex,
                                texvec,
                                texres,
                                thread,
-                               0,
                                nullptr,
                                pool,
                                scene_color_manage,
                                skip_load_image,
-                               false,
-                               true);
+                               false);
 }
 
 int multitex_ext_safe(Tex *tex,
@@ -949,7 +951,7 @@ int multitex_ext_safe(Tex *tex,
                       const bool skip_load_image)
 {
   return multitex_nodes_intern(
-      tex, texvec, texres, 0, 0, nullptr, pool, scene_color_manage, skip_load_image, false, false);
+      tex, texvec, texres, 0, nullptr, pool, scene_color_manage, skip_load_image, false);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1088,11 +1090,9 @@ bool RE_texture_evaluate(const MTex *mtex,
                  texvec,
                  &texr,
                  thread,
-                 mtex->which_output,
                  pool,
                  skip_load_image,
-                 texnode_preview,
-                 true);
+                 texnode_preview);
 
   if (rgb) {
     texr.tin = IMB_colormanagement_get_luminance(texr.trgba);

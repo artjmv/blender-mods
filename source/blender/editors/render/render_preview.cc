@@ -33,6 +33,7 @@
 #include "BLO_readfile.hh"
 
 #include "DNA_camera_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_collection_types.h"
 #include "DNA_light_types.h"
 #include "DNA_material_types.h"
@@ -61,6 +62,7 @@
 #include "BKE_main.hh"
 #include "BKE_material.hh"
 #include "BKE_node.hh"
+#include "NOD_texture.h"
 #include "BKE_node_tree_update.hh"
 #include "BKE_object.hh"
 #include "BKE_pose_backup.h"
@@ -1195,40 +1197,8 @@ static void shader_preview_texture(ShaderPreview *sp, Tex *tex, Scene *sce, Rend
   rv_ibuf->assign_float_data(MEM_new_array_zeroed<float>(size_t(4) * width * height, __func__));
   RE_ReleaseResult(re);
 
-  /* Get texture image pool (if any) */
-  ImagePool *img_pool = BKE_image_pool_new();
-  BKE_texture_fetch_images_for_pool(tex, img_pool);
-
-  /* Fill in image buffer. */
-  float *rect_float = rv_ibuf->float_data_for_write();
-  float tex_coord[3] = {0.0f, 0.0f, 0.0f};
-
-  for (int y = 0; y < height; y++) {
-    /* Tex coords between -1.0f and 1.0f. */
-    tex_coord[1] = (float(y) / float(height)) * 2.0f - 1.0f;
-
-    for (int x = 0; x < width; x++) {
-      tex_coord[0] = (float(x) / float(height)) * 2.0f - 1.0f;
-
-      /* Evaluate texture at tex_coord. */
-      TexResult texres = {0};
-      BKE_texture_get_value_ex(tex, tex_coord, &texres, img_pool, true);
-      copy_v4_fl4(rect_float,
-                  texres.trgba[0],
-                  texres.trgba[1],
-                  texres.trgba[2],
-                  texres.talpha ? texres.trgba[3] : 1.0f);
-
-      rect_float += 4;
-    }
-
-    /* Check if we should cancel texture preview. */
-    if (shader_preview_break(sp)) {
-      break;
-    }
-  }
-
-  BKE_image_pool_free(img_pool);
+  /* Fill in image buffer with the same evaluation used by the Texture Viewer Node image. */
+  ntreeTexPreviewEval(tex, width, height, sce->r.cfra, rv_ibuf->float_data_for_write());
 }
 
 static void shader_preview_render(ShaderPreview *sp, ID *id, int split, int first)
@@ -1304,7 +1274,7 @@ static void shader_preview_render(ShaderPreview *sp, ID *id, int split, int firs
 
   /* entire cycle for render engine */
   if (idtype == ID_TE) {
-    shader_preview_texture(sp, id_cast<Tex *>(id), sce, re);
+    shader_preview_texture(sp, sp->texcopy, sce, re);
   }
   else {
     /* Render preview scene */
@@ -1557,7 +1527,7 @@ static void other_id_types_preview_render(const PreviewImage *prv_img,
                                           const ePreviewRenderMethod pr_method,
                                           wmJobWorkerStatus *worker_status)
 {
-  ShaderPreview *sp = MEM_new_zeroed<ShaderPreview>("Icon ShaderPreview");
+  ShaderPreview *sp = MEM_new<ShaderPreview>("Icon ShaderPreview");
 
   /* These types don't use the ShaderPreview mess, they have their own types and functions. */
   BLI_assert(!ip->id || !ELEM(GS(ip->id->name), ID_OB));
@@ -2342,6 +2312,7 @@ void ED_preview_icon_job(
 
   IconPreview *ip, *old_ip;
 
+  tex_gpu_ensure_context();
   ED_preview_ensure_dbase(true);
 
   /* suspended start means it starts after 1 timer step, see WM_jobs_timer below */
@@ -2421,6 +2392,7 @@ void ED_preview_shader_job(const bContext *C,
     return;
   }
 
+  tex_gpu_ensure_context();
   ED_preview_ensure_dbase(true);
 
   wm_job = WM_jobs_get(CTX_wm_manager(C),
@@ -2429,7 +2401,7 @@ void ED_preview_shader_job(const bContext *C,
                        "Generating shader preview...",
                        WM_JOB_EXCL_RENDER | WM_JOB_BACKGROUND,
                        WM_JOB_TYPE_RENDER_PREVIEW);
-  sp = MEM_new_zeroed<ShaderPreview>("shader preview");
+  sp = MEM_new<ShaderPreview>("shader preview");
 
   /* customdata for preview thread */
   sp->scene = scene;

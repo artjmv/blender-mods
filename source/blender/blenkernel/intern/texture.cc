@@ -43,10 +43,10 @@
 #include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_lib_query.hh"
+#include "BKE_node.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_preview_image.hh"
 #include "BKE_texture.h"
-
 #include "NOD_texture.h"
 
 #include "RE_texture.h"
@@ -86,10 +86,6 @@ static void texture_copy_data(Main *bmain,
 
   texture_dst->coba = BKE_colorband_copy_or_null(texture_src->coba);
   if (texture_src->nodetree) {
-    if (texture_src->nodetree->runtime->execdata) {
-      ntreeTexEndExecTree(texture_src->nodetree->runtime->execdata);
-    }
-
     if (is_localized) {
       texture_dst->nodetree = bke::node_tree_localize(texture_src->nodetree, &texture_dst->id);
     }
@@ -115,6 +111,8 @@ static void texture_free_data(ID *id)
 {
   Tex *texture = id_cast<Tex *>(id);
 
+  tex_material_cache_release_texture(texture);
+
   /* is no lib link block, but texture extension */
   if (texture->nodetree) {
     bke::node_tree_free_embedded_tree(texture->nodetree);
@@ -133,11 +131,14 @@ static void texture_foreach_id(ID *id, LibraryForeachIDData *data)
   Tex *texture = reinterpret_cast<Tex *>(id);
 
   if (texture->nodetree) {
-    /* nodetree **are owned by IDs**, treat them as mere sub-data and not real ID! */
+    /* The embedded tree is owned by the texture for its whole lifetime, even while the texture
+     * type hides it from evaluation and UI. Its ID references must stay valid. */
     BKE_LIB_FOREACHID_PROCESS_FUNCTION_CALL(
         data, BKE_library_foreach_ID_embedded(data, (ID **)&texture->nodetree));
   }
-  BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, texture->ima, IDWALK_CB_USER);
+  if (BKE_texture_is_image_user(texture)) {
+    BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, texture->ima, IDWALK_CB_USER);
+  }
 }
 
 static void texture_blend_write(BlendWriter *writer, ID *id, const void *id_address)
@@ -177,7 +178,27 @@ static void texture_blend_read_data(BlendDataReader *reader, ID *id)
 
   tex->iuser.scene = nullptr;
 
+  /* Files with an active embedded graph can still carry the previous texture type. */
+  if (tex->use_nodes && tex->nodetree) {
+    tex->type = TEX_NODES;
+  }
+
+  /* Only Image or Movie textures own an image resource. Discard stale references saved by older
+   * files before ID links are resolved. */
+  if (tex->type != TEX_IMAGE) {
+    tex->ima = nullptr;
+  }
+
   tex->runtime.last_update = 0;
+  tex->runtime.eval_backend_requested = 0;
+  tex->runtime.eval_backend_used = 0;
+  tex->runtime.eval_fallback_reason = 0;
+  tex->runtime.eval_nodes = 0;
+  tex->runtime.eval_cache_hit = 0;
+  tex->runtime.eval_compile_ms = 0.0f;
+  tex->runtime.eval_time_ms = 0.0f;
+  tex->runtime.eval_transfer_ms = 0.0f;
+  tex->runtime.eval_vram_mb = 0.0f;
 }
 
 IDTypeInfo IDType_ID_TE = {
@@ -360,9 +381,60 @@ void BKE_texture_default(Tex *tex)
   texture_init_data(&tex->id);
 }
 
+void BKE_texture_nodetree_ensure(Tex *tex)
+{
+  if (tex == nullptr || tex->nodetree != nullptr) {
+    return;
+  }
+
+  bNodeTree *ntree = bke::node_tree_add_tree_embedded(
+      nullptr, &tex->id, "Texture Nodetree", ntreeType_Texture->idname.ref());
+  BLI_assert(ntree == tex->nodetree);
+
+  bNode *out = bke::node_add_static_node(nullptr, *ntree, TEX_NODE_OUTPUT);
+  out->location[0] = 300.0f;
+  out->location[1] = 300.0f;
+
+  bNode *in = bke::node_add_static_node(nullptr, *ntree, TEX_NODE_CHECKER);
+  in->location[0] = 10.0f;
+  in->location[1] = 300.0f;
+  bke::node_set_active(*ntree, *in);
+
+  bNodeSocket *fromsock = in->outputs.first();
+  bNodeSocket *tosock = out->inputs.first();
+  bke::node_add_link(*ntree, *in, *fromsock, *out, *tosock);
+}
+
 void BKE_texture_type_set(Tex *tex, eTex_Type type)
 {
-  tex->type = type;
+  if (tex == nullptr) {
+    return;
+  }
+
+  if (tex->type != type) {
+    /* Materialized resources depend on the node tree evaluation of the previous type. */
+    tex_material_cache_release_texture(tex);
+
+    /* The embedded tree is retained when switching away from Texture Nodes, so returning to the
+     * type recovers the user's graph. It is inert while another type owns the texture identity. */
+    tex->type = type;
+  }
+
+  /* Only Image or Movie textures recognize an image resource. */
+  if (type != TEX_IMAGE && tex->ima != nullptr) {
+    id_us_min(&tex->ima->id);
+    tex->ima = nullptr;
+  }
+
+  /* Texture Nodes is the evaluation type that owns and uses the embedded tree. Keep the legacy
+   * use_nodes flag derived from it so RNA, previews and existing consumers stay in sync. */
+  if (type == TEX_NODES) {
+    tex->use_nodes = 1;
+    BKE_texture_nodetree_ensure(tex);
+  }
+  else {
+    tex->use_nodes = 0;
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -599,7 +671,7 @@ bool BKE_texture_is_image_user(const Tex *tex)
 
 bool BKE_texture_dependsOnTime(const Tex *texture)
 {
-  if (texture->ima && BKE_image_is_animated(texture->ima)) {
+  if (texture->type == TEX_IMAGE && texture->ima && BKE_image_is_animated(texture->ima)) {
     return true;
   }
   if (texture->adt) {
@@ -615,13 +687,29 @@ bool BKE_texture_dependsOnTime(const Tex *texture)
 
 /* ------------------------------------------------------------------------- */
 
+const bNode *BKE_texture_selected_output_node(const Tex *texture)
+{
+  if (texture == nullptr || texture->type != TEX_NODES || texture->nodetree == nullptr) {
+    return nullptr;
+  }
+  if (texture->texture_output_id != 0) {
+    for (const bNode &node : texture->nodetree->nodes) {
+      if (node.identifier == texture->texture_output_id &&
+          node.type_legacy == TEX_NODE_OUTPUT)
+      {
+        return &node;
+      }
+    }
+  }
+  return ntreeTexDefaultOutput(texture->nodetree);
+}
+
 void BKE_texture_get_value_ex(Tex *texture,
                               const float *tex_co,
                               TexResult *texres,
                               ImagePool *pool,
                               bool use_color_management)
 {
-  /* no node textures for now */
   const int result_type = multitex_ext_safe(
       texture, tex_co, texres, pool, use_color_management, false);
 
@@ -662,15 +750,20 @@ static void texture_nodes_fetch_images_for_pool(Tex *texture, bNodeTree *ntree, 
 
 void BKE_texture_fetch_images_for_pool(Tex *texture, ImagePool *pool)
 {
-  if (texture->nodetree != nullptr) {
-    texture_nodes_fetch_images_for_pool(texture, texture->nodetree, pool);
-  }
-  else {
-    if (texture->type == TEX_IMAGE) {
+  /* The texture identity decides which internal resources exist for evaluation. */
+  switch (texture->type) {
+    case TEX_NODES:
+      if (texture->nodetree != nullptr) {
+        texture_nodes_fetch_images_for_pool(texture, texture->nodetree, pool);
+      }
+      break;
+    case TEX_IMAGE:
       if (texture->ima != nullptr) {
         BKE_image_pool_acquire_ibuf(texture->ima, &texture->iuser, pool);
       }
-    }
+      break;
+    default:
+      break;
   }
 }
 

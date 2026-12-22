@@ -1691,7 +1691,11 @@ class ShaderNodesInliner {
       return;
     }
     const bke::bNodeType &node_type = *node->typeinfo;
-    if (node_type.build_multi_function && ensured_inputs.all_inputs_primitive) {
+    /* Texture's multi-function describes its Geometry Nodes field signature.
+     * Its material interface is dynamic and may depend on implicit Generated coordinates. */
+    if (node_type.build_multi_function && ensured_inputs.all_inputs_primitive &&
+        !node->is_type("ShaderNodeTexProcedural"_ustr))
+    {
       /* Do constant folding. */
       this->handle_output_socket__eval_multi_function(node);
       return;

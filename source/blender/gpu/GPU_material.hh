@@ -608,6 +608,8 @@ struct GPUGraphOutput {
 
 struct GPUCodegenOutput {
   std::string attr_load;
+  std::string extra_source;
+  Vector<StringRefNull> extra_dependencies;
   /* Node-tree functions calls. */
   GPUGraphOutput displacement;
   GPUGraphOutput surface;
@@ -675,6 +677,16 @@ GPUNodeLink *GPU_color_band(GPUMaterial *mat, int size, float *pixels, float *r_
 GPUNodeLink *GPU_differentiate_float_function(const char *function_name, const float filter_width);
 
 bool GPU_link(GPUMaterial *mat, const char *name, ...);
+/** Register a runtime generated GLSL snippet included in the material shader source. */
+void GPU_material_add_generated_glsl(GPUMaterial *mat, const char *source);
+void GPU_material_add_generated_dependency(GPUMaterial *mat, const char *dependency);
+/** Link a node calling a runtime generated function with explicit input/output types. */
+GPUNodeLink *GPU_link_generated(GPUMaterial *mat,
+                                const char *name,
+                                int input_count,
+                                const GPUType *input_types,
+                                GPUNodeLink *const *input_links,
+                                GPUType output_type);
 bool GPU_stack_link(GPUMaterial *mat,
                     const bNode *node,
                     const char *name,

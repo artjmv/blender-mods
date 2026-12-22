@@ -14,6 +14,13 @@ namespace blender {
 
 extern const uchar BLI_noise_hash_uchar_512[512]; /* Quiet warning. */
 
+/** Accessors for the classic noise lookup tables (used by GPU evaluators). */
+const float *BLI_noise_classic_hash_vect();
+const float *BLI_noise_classic_hash_pnt();
+const uchar *BLI_noise_classic_perlin_ub(uint *r_count);
+const float *BLI_noise_classic_perlin_v3();
+constexpr int BLI_NOISE_CLASSIC_PERLIN_COUNT = 514;
+
 float BLI_noise_hnoise(float noisesize, float x, float y, float z);
 float BLI_noise_hnoisep(float noisesize, float x, float y, float z);
 /**

@@ -75,11 +75,6 @@ bool ED_node_is_texture(SpaceNode *snode);
 bool ED_node_is_geometry(const SpaceNode *snode);
 bool ED_node_supports_preview(SpaceNode *snode);
 
-/**
- * Assumes nothing being done in ntree yet, sets the default in/out node.
- * Called from shading buttons or header.
- */
-void ED_node_texture_default(const bContext *C, Tex *tex);
 void ED_node_post_apply_transform(bContext *C, bNodeTree *ntree);
 void ED_node_set_active(
     Main *bmain, SpaceNode *snode, bNodeTree *ntree, bNode *node, bool *r_active_texture_changed);

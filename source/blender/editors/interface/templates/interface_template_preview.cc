@@ -6,10 +6,13 @@
  * \ingroup edinterface
  */
 
+#include <algorithm>
+
 #include "BKE_context.hh"
 #include "BKE_idtype.hh"
 #include "BKE_linestyle.h"
 #include "BKE_scene.hh"
+#include "BKE_texture.h"
 
 #include "BLI_listbase.hh"
 #include "BLI_string_utf8.hh"
@@ -23,12 +26,16 @@
 
 #include "ED_render.hh"
 
+#include "NOD_texture.h"
+
 #include "RNA_access.hh"
 
 #include "WM_api.hh"
 
 #include "UI_interface.hh"
 #include "UI_interface_layout.hh"
+
+#include "interface_intern.hh"
 
 namespace blender::ui {
 
@@ -115,23 +122,57 @@ void template_preview(Layout *layout,
   Layout *col = &row->column(false);
 
   /* add preview */
-  uiDefBut(
-      block, ButtonType::Extra, "", 0, 0, UI_UNIT_X * 10, ui_preview->height, pid, 0.0, 0.0, "");
+  bool lock_aspect = false;
+  float preview_aspect = 1.0f;
+  if (GS(pid->name) == ID_TE) {
+    const Tex *tex = id_cast<Tex *>(pid);
+    if (tex->type == TEX_NODES && tex->nodetree != nullptr) {
+      int width = 512, height = 512;
+      ntreeTexPreviewSize(tex, width, height);
+      if (width > 0 && height > 0) {
+        /* Keep extreme Output aspect ratios usable in the panel. */
+        preview_aspect = std::clamp(float(width) / float(height), 0.25f, 4.0f);
+        lock_aspect = true;
+      }
+    }
+    else if (CTX_wm_space_node(C) != nullptr) {
+      lock_aspect = true;
+    }
+  }
+  /* Aspect locked previews resolve their height from the final width, start tiny so the
+   * dynamic height pass can both grow and shrink the widget. */
+  Button *preview_but = uiDefBut(block,
+                                 ButtonType::Extra,
+                                 "",
+                                 0,
+                                 0,
+                                 UI_UNIT_X * 10,
+                                 lock_aspect ? 1 : ui_preview->height,
+                                 pid,
+                                 0.0,
+                                 0.0,
+                                 "");
+  if (lock_aspect) {
+    layout->dynamic_height_enable();
+    preview_but->preview_aspect = preview_aspect;
+  }
   button_func_drawextra_set(block,
                             [pid, pparent, slot, ui_preview](const bContext *C, rcti *rect) {
                               ED_preview_draw(C, pid, pparent, slot, ui_preview, rect);
                             });
-  uiDefIconButV(block,
-                ButtonType::Grip,
-                ICON_GRIP,
-                0,
-                0,
-                UI_UNIT_X * 10,
-                short(UI_UNIT_Y * 0.3f),
-                &ui_preview->height,
-                UI_UNIT_Y,
-                UI_UNIT_Y * 50.0f,
-                "");
+  if (!lock_aspect) {
+    uiDefIconButV(block,
+                  ButtonType::Grip,
+                  ICON_GRIP,
+                  0,
+                  0,
+                  UI_UNIT_X * 10,
+                  short(UI_UNIT_Y * 0.3f),
+                  &ui_preview->height,
+                  UI_UNIT_Y,
+                  UI_UNIT_Y * 50.0f,
+                  "");
+  }
 
   /* add buttons */
   if (pid && show_buttons) {

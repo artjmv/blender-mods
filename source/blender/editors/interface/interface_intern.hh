@@ -331,6 +331,11 @@ struct Button : NonMovable {
   void *dragpoin = nullptr;
   const ImBuf *imb = nullptr;
   float imb_scale = 0;
+  /**
+   * Width / height ratio for preview buttons whose height follows their resolved width.
+   * Zero disables the aspect ratio lock.
+   */
+  float preview_aspect = 0.0f;
   eWM_DragDataType dragtype = WM_DRAG_ID;
   int8_t dragflag = 0;
 

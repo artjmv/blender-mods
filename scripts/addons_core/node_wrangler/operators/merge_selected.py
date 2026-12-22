@@ -216,6 +216,8 @@ class NODE_OT_merge_selected(Operator, NWBase):
             if node.select and node.outputs:
                 output_socket = get_first_enabled_output(node)
                 output_type = output_socket.type
+                if tree_type == 'TEXTURE' and output_type == 'VECTOR':
+                    output_type = 'RGBA'
                 if output_type == 'BOOLEAN':
                     if merge_type == 'MATH' and mode != 'ADD':
                         merge_type = 'AUTO'
@@ -330,14 +332,17 @@ class NODE_OT_merge_selected(Operator, NWBase):
             was_multi = False
             for i in range(the_range):
                 if nodes_list == selected_mix:
-                    add = nodes.new('ShaderNodeMix')
-                    add.data_type = 'RGBA'
+                    if tree_type == 'TEXTURE':
+                        add = nodes.new('TextureNodeMixRGB')
+                    else:
+                        add = nodes.new('ShaderNodeMix')
+                        add.data_type = 'RGBA'
                     add.blend_type = mode
                     if mode != 'MIX':
                         add.inputs[0].default_value = 1.0
                     add.show_preview = False
                 elif nodes_list == selected_math:
-                    add_type = 'ShaderNodeMath'
+                    add_type = 'TextureNodeMath' if tree_type == 'TEXTURE' else 'ShaderNodeMath'
                     nodes_are_int = all(nodes[item[0]].outputs[0].type == 'INT' for item in selected_math)
                     is_not_compare = mode not in ('GREATER_THAN', 'LESS_THAN')
                     needs_integer_math = nodes_are_int and is_not_compare
@@ -396,6 +401,8 @@ class NODE_OT_merge_selected(Operator, NWBase):
             # Multi-input nodes don't need socket numbers and the do_hide check.
 
             socket_dict = {
+                'TextureNodeMixRGB': [1, 2],
+                'TextureNodeMath': [0, 1],
                 'ShaderNodeMix': [6, 7],
                 'ShaderNodeMath': [0, 1],
                 'ShaderNodeMixShader': [1, 2],

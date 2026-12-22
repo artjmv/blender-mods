@@ -336,6 +336,8 @@ kmi_defs = (
     # DETACH OUTPUTS (Alt Shift D)
     Hotkey("node.nw_detach_outputs", n_("Detach Outputs"), key='D', shift=True, alt=True),
     # LINK TO OUTPUT NODE (O)
+    Hotkey("node.nw_texture_preview", n_("Preview Texture"), key='LEFTMOUSE', ctrl=True, shift=True),
+    Hotkey("node.nw_texture_mapping", n_("Add Texture Transforms"), key='T', ctrl=True),
     Hotkey("node.nw_link_out", n_("Link to Output Node"), key='O'),
     # SELECT PARENT/CHILDREN
     # Select Children

@@ -61,6 +61,7 @@ ENUM_OPERATORS(eColorMapping_Flag)
 
 /** #Tex::type. */
 enum eTex_Type : short {
+  TEX_NONE = 0,
   TEX_CLOUDS = 1,
   TEX_WOOD = 2,
   TEX_MARBLE = 3,
@@ -77,6 +78,8 @@ enum eTex_Type : short {
   // TEX_POINTDENSITY = 14, /* Deprecated */
   // TEX_VOXELDATA = 15,    /* Deprecated */
   // TEX_OCEAN = 16,        /* Deprecated */
+  /** Native texture defined by a Texture Node Editor tree. */
+  TEX_NODES = 17,
 };
 
 /** #Tex::stype musgrave. */
@@ -139,6 +142,209 @@ enum eTex_Flag : short {
   TEX_NO_CLAMP = 1 << 10,
 };
 ENUM_OPERATORS(eTex_Flag)
+
+/** #Tex::tile_flags bit-mask: periodic (tileable) procedural texture output. */
+#define TEX_TILE_ON (1 << 0)
+/** Axis disabled while #TEX_TILE_ON is set (both axes are enabled by default). */
+#define TEX_TILE_X_OFF (1 << 1)
+#define TEX_TILE_Y_OFF (1 << 2)
+/** Axis disabled on Z (procedural 3D textures). */
+#define TEX_TILE_Z_OFF (1 << 3)
+
+/** #bNode::custom1 pattern for the procedural Shape texture node. */
+enum eTex_ShapePattern : short {
+  /* Legacy identifiers (0-6) are preserved for .blend compatibility. */
+  TEX_SHAPE_CIRCLE = 0,
+  TEX_SHAPE_SQUARE = 1,
+  TEX_SHAPE_DIAMOND = 2,
+  TEX_SHAPE_TRIANGLE = 3,
+  TEX_SHAPE_PENTAGON = 4,
+  TEX_SHAPE_HEXAGON = 5,
+  TEX_SHAPE_STAR = 6,
+  /* GEN01 catalog extension (27 shapes; total 34 enum entries including legacy Pentagon). */
+  TEX_SHAPE_RECTANGLE = 7,
+  TEX_SHAPE_ELLIPSE = 8,
+  TEX_SHAPE_POLYGON = 9,
+  TEX_SHAPE_CROSS = 10,
+  TEX_SHAPE_ROUNDED_SQUARE = 11,
+  TEX_SHAPE_ROUNDED_RECTANGLE = 12,
+  TEX_SHAPE_CAPSULE = 13,
+  TEX_SHAPE_RING = 14,
+  TEX_SHAPE_CRESCENT = 15,
+  TEX_SHAPE_ARC = 16,
+  TEX_SHAPE_SECTOR = 17,
+  TEX_SHAPE_CONE = 18,
+  TEX_SHAPE_PYRAMID = 19,
+  TEX_SHAPE_HEMISPHERE = 20,
+  TEX_SHAPE_PARABOLOID = 21,
+  TEX_SHAPE_BELL = 22,
+  TEX_SHAPE_RIDGED_BELL = 23,
+  TEX_SHAPE_GAUSSIAN = 24,
+  TEX_SHAPE_THORN = 25,
+  TEX_SHAPE_LINEAR_GRADIENT = 26,
+  TEX_SHAPE_RADIAL_GRADIENT = 27,
+  TEX_SHAPE_ANGULAR_GRADIENT = 28,
+  TEX_SHAPE_GRADATION = 29,
+  TEX_SHAPE_BRICK = 30,
+  TEX_SHAPE_ARROW = 31,
+  TEX_SHAPE_WAVE = 32,
+  TEX_SHAPE_SUPERELLIPSE = 33,
+  TEX_SHAPE_MAX = 34,
+};
+
+/** #bNode::custom1 pattern for the procedural Pattern texture node. */
+enum eTex_PatternKind : short {
+  TEX_PATTERN_CHECKER = 0,
+  TEX_PATTERN_BRICKS = 1,
+  TEX_PATTERN_DIAMOND = 2,
+  TEX_PATTERN_LINES_H = 3,
+  TEX_PATTERN_LINES_V = 4,
+  TEX_PATTERN_GRID = 5,
+  TEX_PATTERN_DOTS = 6,
+  TEX_PATTERN_DIAGONAL = 7,
+  /* GEN08 advanced periodic families. Existing ids 0..7 and their socket layout stay frozen. */
+  TEX_PATTERN_STRIPES = 8,
+  TEX_PATTERN_WAVES = 9,
+  TEX_PATTERN_ZIGZAG = 10,
+  TEX_PATTERN_RETICLE = 11,
+  TEX_PATTERN_TRI_GRID = 12,
+  TEX_PATTERN_MOTIF = 13,
+  TEX_PATTERN_MAX = 14,
+};
+
+/** Curated Shape families exposed as the ornamental motif of the Pattern node (`custom2`).
+ * The ids are `eTex_ShapeType` values so the Shape math library is reused without duplicating
+ * the figures. */
+enum eTex_PatternMotif : short {
+  TEX_PATTERN_MOTIF_CIRCLE = TEX_SHAPE_CIRCLE,
+  TEX_PATTERN_MOTIF_DIAMOND = TEX_SHAPE_DIAMOND,
+  TEX_PATTERN_MOTIF_HEXAGON = TEX_SHAPE_HEXAGON,
+  TEX_PATTERN_MOTIF_STAR = TEX_SHAPE_STAR,
+  TEX_PATTERN_MOTIF_CROSS = TEX_SHAPE_CROSS,
+  TEX_PATTERN_MOTIF_RING = TEX_SHAPE_RING,
+  TEX_PATTERN_MOTIF_CRESCENT = TEX_SHAPE_CRESCENT,
+  TEX_PATTERN_MOTIF_ARROW = TEX_SHAPE_ARROW,
+};
+
+/** #bNode::custom1 filter kernel for the procedural Blur texture node. The values match the
+ * order of `blender::math::FilterKernel` (Box, Tent, Quad, Cubic, Catrom, Gauss, Mitch) so the
+ * CPU evaluator can forward the stored value straight to `math::filter_kernel_value`. */
+enum eTex_BlurFilter : short {
+  TEX_BLUR_BOX = 0,
+  TEX_BLUR_TENT = 1,
+  TEX_BLUR_QUAD = 2,
+  TEX_BLUR_CUBIC = 3,
+  TEX_BLUR_CATROM = 4,
+  TEX_BLUR_GAUSS = 5,
+  TEX_BLUR_MITCH = 6,
+  TEX_BLUR_MAX = 7,
+};
+
+/** #bNode::custom1 method for the Dilate/Erode texture node. The values match the order of the
+ * compositor Dilate/Erode method menu. */
+enum eTex_DilateErodeMethod : short {
+  TEX_DILATE_STEP = 0,
+  TEX_DILATE_DISTANCE = 1,
+  TEX_DILATE_THRESHOLD = 2,
+  TEX_DILATE_FEATHER = 3,
+  TEX_DILATE_METHOD_MAX = 4,
+};
+
+/** #bNode::custom1 connectivity for the Flood Fill texture node (REG01), low bits. */
+enum eTex_FloodFillConnectivity : short {
+  /** 4-connected regions: orthogonal neighbours only. */
+  TEX_FF_CONNECTIVITY_4 = 0,
+  /** 8-connected regions: orthogonal and diagonal neighbours. */
+  TEX_FF_CONNECTIVITY_8 = 1,
+  TEX_FF_CONNECTIVITY_MAX = 2,
+};
+
+/** #bNode::custom1 units for the Distance Transform texture node (DST01), low bits. */
+enum eTex_DistanceTransformUnits : short {
+  /** Distance in pixels. */
+  TEX_DT_UNITS_PIXELS = 0,
+  /** Distance divided by the domain maximum (half diagonal when tileable, full clipped
+   * diagonal otherwise); an empty mask returns 1. */
+  TEX_DT_UNITS_NORMALIZED = 1,
+  TEX_DT_UNITS_MAX = 2,
+};
+
+/** #bNode::custom1 profile for the Bevel texture node (DST02), low 2 bits. */
+enum eTex_BevelProfile : short {
+  /** Linear ramp `t`. */
+  TEX_BEVEL_PROFILE_LINEAR = 0,
+  /** Smoothstep ramp `t * t * (3 - 2t)`. */
+  TEX_BEVEL_PROFILE_SMOOTH = 1,
+  /** Circular arc `sqrt(1 - (1 - t)^2)`. */
+  TEX_BEVEL_PROFILE_ROUND = 2,
+  TEX_BEVEL_PROFILE_MAX = 3,
+};
+
+/** #bNode::custom1 method for the Auto Levels texture node (MSK04), low bit. */
+enum eTex_AutoLevelsMethod : short {
+  /** Normalize all RGB channels with the global luminance range. */
+  TEX_AUTO_LEVELS_LUMINANCE = 0,
+  /** Normalize every RGB channel independently with its own global range. */
+  TEX_AUTO_LEVELS_CHANNEL = 1,
+  TEX_AUTO_LEVELS_METHOD_MAX = 2,
+};
+
+enum eTex_BevelFlags : short {
+  TEX_BEVEL_ANGULAR = 2,
+  TEX_BEVEL_NON_UNIFORM = 4,
+  TEX_BEVEL_CURVE = 8,
+};
+
+/** #bNode::custom1 combination mode for the Multi Directional Warp texture node (WRP03). Each of
+ * the `N` directions samples the Color input with the Directional Warp math (WRP02) at the same
+ * pixel; the sampled RGBA results are then combined channel-wise. */
+enum eTex_MultiDirectionalWarpCombine : short {
+  /** Arithmetic mean of the N directional samples (identity when N == 1). */
+  TEX_MDW_COMBINE_AVERAGE = 0,
+  /** Per-channel maximum of the N directional samples (identity when N == 1). */
+  TEX_MDW_COMBINE_MAXIMUM = 1,
+  /** Per-channel minimum of the N directional samples (identity when N == 1). */
+  TEX_MDW_COMBINE_MINIMUM = 2,
+  TEX_MDW_COMBINE_MAX = 3,
+};
+
+/** #bNode::custom1 combination mode for the Slope Blur texture node (WRP04). Each of the
+ * iterative gradient-aligned samples of the Color input is combined channel-wise. */
+enum eTex_SlopeBlurCombine : short {
+  /** Arithmetic mean of the iterative samples (identity when Samples == 1). */
+  TEX_SB_COMBINE_AVERAGE = 0,
+  /** Per-channel maximum of the iterative samples (identity when Samples == 1). */
+  TEX_SB_COMBINE_MAXIMUM = 1,
+  /** Per-channel minimum of the iterative samples (identity when Samples == 1). */
+  TEX_SB_COMBINE_MINIMUM = 2,
+  TEX_SB_COMBINE_MAX = 3,
+};
+
+/** #bNode::custom1 filter type for the Filter texture node (COM04). The values and kernels
+ * match `CMPNodeFilterMethod` (`CMP_NODE_FILTER_*`) of the compositor Filter node. */
+enum eTex_FilterType : short {
+  TEX_FILTER_SOFT = 0,
+  TEX_FILTER_SHARPEN = 1,
+  TEX_FILTER_LAPLACE = 2,
+  TEX_FILTER_SOBEL = 3,
+  TEX_FILTER_PREWITT = 4,
+  TEX_FILTER_KIRSCH = 5,
+  TEX_FILTER_SHADOW = 6,
+  TEX_FILTER_SHARPEN_DIAMOND = 7,
+  TEX_FILTER_MAX = 8,
+};
+
+/** Falloff curve for the Dilate/Erode Feather method, packed into #bNode::custom1 bits 4..7
+ * together with #eTex_DilateErodeMethod in bits 0..2. The values match
+ * `eTool_ProportionalFalloff` (PROP_*) used by the compositor falloff menu. */
+enum eTex_DilateFalloff : short {
+  TEX_DILATE_FALLOFF_SMOOTH = 0,
+  TEX_DILATE_FALLOFF_SPHERE = 1,
+  TEX_DILATE_FALLOFF_ROOT = 2,
+  TEX_DILATE_FALLOFF_SHARP = 3,
+  TEX_DILATE_FALLOFF_LIN = 4,
+  TEX_DILATE_FALLOFF_INVSQUARE = 7,
+};
 
 /** #Tex::extend (starts with 1 because of backward compatibility). */
 enum eTex_Extend : short {
@@ -323,8 +529,8 @@ struct MTex {
   eMTex_BrushAngleMode brush_angle_mode_legacy = {};
 
   /**
-   * Match against the texture node (#TEX_NODE_OUTPUT, #bNode::custom1 value).
-   * otherwise zero when unspecified (default).
+   * Legacy per-consumer output index read only by the 504.23 file migration and then cleared.
+   * New code uses #Tex::texture_output_id.
    */
   short which_output = 0;
 
@@ -362,6 +568,20 @@ struct MTex {
 struct Tex_Runtime {
   /* The Depsgraph::update_count when this ID was last updated. Covers any IDRecalcFlag. */
   uint64_t last_update = 0;
+
+  /* Runtime diagnostics of the last texture evaluation (not persisted across reloads). */
+  /* Backend requested for the last evaluation: 0 AUTO, 1 CPU, 2 GPU. */
+  int eval_backend_requested = 0;
+  /* Backend that actually produced the last evaluation: 0 NONE, 1 CPU, 2 GPU. */
+  int eval_backend_used = 0;
+  int eval_fallback_reason = 0;
+  int eval_nodes = 0;
+  int eval_cache_hit = 0;
+  int eval_precision_used = 0;
+  float eval_compile_ms = 0.0f;
+  float eval_time_ms = 0.0f;
+  float eval_transfer_ms = 0.0f;
+  float eval_vram_mb = 0.0f;
 };
 
 struct Tex {
@@ -430,7 +650,14 @@ struct Tex {
   struct PreviewImage *preview = nullptr;
 
   char use_nodes = 0;
-  char _pad[7] = {};
+  /** #TEX_TILE_ON and axis-off bits; zero disables periodic generation (default). */
+  char tile_flags = 0;
+  /** Texture evaluation backend: 0 Auto, 1 CPU, 2 GPU. */
+  char eval_backend = 0;
+  /** Texture evaluation precision: 0 Float32. */
+  char eval_precision = 0;
+  /** Persistent identifier of the selected classic Output node. Zero follows the default. */
+  int texture_output_id = 0;
 
   Tex_Runtime runtime;
 };

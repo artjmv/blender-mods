@@ -2328,8 +2328,10 @@ void DepsgraphNodeBuilder::build_texture(Tex *texture)
   build_idproperties(texture->id.system_properties);
   build_animdata(&texture->id);
   build_parameters(&texture->id);
-  /* Texture's nodetree. */
-  build_nodetree(texture->nodetree);
+  /* Texture's nodetree is only part of evaluation for Texture Nodes. */
+  if (texture->type == TEX_NODES && texture->nodetree != nullptr) {
+    build_nodetree(texture->nodetree);
+  }
   /* Special cases for different IDs which texture uses. */
   if (texture->type == TEX_IMAGE) {
     if (texture->ima != nullptr) {

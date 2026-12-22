@@ -11,7 +11,12 @@
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
+#include "DNA_texture_types.h"
+
 #include "BKE_texture.h"
+
+#include "BLI_math_base.hh"
+#include "BLI_noise_periodic.hh"
 
 #include "BLI_math_vector_c.hh"
 #include "BLI_math_vector_types.hh"
@@ -137,6 +142,7 @@ static int node_shader_gpu_tex_brick(GPUMaterial *mat,
   NodeTexBrick *tex = static_cast<NodeTexBrick *>(node->storage);
   float offset_freq = tex->offset_freq;
   float squash_freq = tex->squash_freq;
+  float tile_axes = 0.0f;
   return GPU_stack_link(mat,
                         node,
                         "node_tex_brick",
@@ -145,7 +151,8 @@ static int node_shader_gpu_tex_brick(GPUMaterial *mat,
                         GPU_uniform(&tex->offset),
                         GPU_constant(&offset_freq),
                         GPU_uniform(&tex->squash),
-                        GPU_constant(&squash_freq));
+                        GPU_constant(&squash_freq),
+                        GPU_constant(&tile_axes));
 }
 
 class BrickFunction : public mf::MultiFunction {
@@ -154,13 +161,19 @@ class BrickFunction : public mf::MultiFunction {
   const int offset_freq_;
   const float squash_;
   const int squash_freq_;
+  const int tile_axes_;
 
  public:
   BrickFunction(const float offset,
                 const int offset_freq,
                 const float squash,
-                const int squash_freq)
-      : offset_(offset), offset_freq_(offset_freq), squash_(squash), squash_freq_(squash_freq)
+                const int squash_freq,
+                const int tile_axes)
+      : offset_(offset),
+        offset_freq_(offset_freq),
+        squash_(squash),
+        squash_freq_(squash_freq),
+        tile_axes_(tile_axes)
   {
     static const mf::Signature signature = []() {
       mf::Signature signature;
@@ -197,7 +210,9 @@ class BrickFunction : public mf::MultiFunction {
     return (3.0f * ff - 2.0f * ff * f);
   }
 
-  static float2 brick(float3 p,
+  static float2 brick(const float3 co,
+                      const float scale,
+                      const int tile_axes,
                       float mortar_size,
                       float mortar_smooth,
                       float bias,
@@ -208,24 +223,84 @@ class BrickFunction : public mf::MultiFunction {
                       float squash_amount,
                       int squash_frequency)
   {
-    float offset = 0.0f;
+    float3 p = co * scale;
+    float3 q = co;
+    const bool tx = (tile_axes & 1) != 0;
+    const bool ty = (tile_axes & 2) != 0;
 
-    const int rownum = int(floorf(p.y / row_height));
+    float bw_base = brick_width;
+    float bw_squash = brick_width * squash_amount;
+    float rh = row_height;
+    int nx_base = 0;
+    int nx_squash = 0;
+    int ny = 0;
+    bool periodic = false;
 
-    if (offset_frequency && squash_frequency) {
-      brick_width *= (rownum % squash_frequency) ? 1.0f : squash_amount;
-      offset = (rownum % offset_frequency) ? 0.0f : (brick_width * offset_amount);
+    if ((tx || ty) && scale != 0.0f && brick_width > 0.0f && row_height > 0.0f) {
+      periodic = true;
+      const float period_abs = 2.0f * fabsf(scale);
+      if (tx) {
+        q.x = noise::periodic::wrap_period(q.x);
+        p.x = q.x * scale;
+        nx_base = std::max(1, int(floorf(period_abs / brick_width + 0.5f)));
+        bw_base = period_abs / float(nx_base);
+        if (squash_amount > 0.0f) {
+          nx_squash = std::max(
+              1, int(floorf(period_abs / (bw_base * squash_amount) + 0.5f)));
+          bw_squash = period_abs / float(nx_squash);
+        }
+        else {
+          nx_squash = nx_base;
+          bw_squash = bw_base;
+        }
+      }
+      if (ty) {
+        q.y = noise::periodic::wrap_period(q.y);
+        p.y = q.y * scale;
+        ny = std::max(1, int(floorf(period_abs / row_height + 0.5f)));
+        rh = period_abs / float(ny);
+      }
     }
 
-    const int bricknum = int(floorf((p.x + offset) / brick_width));
+    int rownum = int(floorf(p.y / rh));
+    int rownum_key = rownum;
+    if (periodic && ty && ny > 0) {
+      rownum_key = noise::periodic::wrap_index(rownum, ny);
+    }
 
-    const float x = (p.x + offset) - brick_width * bricknum;
-    const float y = p.y - row_height * rownum;
+    float row_width = bw_base;
+    float offset = 0.0f;
+    bool squashed_row = false;
+    if (offset_frequency && squash_frequency) {
+      squashed_row = (rownum_key % squash_frequency) == 0;
+      if (squashed_row) {
+        row_width = periodic && tx ? bw_squash : bw_base * squash_amount;
+      }
+      offset = (rownum_key % offset_frequency) ? 0.0f : (row_width * offset_amount);
+    }
+    else if (squashed_row) {
+      row_width = periodic && tx ? bw_squash : bw_base * squash_amount;
+    }
+    if (!(row_width > 1.0e-20f)) {
+      row_width = 1.0e-20f;
+    }
 
-    const float tint = clamp_f(
-        brick_noise((rownum << 16) + (bricknum & 0xFFFF)) + bias, 0.0f, 1.0f);
-    float min_dist = std::min({x, y, brick_width - x, row_height - y});
+    const int bricknum = int(floorf((p.x + offset) / row_width));
+    int bricknum_key = bricknum;
+    if (periodic && tx) {
+      const int bricks = squashed_row ? nx_squash : nx_base;
+      if (bricks > 0) {
+        bricknum_key = noise::periodic::wrap_index(bricknum, bricks);
+      }
+    }
 
+    const float x = (p.x + offset) - row_width * bricknum;
+    const float y = p.y - rh * rownum;
+
+    const uint hash_key = (uint(rownum_key) << 16u) + (uint(bricknum_key) & 0xFFFFu);
+    const float tint = clamp_f(brick_noise(hash_key) + bias, 0.0f, 1.0f);
+
+    float min_dist = std::min({x, y, row_width - x, rh - y});
     float mortar;
     if (min_dist >= mortar_size) {
       mortar = 0.0f;
@@ -238,6 +313,7 @@ class BrickFunction : public mf::MultiFunction {
       mortar = (min_dist < mortar_smooth) ? smoothstepf(min_dist / mortar_smooth) : 1.0f;
     }
 
+    (void)periodic;
     return float2(tint, mortar);
   }
 
@@ -265,7 +341,9 @@ class BrickFunction : public mf::MultiFunction {
     const bool store_color = !r_color.is_empty();
 
     mask.foreach_index([&](const int64_t i) {
-      const float2 f2 = brick(vector[i] * scale[i],
+      const float2 f2 = brick(vector[i],
+                              scale[i],
+                              tile_axes_,
                               mortar_size[i],
                               mortar_smooth[i],
                               bias[i],
@@ -307,6 +385,7 @@ class BrickFunction : public mf::MultiFunction {
     hash.add(offset_freq_);
     hash.add(squash_);
     hash.add(squash_freq_);
+    hash.add(tile_axes_);
   }
 };
 
@@ -315,8 +394,10 @@ static void sh_node_brick_build_multi_function(NodeMultiFunctionBuilder &builder
   const bNode &node = builder.node();
   NodeTexBrick *tex = static_cast<NodeTexBrick *>(node.storage);
 
+  const int flags = tex->base.tile_flags;
+  const int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & 7) : 0;
   builder.construct_and_set_matching_fn<BrickFunction>(
-      tex->offset, tex->offset_freq, tex->squash, tex->squash_freq);
+      tex->offset, tex->offset_freq, tex->squash, tex->squash_freq, axes);
 }
 
 }  // namespace nodes::node_shader_tex_brick_cc

@@ -14,9 +14,12 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_threads.hh"
+
+#include <mutex>
 #include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
+#include "BKE_image.hh"
 #include "BKE_layer.hh"
 #include "BKE_linestyle.h"
 #include "BKE_node.hh"
@@ -44,6 +47,15 @@ static void texture_get_from_context(const bContext *C,
 {
   const Main *bmain = CTX_data_main(C);
   SpaceNode *snode = CTX_wm_space_node(C);
+  /* Reuse the historical World slot, which had no texture provider. */
+  if (snode->texfrom == SNODE_TEX_WORLD) {
+    if (Tex *texture = snode->selected_texture) {
+      BKE_image_ensure_texture_viewer(const_cast<Main *>(bmain));
+      *r_id = &texture->id;
+      *r_ntree = texture->use_nodes ? texture->nodetree : nullptr;
+    }
+    return;
+  }
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
   BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
@@ -159,8 +171,14 @@ void register_node_tree_type_tex()
 
 /**** Material/Texture trees ****/
 
+/* Callers such as modifiers can share a legacy thread index. Only lock stack
+ * bookkeeping so different samples can execute in parallel. */
+static std::mutex texture_stack_mutex;
+static std::mutex texture_exec_init_mutex;
+
 bNodeThreadStack *ntreeGetThreadStack(bNodeTreeExec *exec, int thread)
 {
+  std::lock_guard lock(texture_stack_mutex);
   ListBaseT<bNodeThreadStack> *lb = &exec->threadstack[thread];
   bNodeThreadStack *nts;
 
@@ -183,6 +201,7 @@ bNodeThreadStack *ntreeGetThreadStack(bNodeTreeExec *exec, int thread)
 
 void ntreeReleaseThreadStack(bNodeThreadStack *nts)
 {
+  std::lock_guard lock(texture_stack_mutex);
   nts->used = false;
 }
 
@@ -236,6 +255,7 @@ bNodeTreeExec *ntreeTexBeginExecTree_internal(bNodeExecContext *context,
 
 bNodeTreeExec *ntreeTexBeginExecTree(bNodeTree *ntree)
 {
+  std::lock_guard lock(texture_exec_init_mutex);
   bNodeExecContext context;
   bNodeTreeExec *exec;
 
@@ -313,41 +333,49 @@ int ntreeTexExecTree(bNodeTree *ntree,
                      TexResult *target,
                      const float co[3],
                      const short thread,
-                     const Tex * /*tex*/,
-                     short which_output,
+                     const bNode *output,
                      int cfra,
                      int preview,
-                     MTex *mtex)
+                     MTex *mtex,
+                     const bNode *viewer)
 {
+  /* Evaluated copies and Python callers may bypass the editor cycle check. */
+  struct Evaluation {
+    const bNodeTree *tree;
+    const Evaluation *parent;
+  };
+  static thread_local const Evaluation *active = nullptr;
+  for (const Evaluation *entry = active; entry; entry = entry->parent) {
+    if (entry->tree == ntree) {
+      *target = TexResult{};
+      return TEX_RGB;
+    }
+  }
+  const Evaluation current{ntree, active};
+  active = &current;
+
   TexCallData data;
+  data.viewer = viewer;
   int retval = TEX_INT;
   bNodeThreadStack *nts = nullptr;
-  bNodeTreeExec *exec = ntree->runtime->execdata;
+  bNodeTreeExec *exec = ntreeTexBeginExecTree(ntree);
 
+  /* A tree may have no matching Output node. */
+  *target = TexResult{};
   data.co = co;
   data.target = target;
   data.do_preview = preview;
   data.do_manage = true;
   data.thread = thread;
-  data.which_output = which_output;
+  data.output = output;
   data.cfra = cfra;
   data.mtex = mtex;
-
-  /* ensure execdata is only initialized once */
-  if (!exec) {
-    BLI_thread_lock(LOCK_NODES);
-    if (!ntree->runtime->execdata) {
-      ntreeTexBeginExecTree(ntree);
-    }
-    BLI_thread_unlock(LOCK_NODES);
-
-    exec = ntree->runtime->execdata;
-  }
 
   nts = ntreeGetThreadStack(exec, thread);
   ntreeExecThreadNodes(exec, nts, &data, thread);
   ntreeReleaseThreadStack(nts);
 
+  active = current.parent;
   retval |= TEX_RGB;
 
   return retval;

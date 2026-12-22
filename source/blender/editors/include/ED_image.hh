@@ -81,6 +81,11 @@ ImBuf *ED_space_image_acquire_buffer(SpaceImage *sima,
 int ED_space_image_get_display_channel_mask(ImBuf *ibuf);
 void ED_space_image_release_buffer(SpaceImage *sima, ImBuf *ibuf, void *lock);
 bool ED_space_image_has_buffer(SpaceImage *sima);
+/**
+ * Re-evaluate the Texture Viewer Node image from the active Texture Node Editor output when its
+ * source or cached result changed.
+ */
+void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima);
 
 void ED_space_image_get_size(SpaceImage *sima, int *r_width, int *r_height);
 void ED_space_image_get_size_fl(SpaceImage *sima, float r_size[2]);

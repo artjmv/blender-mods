@@ -22,6 +22,7 @@
 
 #include "kernel/svm/node_types.h"
 #include "kernel/svm/util.h"
+#include "kernel/svm/modern_periodic.h"
 
 #include "util/hash.h"
 
@@ -166,7 +167,10 @@ ccl_device float2 compute_2d_gabor_noise_cell(float2 cell,
 ccl_device float2 compute_2d_gabor_noise(const float2 coordinates,
                                          const float frequency,
                                          const float isotropy,
-                                         const float base_orientation)
+                                         const float base_orientation,
+                                         const int tile_axes,
+                                         const int cells_x,
+                                         const int cells_y)
 {
   const float2 cell_position = floor(coordinates);
   const float2 local_position = coordinates - cell_position;
@@ -175,7 +179,13 @@ ccl_device float2 compute_2d_gabor_noise(const float2 coordinates,
   for (int j = -1; j <= 1; j++) {
     for (int i = -1; i <= 1; i++) {
       const float2 cell_offset = make_float2(i, j);
-      const float2 current_cell_position = cell_position + cell_offset;
+      float2 current_cell_position = cell_position + cell_offset;
+      if ((tile_axes & 1) != 0 && cells_x > 0) {
+        current_cell_position.x = ccl_tile_wrap_cell_coord(current_cell_position.x, cells_x);
+      }
+      if ((tile_axes & 2) != 0 && cells_y > 0) {
+        current_cell_position.y = ccl_tile_wrap_cell_coord(current_cell_position.y, cells_y);
+      }
       const float2 position_in_cell_space = local_position - cell_offset;
       sum += compute_2d_gabor_noise_cell(
           current_cell_position, position_in_cell_space, frequency, isotropy, base_orientation);
@@ -281,7 +291,11 @@ ccl_device float2 compute_3d_gabor_noise_cell(float3 cell,
 ccl_device float2 compute_3d_gabor_noise(const float3 coordinates,
                                          const float frequency,
                                          const float isotropy,
-                                         const float3 base_orientation)
+                                         const float3 base_orientation,
+                                         const int tile_axes,
+                                         const int cells_x,
+                                         const int cells_y,
+                                         const int cells_z)
 {
   const float3 cell_position = floor(coordinates);
   const float3 local_position = coordinates - cell_position;
@@ -291,7 +305,16 @@ ccl_device float2 compute_3d_gabor_noise(const float3 coordinates,
     for (int j = -1; j <= 1; j++) {
       for (int i = -1; i <= 1; i++) {
         const float3 cell_offset = make_float3(i, j, k);
-        const float3 current_cell_position = cell_position + cell_offset;
+        float3 current_cell_position = cell_position + cell_offset;
+        if ((tile_axes & 1) != 0 && cells_x > 0) {
+          current_cell_position.x = ccl_tile_wrap_cell_coord(current_cell_position.x, cells_x);
+        }
+        if ((tile_axes & 2) != 0 && cells_y > 0) {
+          current_cell_position.y = ccl_tile_wrap_cell_coord(current_cell_position.y, cells_y);
+        }
+        if ((tile_axes & 4) != 0 && cells_z > 0) {
+          current_cell_position.z = ccl_tile_wrap_cell_coord(current_cell_position.z, cells_z);
+        }
         const float3 position_in_cell_space = local_position - cell_offset;
         sum += compute_3d_gabor_noise_cell(
             current_cell_position, position_in_cell_space, frequency, isotropy, base_orientation);
@@ -313,7 +336,28 @@ ccl_device_noinline void svm_node_tex_gabor(ccl_private float *ccl_restrict stac
   const float orientation_2d = stack_load(stack, node.orientation_2d);
   const float3 orientation_3d = stack_load(stack, node.orientation_3d);
 
-  const float3 scaled_coordinates = coordinates * scale;
+  const int axes = node.tile_axes & 7;
+  const bool tx = (axes & 1) != 0;
+  const bool ty = (axes & 2) != 0;
+  const bool tz = (axes & 4) != 0;
+  float3 w = coordinates;
+  if (tx) {
+    w.x = ccl_tile_wrap_period(w.x);
+  }
+  if (ty) {
+    w.y = ccl_tile_wrap_period(w.y);
+  }
+  if (tz) {
+    w.z = ccl_tile_wrap_period(w.z);
+  }
+  const float scale_x = ccl_tile_axis_frequency(scale, tx);
+  const float scale_y = ccl_tile_axis_frequency(scale, ty);
+  const float scale_z = ccl_tile_axis_frequency(scale, tz);
+  const int cells_x = ccl_tile_axis_cells(scale, tx);
+  const int cells_y = ccl_tile_axis_cells(scale, ty);
+  const int cells_z = ccl_tile_axis_cells(scale, tz);
+  const float3 scaled_coordinates = make_float3(
+      w.x * scale_x, w.y * scale_y, w.z * scale_z);
   const float isotropy = 1.0f - clamp(anisotropy, 0.0f, 1.0f);
   frequency = max(0.001f, frequency);
 
@@ -324,13 +368,23 @@ ccl_device_noinline void svm_node_tex_gabor(ccl_private float *ccl_restrict stac
       phasor = compute_2d_gabor_noise(make_float2(scaled_coordinates.x, scaled_coordinates.y),
                                       frequency,
                                       isotropy,
-                                      orientation_2d);
+                                      orientation_2d,
+                                      axes & 3,
+                                      cells_x,
+                                      cells_y);
       standard_deviation = compute_2d_gabor_standard_deviation();
       break;
     }
     case NODE_GABOR_TYPE_3D: {
       const float3 orientation = normalize(orientation_3d);
-      phasor = compute_3d_gabor_noise(scaled_coordinates, frequency, isotropy, orientation);
+      phasor = compute_3d_gabor_noise(scaled_coordinates,
+                                      frequency,
+                                      isotropy,
+                                      orientation,
+                                      axes,
+                                      cells_x,
+                                      cells_y,
+                                      cells_z);
       standard_deviation = compute_3d_gabor_standard_deviation();
       break;
     }

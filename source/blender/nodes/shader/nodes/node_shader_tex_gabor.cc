@@ -8,7 +8,10 @@
 
 #include <numbers>
 
+#include "DNA_texture_types.h"
+
 #include "BLI_noise.hh"
+#include "BLI_noise_periodic.hh"
 
 #include "BKE_texture.h"
 
@@ -107,15 +110,19 @@ static int node_shader_gpu_tex_gabor(GPUMaterial *material,
   node_shader_gpu_tex_mapping(material, node, in, out);
 
   const float type = float(node_storage(*node).type);
-  return GPU_stack_link(material, node, "node_tex_gabor", in, out, GPU_constant(&type));
+  float tile_axes = 0.0f;
+  return GPU_stack_link(
+      material, node, "node_tex_gabor", in, out, GPU_constant(&type), GPU_constant(&tile_axes));
 }
 
 class GaborNoiseFunction : public mf::MultiFunction {
  private:
   NodeGaborType type_;
+  int tile_axes_;
 
  public:
-  GaborNoiseFunction(const NodeGaborType type) : type_(type)
+  GaborNoiseFunction(const NodeGaborType type, const int tile_axes)
+      : type_(type), tile_axes_(tile_axes)
   {
     static std::array<mf::Signature, 2> signatures{
         create_signature(SHD_GABOR_TYPE_2D),
@@ -171,7 +178,8 @@ class GaborNoiseFunction : public mf::MultiFunction {
                        orientation[i],
                        r_value.is_empty() ? nullptr : &r_value[i],
                        r_phase.is_empty() ? nullptr : &r_phase[i],
-                       r_intensity.is_empty() ? nullptr : &r_intensity[i]);
+                       r_intensity.is_empty() ? nullptr : &r_intensity[i],
+                       tile_axes_ & 3);
         });
         break;
       }
@@ -185,7 +193,8 @@ class GaborNoiseFunction : public mf::MultiFunction {
                        orientation[i],
                        r_value.is_empty() ? nullptr : &r_value[i],
                        r_phase.is_empty() ? nullptr : &r_phase[i],
-                       r_intensity.is_empty() ? nullptr : &r_intensity[i]);
+                       r_intensity.is_empty() ? nullptr : &r_intensity[i],
+                       tile_axes_ & 7);
         });
         break;
       }
@@ -197,6 +206,7 @@ class GaborNoiseFunction : public mf::MultiFunction {
     static constexpr int8_t id = 0;
     hash.add(&id);
     hash.add(type_);
+    hash.add(tile_axes_);
   }
 
   ExecutionHints get_execution_hints() const override
@@ -211,7 +221,9 @@ class GaborNoiseFunction : public mf::MultiFunction {
 static void build_multi_function(NodeMultiFunctionBuilder &builder)
 {
   const NodeTexGabor &storage = node_storage(builder.node());
-  builder.construct_and_set_matching_fn<GaborNoiseFunction>(NodeGaborType(storage.type));
+  const int flags = storage.base.tile_flags;
+  const int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & 7) : 0;
+  builder.construct_and_set_matching_fn<GaborNoiseFunction>(NodeGaborType(storage.type), axes);
 }
 
 }  // namespace nodes::node_shader_tex_gabor_cc

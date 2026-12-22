@@ -8,24 +8,35 @@
 
 #define DNA_DEPRECATED_ALLOW
 
+#include <algorithm>
+
 #include "DNA_ID.h"
 #include "DNA_brush_types.h"
+#include "DNA_linestyle_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_modifier_types.h"
+#include "DNA_node_types.h"
+#include "DNA_particle_types.h"
 #include "DNA_scene_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_workspace_types.h"
 
 #include "BLI_listbase.hh"
+#include "BLI_string.hh"
 #include "BLI_sys_types.hh"
+#include "BLI_utildefines.hh"
 
 #include "BKE_brush.hh"
 #include "BKE_idtype.hh"
 #include "BKE_main.hh"
 #include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_paint.hh"
 #include "BKE_screen.hh"
+
+#include "MEM_guardedalloc.h"
 
 #include "readfile.hh"
 
@@ -117,6 +128,166 @@ void blo_do_versions_504(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
     if (scene.eevee.bake_aa_samples == 0) {
       scene.eevee.bake_aa_samples = defaults.bake_aa_samples;
     }
+  }
+
+  /* Tileable has no displaced-sample (Blend) mode anymore: only the on/off bit and the per-axis
+   * off bits are meaningful. Mask stray bits left in reused padding by early local builds while
+   * preserving the user's Tileable state and active axes. Runs unconditionally so it is also
+   * idempotent for local builds that share the current file subversion. */
+  {
+    const char tile_mask = TEX_TILE_ON | TEX_TILE_X_OFF | TEX_TILE_Y_OFF | TEX_TILE_Z_OFF;
+    for (Tex &tex : bmain->textures) {
+      tex.tile_flags &= tile_mask;
+    }
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (node.type_legacy >= TEX_NODE_MODERN_NOISE &&
+            node.type_legacy <= TEX_NODE_MODERN_CHECKER)
+        {
+          if (node.storage != nullptr) {
+            static_cast<NodeTexBase *>(node.storage)->tile_flags &= tile_mask;
+          }
+          else if (node.type_legacy == TEX_NODE_MODERN_WHITE_NOISE) {
+            node.custom2 &= int(tile_mask);
+          }
+        }
+        else if (node.type_legacy >= TEX_NODE_PROC && node.type_legacy < TEX_NODE_PROC_MAX &&
+                 node.storage != nullptr)
+        {
+          static_cast<Tex *>(node.storage)->tile_flags &= tile_mask;
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 23)) {
+    /* The selected classic output moved from each MTex consumer into the shared Tex resource and
+     * is now stored as the persistent Output node identifier. Older files stored the execution
+     * index (bNode::custom1) per texture slot. Migrate the first valid selection, otherwise leave
+     * the resource on its default output. */
+    auto migrate_slot = [](MTex *mtex) {
+      if (mtex == nullptr) {
+        return;
+      }
+      Tex *tex = mtex->tex;
+      const short index = mtex->which_output;
+      mtex->which_output = 0;
+      if (tex == nullptr || index == 0 || tex->texture_output_id != 0 || !tex->use_nodes ||
+          tex->nodetree == nullptr)
+      {
+        return;
+      }
+      for (const bNode &node : tex->nodetree->nodes) {
+        if (node.type_legacy == TEX_NODE_OUTPUT && node.custom1 == index) {
+          tex->texture_output_id = node.identifier;
+          break;
+        }
+      }
+    };
+    for (Brush &brush : bmain->brushes) {
+      migrate_slot(&brush.mtex);
+      migrate_slot(&brush.mask_mtex);
+    }
+    for (ParticleSettings &settings : bmain->particles) {
+      for (MTex *mtex : settings.mtex) {
+        migrate_slot(mtex);
+      }
+    }
+    for (FreestyleLineStyle &linestyle : bmain->linestyles) {
+      for (MTex *mtex : linestyle.mtex) {
+        migrate_slot(mtex);
+      }
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 22)) {
+    /* TextureNodePolygon removed its Vector and Position inputs and replaced the Tileable flags by
+     * a uniform integer Tiling count in custom1. Remove the old sockets by identity so surviving
+     * links stay on Radius, Rotation, Corner Radius and Softness; links to the removed inputs
+     * are dropped instead of being reassigned. Old files start with one centered polygon. */
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (node.type_legacy != TEX_NODE_POLYGON) {
+          continue;
+        }
+        node.custom1 = 1;
+        if (bNodeSocket *socket = bke::node_find_socket(node, SOCK_IN, "Vector"_ustr)) {
+          bke::node_remove_socket(*ntree, node, *socket);
+        }
+        if (bNodeSocket *socket = bke::node_find_socket(node, SOCK_IN, "Position"_ustr)) {
+          bke::node_remove_socket(*ntree, node, *socket);
+        }
+        if (node.storage != nullptr) {
+          static_cast<NodeTexBase *>(node.storage)->tile_flags = 0;
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 21)) {
+    /* TextureNodeImage gained Vector input, Color/Alpha outputs, interpolation and extension.
+     * Storage stays an ImageUser; interpolation and extension live in the node custom fields.
+     * Older files used nearest sampling with repeat wrapping. */
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (node.type_legacy != TEX_NODE_IMAGE) {
+          continue;
+        }
+        node.custom1 = SHD_INTERP_CLOSEST;
+        node.custom2 = SHD_IMAGE_EXTENSION_REPEAT;
+        /* Keep the socket identifier so old links still resolve after the template check. */
+        for (bNodeSocket &socket : node.outputs) {
+          if (STREQ(socket.name, "Image")) {
+            STRNCPY(socket.name, "Color");
+            break;
+          }
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 20)) {
+    /* Classic Texture Output gained an explicit resolution. Older files keep the 512x512
+     * default and the aspect lock enabled. */
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (node.type_legacy != TEX_NODE_OUTPUT || node.storage == nullptr) {
+          continue;
+        }
+        TexNodeOutput *storage = static_cast<TexNodeOutput *>(node.storage);
+        if (storage->resolution == 0 && storage->custom_width == 0 &&
+            storage->custom_height == 0)
+        {
+          /* Migrate values stored in bNode custom fields by early local builds. */
+          const int legacy_resolution = int(node.custom2);
+          if (legacy_resolution == -1) {
+            storage->resolution = -1;
+            storage->custom_width = node.custom3 > 0.0f ? int(node.custom3) : 512;
+            storage->custom_height = node.custom4 > 0.0f ? int(node.custom4) : 512;
+          }
+          else if (ELEM(legacy_resolution, 128, 256, 1024, 2048, 4096)) {
+            storage->resolution = legacy_resolution;
+            storage->custom_width = node.custom3 > 0.0f ? int(node.custom3) : 512;
+            storage->custom_height = node.custom4 > 0.0f ? int(node.custom4) : 512;
+          }
+          else {
+            storage->resolution = 0;
+            storage->custom_width = 512;
+            storage->custom_height = 512;
+          }
+          storage->custom_width = std::clamp(storage->custom_width, 1, 4096);
+          storage->custom_height = std::clamp(storage->custom_height, 1, 4096);
+          storage->resolution_lock = 1;
+          node.custom2 = 0;
+          node.custom3 = 0.0f;
+          node.custom4 = 0.0f;
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
   }
 
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 19)) {

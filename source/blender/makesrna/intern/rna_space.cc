@@ -2300,6 +2300,9 @@ static void rna_SpaceImageEditor_image_update(Main * /*bmain*/, Scene *scene, Po
   if (ima && ima->source == IMA_SRC_VIEWER && ima->type == IMA_TYPE_COMPOSITE) {
     DEG_id_tag_update(&scene->id, ID_RECALC_COMPOSITOR);
   }
+  else if (ima && ima->type == IMA_TYPE_TEXTURE_VIEWER) {
+    BKE_image_texture_viewer_tag_dirty(ima);
+  }
 }
 
 static void rna_SpaceImageEditor_scopes_update(bContext *C, PointerRNA *ptr)
@@ -8714,7 +8717,7 @@ static void rna_def_space_node(BlenderRNA *brna)
   PropertyRNA *prop;
 
   static const EnumPropertyItem texture_id_type_items[] = {
-      {SNODE_TEX_WORLD, "WORLD", ICON_WORLD_DATA, "World", "Edit texture nodes from World"},
+      {SNODE_TEX_WORLD, "TEXTURE", ICON_TEXTURE, "Texture", "Edit an independent texture"},
       {SNODE_TEX_BRUSH, "BRUSH", ICON_BRUSH_DATA, "Brush", "Edit texture nodes from Brush"},
 #  ifdef WITH_FREESTYLE
       {SNODE_TEX_LINESTYLE,
@@ -8774,6 +8777,13 @@ static void rna_def_space_node(BlenderRNA *brna)
                               "rna_SpaceNodeEditor_tree_type_itemf");
   RNA_def_property_flag(prop, PROP_ENUM_NO_CONTEXT);
   RNA_def_property_ui_text(prop, "Tree Type", "Node tree type to display and edit");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "selected_texture", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Texture");
+  RNA_def_property_clear_flag(prop, PROP_ID_REFCOUNT);
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Texture", "Independent texture selected in this editor");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
 
   prop = RNA_def_property(srna, "texture_type", PROP_ENUM, PROP_NONE);

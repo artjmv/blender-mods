@@ -720,6 +720,7 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_subsurface_scattering.bsl.hh
   shaders/material/gpu_shader_material_tangent.bsl.hh
   shaders/material/gpu_shader_material_tex_brick.bsl.hh
+  shaders/material/gpu_shader_material_tex_channel.bsl.hh
   shaders/material/gpu_shader_material_tex_checker.bsl.hh
   shaders/material/gpu_shader_material_tex_environment.bsl.hh
   shaders/material/gpu_shader_material_tex_gabor.bsl.hh
@@ -730,6 +731,7 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_tex_sky.bsl.hh
   shaders/material/gpu_shader_material_tex_voronoi.bsl.hh
   shaders/material/gpu_shader_material_tex_wave.bsl.hh
+  shaders/material/gpu_shader_material_tileable.bsl.hh
   shaders/material/gpu_shader_material_tex_white_noise.bsl.hh
   shaders/material/gpu_shader_material_texture_coordinates.bsl.hh
   shaders/material/gpu_shader_material_toon.bsl.hh

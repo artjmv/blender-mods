@@ -17,6 +17,7 @@ namespace blender {
 static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_RGBA, N_("Color"), 0.0f, 0.0f, 0.0f, 1.0f},
     {SOCK_VECTOR, N_("Scale"), 1.0f, 1.0f, 1.0f, 0.0f, -10.0f, 10.0f, PROP_XYZ},
+    {SOCK_VECTOR, N_("Pivot"), 0.0f, 0.0f, 0.0f, 0.0f, -10000.0f, 10000.0f, PROP_XYZ},
     {-1, ""},
 };
 
@@ -34,7 +35,11 @@ static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in,
 
   tex_input_vec(scale, in[1], p, thread);
 
-  mul_v3_v3v3(new_co, p->co, scale);
+  float pivot[3];
+  tex_input_vec(pivot, in[2], p, thread);
+  sub_v3_v3v3(new_co, p->co, pivot);
+  mul_v3_v3(new_co, scale);
+  add_v3_v3(new_co, pivot);
 
   tex_input_rgba(out, in[0], &np, thread);
 }

@@ -6,8 +6,12 @@
  * \ingroup shdnodes
  */
 
+#include "DNA_texture_types.h"
+
 #include "node_shader_util.hh"
 
+#include "BLI_noise.hh"
+#include "BLI_noise_periodic.hh"
 #include "BLI_noise_varray.hh"
 
 #include "FN_multi_function.hh"
@@ -76,15 +80,18 @@ static int gpu_shader_tex_white_noise(GPUMaterial *mat,
                                       GPUNodeStack *out)
 {
   const char *name = gpu_shader_get_name(node->custom1);
-  return GPU_stack_link(mat, node, name, in, out);
+  float tile_axes = 0.0f;
+  return GPU_stack_link(mat, node, name, in, out, GPU_constant(&tile_axes));
 }
 
 class WhiteNoiseFunction : public mf::MultiFunction {
  private:
   int dimensions_;
+  int tile_axes_;
 
  public:
-  WhiteNoiseFunction(int dimensions) : dimensions_(dimensions)
+  WhiteNoiseFunction(int dimensions, int tile_axes)
+      : dimensions_(dimensions), tile_axes_(tile_axes)
   {
     BLI_assert(dimensions >= 1 && dimensions <= 4);
     static std::array<mf::Signature, 4> signatures{
@@ -125,6 +132,62 @@ class WhiteNoiseFunction : public mf::MultiFunction {
 
     const bool compute_value = !r_value.is_empty();
     const bool compute_color = !r_color.is_empty();
+
+    if (dimensions_ > 1 && tile_axes_ != 0) {
+      const VArray<float3> &vector = params.readonly_single_input<float3>(0, "Vector");
+      const VArray<float> w = dimensions_ == 4 ? params.readonly_single_input<float>(1, "W") :
+                                                  VArray<float>{};
+      mask.foreach_index([&](const int64_t i) {
+        float3 p = vector[i];
+        if ((tile_axes_ & 1) != 0) {
+          p.x = noise::periodic::wrap_period(p.x);
+        }
+        if ((tile_axes_ & 2) != 0) {
+          p.y = noise::periodic::wrap_period(p.y);
+        }
+        if ((tile_axes_ & 4) != 0) {
+          p.z = noise::periodic::wrap_period(p.z);
+        }
+        const float ww = dimensions_ == 4 ? w[i] : 0.0f;
+        switch (dimensions_) {
+          case 2: {
+            const float2 key(p.x, p.y);
+            if (compute_value) {
+              r_value[i] = noise::hash_float_to_float(key);
+            }
+            if (compute_color) {
+              const float3 c = noise::hash_float_to_float3(key);
+              r_color[i] = ColorGeometry4f(c.x, c.y, c.z, 1.0f);
+            }
+            break;
+          }
+          case 3: {
+            if (compute_value) {
+              r_value[i] = noise::hash_float_to_float(p);
+            }
+            if (compute_color) {
+              const float3 c = noise::hash_float_to_float3(p);
+              r_color[i] = ColorGeometry4f(c.x, c.y, c.z, 1.0f);
+            }
+            break;
+          }
+          case 4: {
+            const float4 key(p.x, p.y, p.z, ww);
+            if (compute_value) {
+              r_value[i] = noise::hash_float_to_float(key);
+            }
+            if (compute_color) {
+              const float3 c = noise::hash_float_to_float3(key);
+              r_color[i] = ColorGeometry4f(c.x, c.y, c.z, 1.0f);
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      });
+      return;
+    }
 
     switch (dimensions_) {
       case 1: {
@@ -176,13 +239,19 @@ class WhiteNoiseFunction : public mf::MultiFunction {
     static constexpr int8_t id = 0;
     hash.add(&id);
     hash.add(dimensions_);
+    hash.add(tile_axes_);
   }
 };
 
 static void sh_node_noise_build_multi_function(NodeMultiFunctionBuilder &builder)
 {
   const bNode &node = builder.node();
-  builder.construct_and_set_matching_fn<WhiteNoiseFunction>(int(node.custom1));
+  const int flags = int(node.custom2);
+  int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & 7) : 0;
+  if (int(node.custom1) == 1) {
+    axes = 0;
+  }
+  builder.construct_and_set_matching_fn<WhiteNoiseFunction>(int(node.custom1), axes);
 }
 
 NODE_SHADER_MATERIALX_BEGIN

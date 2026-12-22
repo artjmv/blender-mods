@@ -18,6 +18,7 @@ static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_RGBA, N_("Color"), 0.0f, 0.0f, 0.0f, 1.0f},
     {SOCK_FLOAT, N_("Turns"), 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 1.0f, PROP_NONE},
     {SOCK_VECTOR, N_("Axis"), 0.0f, 0.0f, 1.0f, 0.0f, -1.0f, 1.0f, PROP_DIRECTION},
+    {SOCK_VECTOR, N_("Pivot"), 0.0f, 0.0f, 0.0f, 0.0f, -10000.0f, 10000.0f, PROP_XYZ},
     {-1, ""},
 };
 
@@ -55,7 +56,11 @@ static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in,
   a = tex_input_value(in[1], p, thread);
   tex_input_vec(ax, in[2], p, thread);
 
-  rotate(new_co, a, ax, p->co);
+  float pivot[3], local[3];
+  tex_input_vec(pivot, in[3], p, thread);
+  sub_v3_v3v3(local, p->co, pivot);
+  rotate(new_co, a, ax, local);
+  add_v3_v3(new_co, pivot);
 
   {
     TexParams np = *p;

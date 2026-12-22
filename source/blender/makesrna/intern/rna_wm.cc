@@ -219,6 +219,8 @@ const EnumPropertyItem rna_enum_wm_job_type_items[] = {
     {WM_JOB_TYPE_OBJECT_BAKE, "OBJECT_BAKE", 0, "Object Baking", ""},
     {WM_JOB_TYPE_COMPOSITE, "COMPOSITE", 0, "Compositing", ""},
     {WM_JOB_TYPE_SHADER_COMPILATION, "SHADER_COMPILATION", 0, "Shader compilation", ""},
+    {WM_JOB_TYPE_TEXTURE_NODE_PREVIEW, "TEXTURE_NODE_PREVIEW", 0, "Texture node previews", ""},
+    {WM_JOB_TYPE_TEXTURE_VIEWER, "TEXTURE_VIEWER", 0, "Texture viewer evaluation", ""},
     {0, nullptr, 0, nullptr, nullptr},
 };
 

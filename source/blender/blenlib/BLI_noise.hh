@@ -143,6 +143,10 @@ float3 perlin_float3_fractal_distorted(float4 position,
 /** \name Voronoi Noise
  * \{ */
 
+float3 tile_noise(float4 p, int dims, int axes, float scale, int kind, float detail,
+                         float roughness, float lacunarity, float offset, float gain,
+                         float distortion, bool normalize, bool color);
+
 struct VoronoiParams {
   float scale;
   float detail;
@@ -155,6 +159,9 @@ struct VoronoiParams {
   bool normalize;
   int feature;
   int metric;
+  /* Per-octave hash periods. Scalar Voronoi uses W. Zero preserves the original hash. */
+  int4 cell_period = int4(0);
+  int tile_axes = 0;
 };
 
 struct VoronoiOutput {
@@ -236,7 +243,8 @@ void gabor(const float2 coordinates,
            const float orientation,
            float *r_value,
            float *r_phase,
-           float *r_intensity);
+           float *r_intensity,
+           int tile_axes = 0);
 
 void gabor(const float3 coordinates,
            const float scale,
@@ -245,7 +253,8 @@ void gabor(const float3 coordinates,
            const float3 orientation,
            float *r_value,
            float *r_phase,
-           float *r_intensity);
+           float *r_intensity,
+           int tile_axes = 0);
 
 /** \} */
 

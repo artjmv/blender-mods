@@ -661,7 +661,7 @@ static const EnumPropertyItem node_scatter_phase_items[] = {
     {0, nullptr, 0, nullptr, nullptr},
 };
 
-static void def_clamp(BlenderRNA * /*brna*/, StructRNA *srna)
+void def_clamp(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -672,7 +672,7 @@ static void def_clamp(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
 }
 
-static void def_map_range(BlenderRNA * /*brna*/, StructRNA *srna)
+void def_map_range(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   static const EnumPropertyItem rna_enum_data_type_items[] = {
       {CD_PROP_FLOAT, "FLOAT", ICON_NODE_SOCKET_FLOAT, "Float", "Floating-point value"},
@@ -750,7 +750,7 @@ static void def_sh_mix(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_vector_math(BlenderRNA * /*brna*/, StructRNA *srna)
+void def_vector_math(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -810,7 +810,7 @@ static void def_sh_output_linestyle(BlenderRNA *brna, StructRNA *srna)
   def_mix_rgb(brna, srna);
 }
 
-static void def_sh_mapping(BlenderRNA * /*brna*/, StructRNA *srna)
+void def_sh_mapping(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -821,7 +821,7 @@ static void def_sh_mapping(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
 }
 
-static void def_sh_vector_rotate(BlenderRNA * /*brna*/, StructRNA *srna)
+void def_sh_vector_rotate(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -1044,7 +1044,7 @@ static void def_sh_tex_environment(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, 0, "rna_Node_update");
 }
 
-static void def_sh_tex_gabor(BlenderRNA *brna, StructRNA *srna)
+void def_sh_tex_gabor(BlenderRNA *brna, StructRNA *srna)
 {
   static const EnumPropertyItem prop_gabor_types[] = {
       {SHD_GABOR_TYPE_2D,
@@ -1143,7 +1143,7 @@ static void def_sh_tex_image(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, 0, "rna_Node_update");
 }
 
-static void def_sh_tex_gradient(BlenderRNA *brna, StructRNA *srna)
+void def_sh_tex_gradient(BlenderRNA *brna, StructRNA *srna)
 {
   static const EnumPropertyItem prop_gradient_type[] = {
       {SHD_BLEND_LINEAR, "LINEAR", 0, "Linear", "Create a linear progression"},
@@ -1175,7 +1175,7 @@ static void def_sh_tex_gradient(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, 0, "rna_Node_update");
 }
 
-static void def_sh_tex_noise(BlenderRNA *brna, StructRNA *srna)
+void def_sh_tex_noise(BlenderRNA *brna, StructRNA *srna)
 {
   static const EnumPropertyItem prop_noise_type[] = {
       {SHD_NOISE_MULTIFRACTAL,
@@ -1229,13 +1229,34 @@ static void def_sh_tex_noise(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_sh_tex_checker(BlenderRNA *brna, StructRNA *srna)
+static void def_sh_tex_procedural(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "texture", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Texture");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "Texture", "");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
+
+  prop = RNA_def_property(srna, "output", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_dummy_DEFAULT_items);
+  RNA_def_property_enum_funcs(
+      prop, "rna_consumer_output_get", "rna_consumer_output_set", "rna_consumer_outputs");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "Output", "Texture output published by this node");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+void def_sh_tex_checker(BlenderRNA *brna, StructRNA *srna)
 {
   RNA_def_struct_sdna_from(srna, "NodeTexChecker", "storage");
   def_sh_tex(brna, srna);
 }
 
-static void def_sh_tex_brick(BlenderRNA *brna, StructRNA *srna)
+void def_sh_tex_brick(BlenderRNA *brna, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -1279,7 +1300,7 @@ static void def_sh_tex_brick(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, 0, "rna_Node_update");
 }
 
-static void def_sh_tex_magic(BlenderRNA *brna, StructRNA *srna)
+void def_sh_tex_magic(BlenderRNA *brna, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -1294,7 +1315,7 @@ static void def_sh_tex_magic(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, 0, "rna_Node_update");
 }
 
-static void def_sh_tex_voronoi(BlenderRNA *brna, StructRNA *srna)
+void def_sh_tex_voronoi(BlenderRNA *brna, StructRNA *srna)
 {
   static EnumPropertyItem prop_distance_items[] = {
       {SHD_VORONOI_EUCLIDEAN, "EUCLIDEAN", 0, "Euclidean", "Euclidean distance"},
@@ -1363,7 +1384,7 @@ static void def_sh_tex_voronoi(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_sh_tex_wave(BlenderRNA *brna, StructRNA *srna)
+void def_sh_tex_wave(BlenderRNA *brna, StructRNA *srna)
 {
   static const EnumPropertyItem prop_wave_type_items[] = {
       {SHD_WAVE_BANDS, "BANDS", 0, "Bands", "Use standard wave texture in bands"},
@@ -1428,7 +1449,7 @@ static void def_sh_tex_wave(BlenderRNA *brna, StructRNA *srna)
   RNA_def_property_update(prop, 0, "rna_Node_update");
 }
 
-static void def_sh_tex_white_noise(BlenderRNA * /*brna*/, StructRNA *srna)
+void def_sh_tex_white_noise(BlenderRNA * /*brna*/, StructRNA *srna)
 {
   PropertyRNA *prop;
 
@@ -2251,6 +2272,7 @@ void RNA_def_nodes_shader(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeSubsurfaceScattering", def_sh_subsurface);
   define("ShaderNode", "ShaderNodeTangent", def_sh_tangent);
   define("ShaderNode", "ShaderNodeTexBrick", def_sh_tex_brick);
+  define("ShaderNode", "ShaderNodeTexProcedural", def_sh_tex_procedural);
   define("ShaderNode", "ShaderNodeTexChecker", def_sh_tex_checker);
   define("ShaderNode", "ShaderNodeTexCoord", def_sh_tex_coord);
   define("ShaderNode", "ShaderNodeTexEnvironment", def_sh_tex_environment);

@@ -1,0 +1,195 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup texnodes
+ *
+ * Shared definition of the Distance Transform operation used by the Texture Node Editor
+ * (task DST01) and intended to be reused by the Bevel node (DST02).
+ *
+ * Definition:
+ * - Input mask is a scalar field (the red channel for Color/Vector links, matching COM03).
+ * - A pixel is a foreground seed when `mask > threshold` (strict comparison).
+ * - The output is the exact Euclidean distance, in pixels, from each pixel to the closest
+ *   foreground seed. It is computed with the separable exact algorithm: for every row the
+ *   horizontal squared distance to the nearest seed is computed (`O(W)`), then the vertical
+ *   minimum over rows of `row_sq + dy^2` is taken (`O(H)`). No jump flooding approximation is
+ *   used, so the result matches the brute-force Euclidean distance up to float rounding.
+ * - When the mask has no foreground seed the distance is the maximum distance of the domain:
+ *   `sqrt((W - 1)^2 + (H - 1)^2)` for a clipped domain and `0.5 * sqrt(W^2 + H^2)` for a
+ *   periodic (tileable) domain.
+ * - Tileable wraps both axes modulo the image size, so distances are toroidal and the domain
+ *   maximum is half the diagonal. Non-tileable clips to the image rectangle.
+ * - Units: Pixels returns the pixel distance; Normalized divides by the domain maximum described
+ *   above (empty mask returns 1, except a 1x1 clipped domain which returns 0).
+ *
+ * The GPU implementation mirrors these functions with two compute stages sharing one Global
+ * pass: stage 1 writes the horizontal squared distance per pixel into an intermediate scratch
+ * texture, stage 2 combines the rows into the final distance. The CPU evaluator runs the same
+ * separable algorithm per output pixel.
+ */
+
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace blender::texture_distance_transform {
+
+enum class Units : short {
+  Pixels = 0,
+  Normalized = 1,
+};
+
+constexpr int kUnitsBits = 0x3;
+
+inline int unpack_units(const int custom1)
+{
+  return custom1 & kUnitsBits;
+}
+
+inline int pack_properties(const int units)
+{
+  return units & kUnitsBits;
+}
+
+inline int wrap_index(const int index, const int extent)
+{
+  const int m = index % extent;
+  return m < 0 ? m + extent : m;
+}
+
+/** Maximum pixel distance of the domain: the largest output of an empty mask. */
+inline float max_distance_pixels(const int width, const int height, const bool tileable)
+{
+  const float w = float(std::max(width, 1));
+  const float h = float(std::max(height, 1));
+  if (tileable) {
+    return 0.5f * std::sqrt(w * w + h * h);
+  }
+  const float dx = float(std::max(width - 1, 0));
+  const float dy = float(std::max(height - 1, 0));
+  return std::sqrt(dx * dx + dy * dy);
+}
+
+inline float normalize_distance(const float pixels,
+                                const int width,
+                                const int height,
+                                const bool tileable,
+                                const int units)
+{
+  if (units != int(Units::Normalized)) {
+    return pixels;
+  }
+  const float max_dist = max_distance_pixels(width, height, tileable);
+  return max_dist > 1e-6f ? pixels / max_dist : 0.0f;
+}
+
+/** Squared horizontal distance from column `x` of row `y` to the nearest foreground seed.
+ * Returns +infinity when the row has no seed. `sample_at(px, py)` receives in-domain pixel
+ * coordinates. */
+template<typename Sample>
+float horizontal_distance_sq(const int width,
+                             const int x,
+                             const int y,
+                             const bool tileable,
+                             const float threshold,
+                             Sample sample_at)
+{
+  if (sample_at(x, y) > threshold) {
+    return 0.0f;
+  }
+  if (tileable) {
+    const int max_d = width / 2;
+    for (int d = 1; d <= max_d; d++) {
+      const int xl = wrap_index(x - d, width);
+      const int xr = wrap_index(x + d, width);
+      if (sample_at(xl, y) > threshold || sample_at(xr, y) > threshold) {
+        return float(d * d);
+      }
+    }
+    return std::numeric_limits<float>::infinity();
+  }
+  for (int d = 1; d < width; d++) {
+    if (x - d >= 0 && sample_at(x - d, y) > threshold) {
+      return float(d * d);
+    }
+    if (x + d < width && sample_at(x + d, y) > threshold) {
+      return float(d * d);
+    }
+    if (x - d < 0 && x + d >= width) {
+      break;
+    }
+  }
+  return std::numeric_limits<float>::infinity();
+}
+
+/** Exact Euclidean distance in pixels from pixel `(x, y)` to the closest foreground seed. */
+template<typename Sample>
+float exact_distance_transform_pixels(const int width,
+                                      const int height,
+                                      const int x,
+                                      const int y,
+                                      const bool tileable,
+                                      const float threshold,
+                                      Sample sample_at)
+{
+  if (sample_at(x, y) > threshold) {
+    return 0.0f;
+  }
+  float best = std::numeric_limits<float>::infinity();
+  if (tileable) {
+    const int max_d = height / 2;
+    for (int d = 0; d <= max_d; d++) {
+      const float dd = float(d * d);
+      if (dd >= best) {
+        break;
+      }
+      const int r0 = wrap_index(y - d, height);
+      const float g0 = horizontal_distance_sq(width, x, r0, true, threshold, sample_at);
+      if (std::isfinite(g0)) {
+        best = std::min(best, g0 + dd);
+      }
+      if (d > 0) {
+        const int r1 = wrap_index(y + d, height);
+        if (r1 != r0) {
+          const float g1 = horizontal_distance_sq(width, x, r1, true, threshold, sample_at);
+          if (std::isfinite(g1)) {
+            best = std::min(best, g1 + dd);
+          }
+        }
+      }
+    }
+  }
+  else {
+    for (int d = 0; d < height; d++) {
+      const float dd = float(d * d);
+      if (dd >= best) {
+        break;
+      }
+      if (y - d >= 0) {
+        const float g0 = horizontal_distance_sq(width, x, y - d, false, threshold, sample_at);
+        if (std::isfinite(g0)) {
+          best = std::min(best, g0 + dd);
+        }
+      }
+      if (d > 0 && y + d < height) {
+        const float g1 = horizontal_distance_sq(width, x, y + d, false, threshold, sample_at);
+        if (std::isfinite(g1)) {
+          best = std::min(best, g1 + dd);
+        }
+      }
+      if (y - d < 0 && y + d >= height) {
+        break;
+      }
+    }
+  }
+  if (!std::isfinite(best)) {
+    return max_distance_pixels(width, height, tileable);
+  }
+  return std::sqrt(best);
+}
+
+}  // namespace blender::texture_distance_transform

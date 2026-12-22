@@ -22,7 +22,10 @@
  * over other previous ones.
  */
 
+#include "DNA_node_types.h"
+
 #include "BLI_listbase.hh"
+#include "BLI_math_vector_c.hh"
 
 #include "BKE_node_runtime.hh"
 
@@ -75,6 +78,18 @@ static void tex_input(float *out, int num, bNodeStack *in, TexParams *params, sh
   memcpy(out, in->vec, num * sizeof(float));
 }
 
+void tex_sdf_output_socket_init(bNodeSocket *socket)
+{
+  node_sock_label(socket, N_("SDF"));
+  socket->color_override = SOCK_COLOR_OVERRIDE_SDF;
+}
+
+bool tex_generator_invert_get(const bNode *node)
+{
+  const NodeTexBase *base = static_cast<const NodeTexBase *>(node->storage);
+  return base != nullptr && base->invert != 0;
+}
+
 void tex_input_vec(float *out, bNodeStack *in, TexParams *params, short thread)
 {
   tex_input(out, 3, in, params, thread);
@@ -97,11 +112,74 @@ void tex_input_rgba(float *out, bNodeStack *in, TexParams *params, short thread)
   }
 }
 
+void tex_input_channel(float *out,
+                       bNodeStack *in,
+                       const eNodeSocketDatatype target_type,
+                       TexParams *params,
+                       short thread)
+{
+  const eNodeSocketDatatype source_type = eNodeSocketDatatype(in->sockettype);
+  float src[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  tex_input(src, 4, in, params, thread);
+
+  switch (target_type) {
+    case SOCK_FLOAT: {
+      float value;
+      if (source_type == SOCK_RGBA) {
+        value = (src[0] + src[1] + src[2]) / 3.0f;
+      }
+      else {
+        value = src[0];
+      }
+      out[0] = out[1] = out[2] = value;
+      out[3] = 1.0f;
+      break;
+    }
+    case SOCK_VECTOR:
+      if (source_type == SOCK_FLOAT) {
+        out[0] = out[1] = out[2] = src[0];
+      }
+      else if (source_type == SOCK_RGBA) {
+        copy_v3_v3(out, src);
+      }
+      else {
+        copy_v3_v3(out, src);
+      }
+      out[3] = 1.0f;
+      break;
+    default:
+      if (source_type == SOCK_FLOAT) {
+        out[0] = out[1] = out[2] = src[0];
+        out[3] = 1.0f;
+      }
+      else if (source_type == SOCK_VECTOR) {
+        out[0] = src[0] * 0.5f + 0.5f;
+        out[1] = src[1] * 0.5f + 0.5f;
+        out[2] = src[2] * 0.5f + 0.5f;
+        out[3] = 1.0f;
+      }
+      else {
+        copy_v4_v4(out, src);
+      }
+      break;
+  }
+}
+
 float tex_input_value(bNodeStack *in, TexParams *params, short thread)
 {
   float out[4];
   tex_input_vec(out, in, params, thread);
   return out[0];
+}
+
+bool tex_socket_is_connected(const bNodeSocket *socket)
+{
+  if (socket == nullptr || socket->link == nullptr) {
+    return false;
+  }
+  const bNodeLink *link = socket->link;
+  return !(link->flag & NODE_LINK_MUTED) && link->fromnode != nullptr &&
+         link->fromsock != nullptr;
 }
 
 void params_from_cdata(TexParams *out, TexCallData *in)
@@ -110,6 +188,7 @@ void params_from_cdata(TexParams *out, TexCallData *in)
   out->previewco = in->co;
   out->cfra = in->cfra;
   out->mtex = in->mtex;
+  out->eval_cache = in->eval_cache;
 }
 
 void tex_output(bNode *node,
@@ -158,7 +237,7 @@ void ntreeTexCheckCyclics(bNodeTree *ntree)
         node.custom2 = 0;
 
         node.custom1 = 1;
-        if (tex->use_nodes && tex->nodetree) {
+        if (tex->type == TEX_NODES && tex->nodetree) {
           ntreeTexCheckCyclics(tex->nodetree);
         }
         node.custom1 = 0;

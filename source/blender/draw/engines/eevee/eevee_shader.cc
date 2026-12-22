@@ -1405,6 +1405,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     /* Needed for KernelGlobals and ShadingData. */
     dependencies.append("eevee_nodetree_lib.bsl.hh");
 
+    if (!codegen.extra_source.empty()) {
+      vert_gen << codegen.extra_source;
+      dependencies.extend(codegen.extra_dependencies);
+    }
+
     if (use_vertex_displacement) {
       for (const auto &graph : codegen.material_functions) {
         vert_gen << graph.serialized;
@@ -1434,6 +1439,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     dependencies.append("eevee_nodetree_type.bsl.hh");
     dependencies.append("eevee_geom_types_lib.bsl.hh");
     dependencies.append("eevee_nodetree_lib.bsl.hh");
+
+    if (!codegen.extra_source.empty()) {
+      frag_gen << codegen.extra_source;
+      dependencies.extend(codegen.extra_dependencies);
+    }
 
     for (const auto &graph : codegen.material_functions) {
       frag_gen << graph.serialized;

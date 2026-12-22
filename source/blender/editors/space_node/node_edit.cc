@@ -158,34 +158,6 @@ bool ED_node_supports_preview(SpaceNode *snode)
          (USER_EXPERIMENTAL_TEST(&U, use_shader_node_previews) && ED_node_is_shader(snode));
 }
 
-void ED_node_texture_default(const bContext *C, Tex *tex)
-{
-  if (tex->nodetree) {
-    if (G.debug & G_DEBUG) {
-      printf("error in texture initialize\n");
-    }
-    return;
-  }
-
-  tex->nodetree = bke::node_tree_add_tree_embedded(
-      nullptr, &tex->id, "Texture Nodetree", ntreeType_Texture->idname.ref());
-
-  bNode *out = bke::node_add_static_node(C, *tex->nodetree, TEX_NODE_OUTPUT);
-  out->location[0] = 300.0f;
-  out->location[1] = 300.0f;
-
-  bNode *in = bke::node_add_static_node(C, *tex->nodetree, TEX_NODE_CHECKER);
-  in->location[0] = 10.0f;
-  in->location[1] = 300.0f;
-  bke::node_set_active(*tex->nodetree, *in);
-
-  bNodeSocket *fromsock = in->outputs.first();
-  bNodeSocket *tosock = out->inputs.first();
-  bke::node_add_link(*tex->nodetree, *in, *fromsock, *out, *tosock);
-
-  BKE_ntree_update_after_single_tree_change(*CTX_data_main(C), *tex->nodetree);
-}
-
 namespace ed::space_node {
 
 void snode_set_context(const bContext &C)
@@ -212,7 +184,8 @@ void snode_set_context(const bContext &C)
     from = nullptr;
   }
 
-  if (!(snode->flag & SNODE_PIN) || ntree == nullptr) {
+  const bool independent_texture = ED_node_is_texture(snode) && snode->texfrom == SNODE_TEX_WORLD;
+  if (independent_texture || !(snode->flag & SNODE_PIN) || ntree == nullptr) {
     if (treetype->get_from_context) {
       /* Reset and update from context. */
       ntree = nullptr;

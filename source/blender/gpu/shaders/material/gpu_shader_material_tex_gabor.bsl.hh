@@ -23,6 +23,7 @@
 #include "gpu_shader_common_hash.bsl.hh"
 #include "gpu_shader_math_constants.bsl.hh"
 #include "gpu_shader_math_vector.bsl.hh"
+#include "gpu_shader_material_tileable.bsl.hh"
 
 #define SHD_GABOR_TYPE_2D 0.0f
 #define SHD_GABOR_TYPE_3D 1.0f
@@ -154,7 +155,10 @@ float2 compute_2d_gabor_noise_cell(
 float2 compute_2d_gabor_noise(float2 coordinates,
                               float frequency,
                               float isotropy,
-                              float base_orientation)
+                              float base_orientation,
+                              int tile_axes,
+                              int cells_x,
+                              int cells_y)
 {
   float2 cell_position = floor(coordinates);
   float2 local_position = coordinates - cell_position;
@@ -165,6 +169,12 @@ float2 compute_2d_gabor_noise(float2 coordinates,
       float2 cell_offset = float2(i, j);
 
       float2 current_cell_position = cell_position + cell_offset;
+      if ((tile_axes & 1) != 0 && cells_x > 0) {
+        current_cell_position.x = bl_tile_wrap_cell_coord(current_cell_position.x, cells_x);
+      }
+      if ((tile_axes & 2) != 0 && cells_y > 0) {
+        current_cell_position.y = bl_tile_wrap_cell_coord(current_cell_position.y, cells_y);
+      }
       float2 position_in_cell_space = local_position - cell_offset;
 
       sum += compute_2d_gabor_noise_cell(
@@ -265,7 +275,11 @@ float2 compute_3d_gabor_noise_cell(
 float2 compute_3d_gabor_noise(float3 coordinates,
                               float frequency,
                               float isotropy,
-                              float3 base_orientation)
+                              float3 base_orientation,
+                              int tile_axes,
+                              int cells_x,
+                              int cells_y,
+                              int cells_z)
 {
   float3 cell_position = floor(coordinates);
   float3 local_position = coordinates - cell_position;
@@ -276,6 +290,15 @@ float2 compute_3d_gabor_noise(float3 coordinates,
       for (int i = -1; i <= 1; i++) {
         float3 cell_offset = float3(i, j, k);
         float3 current_cell_position = cell_position + cell_offset;
+        if ((tile_axes & 1) != 0 && cells_x > 0) {
+          current_cell_position.x = bl_tile_wrap_cell_coord(current_cell_position.x, cells_x);
+        }
+        if ((tile_axes & 2) != 0 && cells_y > 0) {
+          current_cell_position.y = bl_tile_wrap_cell_coord(current_cell_position.y, cells_y);
+        }
+        if ((tile_axes & 4) != 0 && cells_z > 0) {
+          current_cell_position.z = bl_tile_wrap_cell_coord(current_cell_position.z, cells_z);
+        }
         float3 position_in_cell_space = local_position - cell_offset;
         sum += compute_3d_gabor_noise_cell(
             current_cell_position, position_in_cell_space, frequency, isotropy, base_orientation);
@@ -294,23 +317,51 @@ void node_tex_gabor(float3 coordinates,
                     float orientation_2d,
                     float3 orientation_3d,
                     float type,
+                    float tile_axes,
                     float &output_value,
                     float &output_phase,
                     float &output_intensity)
 {
-  float3 scaled_coordinates = coordinates * scale;
+  int axes = int(tile_axes);
+  bool tx = (axes & 1) != 0;
+  bool ty = (axes & 2) != 0;
+  bool tz = (axes & 4) != 0;
+  float3 w = coordinates;
+  if (tx) { w.x = bl_tile_wrap_period(w.x); }
+  if (ty) { w.y = bl_tile_wrap_period(w.y); }
+  if (tz) { w.z = bl_tile_wrap_period(w.z); }
+  float scale_x = bl_tile_axis_frequency(scale, tx);
+  float scale_y = bl_tile_axis_frequency(scale, ty);
+  float scale_z = bl_tile_axis_frequency(scale, tz);
+  int cells_x = bl_tile_axis_cells(scale, tx);
+  int cells_y = bl_tile_axis_cells(scale, ty);
+  int cells_z = bl_tile_axis_cells(scale, tz);
+  float3 scaled_coordinates = float3(w.x * scale_x, w.y * scale_y, w.z * scale_z);
   float isotropy = 1.0f - clamp(anisotropy, 0.0f, 1.0f);
   frequency = max(0.001f, frequency);
 
   float2 phasor = float2(0.0f);
   float standard_deviation = 1.0f;
   if (type == SHD_GABOR_TYPE_2D) {
-    phasor = compute_2d_gabor_noise(scaled_coordinates.xy, frequency, isotropy, orientation_2d);
+    phasor = compute_2d_gabor_noise(scaled_coordinates.xy,
+                                    frequency,
+                                    isotropy,
+                                    orientation_2d,
+                                    axes & 3,
+                                    cells_x,
+                                    cells_y);
     standard_deviation = compute_2d_gabor_standard_deviation();
   }
   else if (type == SHD_GABOR_TYPE_3D) {
     float3 orientation = normalize(orientation_3d);
-    phasor = compute_3d_gabor_noise(scaled_coordinates, frequency, isotropy, orientation);
+    phasor = compute_3d_gabor_noise(scaled_coordinates,
+                                    frequency,
+                                    isotropy,
+                                    orientation,
+                                    axes & 7,
+                                    cells_x,
+                                    cells_y,
+                                    cells_z);
     standard_deviation = compute_3d_gabor_standard_deviation();
   }
 

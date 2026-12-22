@@ -6,6 +6,7 @@
  * \ingroup shdnodes
  */
 
+#include "DNA_texture_types.h"
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
@@ -219,14 +220,15 @@ static mf::MultiFunction::ExecutionHints voronoi_execution_hints{50, false};
 
 class VoronoiMetricFunction : public mf::MultiFunction {
  private:
+  int tile_axes_;
   int dimensions_;
   int feature_;
   int metric_;
   bool normalize_;
 
  public:
-  VoronoiMetricFunction(int dimensions, int feature, int metric, bool normalize)
-      : dimensions_(dimensions), feature_(feature), metric_(metric), normalize_(normalize)
+  VoronoiMetricFunction(int tile_axes, int dimensions, int feature, int metric, bool normalize)
+      : tile_axes_(tile_axes), dimensions_(dimensions), feature_(feature), metric_(metric), normalize_(normalize)
   {
     BLI_assert(dimensions >= 1 && dimensions <= 4);
     BLI_assert(feature >= 0 && feature <= 4);
@@ -374,6 +376,7 @@ class VoronoiMetricFunction : public mf::MultiFunction {
     const bool calc_w = !r_w.is_empty();
 
     noise::VoronoiParams params;
+    params.tile_axes = tile_axes_;
     params.feature = feature_;
     params.metric = metric_;
     params.normalize = normalize_;
@@ -521,6 +524,7 @@ class VoronoiMetricFunction : public mf::MultiFunction {
   {
     static constexpr int8_t id = 0;
     hash.add(&id);
+    hash.add(tile_axes_);
     hash.add(dimensions_);
     hash.add(feature_);
     hash.add(metric_);
@@ -535,12 +539,13 @@ class VoronoiMetricFunction : public mf::MultiFunction {
 
 class VoronoiDistToEdgeFunction : public mf::MultiFunction {
  private:
+  int tile_axes_;
   int dimensions_;
   bool normalize_;
 
  public:
-  VoronoiDistToEdgeFunction(int dimensions, bool normalize)
-      : dimensions_(dimensions), normalize_(normalize)
+  VoronoiDistToEdgeFunction(int tile_axes, int dimensions, bool normalize)
+      : tile_axes_(tile_axes), dimensions_(dimensions), normalize_(normalize)
   {
     BLI_assert(dimensions >= 1 && dimensions <= 4);
     static std::array<mf::Signature, 4> signatures{
@@ -613,6 +618,7 @@ class VoronoiDistToEdgeFunction : public mf::MultiFunction {
     MutableSpan<float> r_distance = get_r_distance(param++);
 
     noise::VoronoiParams params;
+    params.tile_axes = tile_axes_;
     params.normalize = normalize_;
 
     switch (dimensions_) {
@@ -679,6 +685,7 @@ class VoronoiDistToEdgeFunction : public mf::MultiFunction {
   {
     static constexpr int8_t id = 0;
     hash.add(&id);
+    hash.add(tile_axes_);
     hash.add(dimensions_);
     hash.add(normalize_);
   }
@@ -691,10 +698,11 @@ class VoronoiDistToEdgeFunction : public mf::MultiFunction {
 
 class VoronoiNSphereFunction : public mf::MultiFunction {
  private:
+  int tile_axes_;
   int dimensions_;
 
  public:
-  VoronoiNSphereFunction(int dimensions) : dimensions_(dimensions)
+  VoronoiNSphereFunction(int tile_axes, int dimensions) : tile_axes_(tile_axes), dimensions_(dimensions)
   {
     BLI_assert(dimensions >= 1 && dimensions <= 4);
     static std::array<mf::Signature, 4> signatures{
@@ -752,6 +760,7 @@ class VoronoiNSphereFunction : public mf::MultiFunction {
     MutableSpan<float> r_radius = get_r_radius(param++);
 
     noise::VoronoiParams params;
+    params.tile_axes = tile_axes_;
 
     switch (dimensions_) {
       case 1: {
@@ -799,6 +808,7 @@ class VoronoiNSphereFunction : public mf::MultiFunction {
   {
     static constexpr int8_t id = 0;
     hash.add(&id);
+    hash.add(tile_axes_);
     hash.add(dimensions_);
   }
 
@@ -811,19 +821,22 @@ class VoronoiNSphereFunction : public mf::MultiFunction {
 static void sh_node_voronoi_build_multi_function(NodeMultiFunctionBuilder &builder)
 {
   const NodeTexVoronoi &storage = node_storage(builder.node());
+  const int flags = storage.base.tile_flags;
+  const int dim_mask = storage.dimensions == 1 ? 0 : (storage.dimensions == 2 ? 3 : 7);
+  const int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & dim_mask) : 0;
   switch (storage.feature) {
     case SHD_VORONOI_DISTANCE_TO_EDGE: {
-      builder.construct_and_set_matching_fn<VoronoiDistToEdgeFunction>(storage.dimensions,
+      builder.construct_and_set_matching_fn<VoronoiDistToEdgeFunction>(axes, storage.dimensions,
                                                                        storage.normalize);
       break;
     }
     case SHD_VORONOI_N_SPHERE_RADIUS: {
-      builder.construct_and_set_matching_fn<VoronoiNSphereFunction>(storage.dimensions);
+      builder.construct_and_set_matching_fn<VoronoiNSphereFunction>(axes, storage.dimensions);
       break;
     }
     default: {
       builder.construct_and_set_matching_fn<VoronoiMetricFunction>(
-          storage.dimensions, storage.feature, storage.distance, storage.normalize);
+          axes, storage.dimensions, storage.feature, storage.distance, storage.normalize);
       break;
     }
   }

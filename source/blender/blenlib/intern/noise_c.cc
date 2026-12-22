@@ -278,6 +278,16 @@ BLI_INLINE float grad(int hash_val, float x, float y, float z)
   return ((h & 1) == 0 ? u : -u) + ((h & 2) == 0 ? v : -v);
 }
 
+const float *BLI_noise_classic_hash_vect()
+{
+  return hashvectf;
+}
+
+const float *BLI_noise_classic_hash_pnt()
+{
+  return hashpntf;
+}
+
 /* instead of adding another permutation array, just use hash table defined above */
 static float newPerlin(float x, float y, float z)
 {
@@ -750,6 +760,20 @@ static const float g_perlin_data_v3[512 + 2][3] = {
     {0.114716, 0.044525, -0.992371},   {0.966003, 0.244873, -0.082764},
     {0.33783, 0.715698, -0.611206},    {-0.944031, -0.326599, -0.045624},
 };
+
+
+const uchar *BLI_noise_classic_perlin_ub(uint *r_count)
+{
+  if (r_count != nullptr) {
+    *r_count = 514;
+  }
+  return reinterpret_cast<const uchar *>(g_perlin_data_ub);
+}
+
+const float *BLI_noise_classic_perlin_v3()
+{
+  return &g_perlin_data_v3[0][0];
+}
 
 #define SETUP(val, b0, b1, r0, r1) \
   { \

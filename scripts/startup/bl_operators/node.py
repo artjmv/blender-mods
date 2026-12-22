@@ -1603,8 +1603,103 @@ class NODE_FH_image_node(FileHandler):
         )
 
 
+class NODE_OT_texture_transform_reset(Operator):
+    """Reset unlinked transform inputs without disconnecting the texture or changing links"""
+    bl_idname = "node.texture_transform_reset"
+    bl_label = "Reset Texture Transform"
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        node = getattr(context, "texture_transform_node", None)
+        return (
+            node is not None and node.id_data.is_editable and
+            node.bl_idname in {'TextureNodeRotate', 'TextureNodeScale', 'TextureNodeTranslate'}
+        )
+
+    def execute(self, context):
+        node = context.texture_transform_node
+        zero = (0.0, 0.0, 0.0)
+        defaults = {
+            'TextureNodeRotate': (0.0, (0.0, 0.0, 1.0), zero),
+            'TextureNodeScale': ((1.0, 1.0, 1.0), zero),
+            'TextureNodeTranslate': (zero, zero),
+        }
+        for socket, value in zip(list(node.inputs)[1:], defaults[node.bl_idname]):
+            if not socket.is_linked and not socket.is_property_readonly("default_value"):
+                socket.default_value = value
+        if node.bl_idname == 'TextureNodeScale':
+            node.lock_proportions = False
+        elif node.bl_idname == 'TextureNodeTranslate':
+            if not node.inputs[1].is_linked:
+                node.offset_units = 'COORDINATES'
+                node.reference_width = node.reference_height = 1024.0
+            if not node.inputs[2].is_linked:
+                node.use_pivot = False
+        return {'FINISHED'}
+
+
+class NODE_OT_texture_transform_step(Operator):
+    """Adjust a texture transform input"""
+    bl_idname = "node.texture_transform_step"
+    bl_label = "Adjust Texture Transform"
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    action: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        return {
+            'MIRROR_X': tip_("Mirror horizontally by negating X scale"),
+            'MIRROR_Y': tip_("Mirror vertically by negating Y scale"),
+            'DOUBLE': tip_("Double scale on all three axes"),
+            'HALF': tip_("Halve scale on all three axes"),
+            'ROTATE_MINUS': tip_("Subtract 45 degrees around the current axis"),
+            'ROTATE_PLUS': tip_("Add 45 degrees around the current axis"),
+            'ROTATE_MINUS_90': tip_("Subtract 90 degrees around the current axis"),
+            'ROTATE_PLUS_90': tip_("Add 90 degrees around the current axis"),
+        }.get(properties.action, tip_("Adjust texture transform"))
+
+    @classmethod
+    def poll(cls, context):
+        socket = getattr(context, "texture_transform_socket", None)
+        return (
+            socket is not None and not socket.is_linked and
+            socket.id_data.is_editable and not socket.is_property_readonly("default_value") and
+            socket.node.bl_idname in {'TextureNodeScale', 'TextureNodeRotate'} and
+            socket == socket.node.inputs[1]
+        )
+
+    def execute(self, context):
+        socket = context.texture_transform_socket
+        if socket.node.bl_idname == 'TextureNodeRotate':
+            delta = {
+                'ROTATE_MINUS': -0.125, 'ROTATE_PLUS': 0.125,
+                'ROTATE_MINUS_90': -0.25, 'ROTATE_PLUS_90': 0.25,
+            }.get(self.action)
+            if delta is None:
+                return {'CANCELLED'}
+            # Turns are measured in revolutions. Wrap only beyond the nominal range.
+            turns = socket.default_value + delta
+            socket.default_value = turns - int(turns) if abs(turns) > 1.0 else turns
+        else:
+            scale = list(socket.default_value)
+            if self.action in {'MIRROR_X', 'MIRROR_Y'}:
+                index = 0 if self.action == 'MIRROR_X' else 1
+                scale[index] *= -1.0
+            elif self.action in {'DOUBLE', 'HALF'}:
+                factor = 2.0 if self.action == 'DOUBLE' else 0.5
+                scale = [value * factor for value in scale]
+            else:
+                return {'CANCELLED'}
+            socket.default_value = scale
+        return {'FINISHED'}
+
+
 classes = (
     NodeSetting,
+    NODE_OT_texture_transform_step,
+    NODE_OT_texture_transform_reset,
 
     NODE_FH_image_node,
 

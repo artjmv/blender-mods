@@ -29,6 +29,7 @@
 
 #include "GPU_batch.hh"
 #include "GPU_pass.hh"
+#include "GPU_state.hh"
 #include "gpu_backend.hh"
 #include "gpu_context_private.hh"
 #include "gpu_matrix_private.hh"
@@ -735,6 +736,29 @@ void GPU_deactivate_secondary_context(const GPUSecondaryContextData &data)
 {
   GPU_context_active_set(nullptr);
   data.ghost_context->releaseDrawingContext();
+}
+
+void GPU_secondary_context_activate_saved(const GPUSecondaryContextData &data,
+                                          GPUSecondaryContextSavedState *r_prev)
+{
+  r_prev->ghost_context = GHOST_IContext::getActiveDrawingContext();
+  r_prev->gpu_context = GPU_context_active_get();
+  data.ghost_context->activateDrawingContext();
+  GPU_context_active_set(data.gpu_context);
+}
+
+void GPU_secondary_context_restore_saved(const GPUSecondaryContextData &data,
+                                         const GPUSecondaryContextSavedState &prev)
+{
+  GPU_flush();
+  GPU_context_active_set(static_cast<GPUContext *>(prev.gpu_context));
+  if (prev.ghost_context != nullptr && prev.ghost_context != data.ghost_context) {
+    data.ghost_context->releaseDrawingContext();
+    static_cast<GHOST_IContext *>(prev.ghost_context)->activateDrawingContext();
+  }
+  else if (prev.ghost_context == nullptr) {
+    data.ghost_context->releaseDrawingContext();
+  }
 }
 
 void GPU_destroy_secondary_context(GPUSecondaryContextData &data)

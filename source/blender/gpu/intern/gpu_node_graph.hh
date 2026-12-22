@@ -10,6 +10,9 @@
 
 #pragma once
 
+#include <list>
+#include <string>
+#include <vector>
 #include <variant>
 
 #include "DNA_listBase.h"
@@ -89,6 +92,8 @@ struct GPUNode {
   /* Zones. */
   int zone_index;
   bool is_zone_end;
+  /* Generated nodes are serialized without looking up a library function. */
+  bool is_generated;
 };
 
 using GPUNodeLinkData = std::variant<const float *, const int *, const bool *>;
@@ -213,6 +218,13 @@ struct GPUNodeGraph {
 
   /* The list of layer attributes. */
   ListBaseT<GPULayerAttr> layer_attrs;
+
+  /* Runtime generated GLSL snippets registered by material nodes. */
+  std::vector<std::string> generated_glsl;
+  /* Shader source dependencies required by the generated GLSL snippets. */
+  std::vector<std::string> generated_dependencies;
+  /* Stable storage for generated GPUNode names. */
+  std::list<std::string> generated_node_names;
 };
 
 /* Node Graph */

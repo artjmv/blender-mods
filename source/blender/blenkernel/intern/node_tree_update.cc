@@ -22,6 +22,7 @@
 #include "DNA_anim_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_node_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_sequence_types.h"
 
 #include "BKE_anim_data.hh"
@@ -282,6 +283,13 @@ struct NodeTreeRelations {
           continue;
         }
         ID *id = node->id;
+        if (ELEM(ntree->type, NTREE_SHADER, NTREE_GEOMETRY) &&
+            node->type_legacy == SH_NODE_TEX_PROCEDURAL && GS(id->name) == ID_TE)
+        {
+          if (bNodeTree *tree = id_cast<Tex *>(id)->nodetree) {
+            group_node_users_->add(tree, {ntree, node});
+          }
+        }
         if (GS(id->name) == ID_NT) {
           bNodeTree *group = id_cast<bNodeTree *>(id);
           group_node_users_->add(group, {ntree, node});
@@ -713,6 +721,20 @@ class NodeTreeMainUpdater {
     }
 
     if (ntree.type == NTREE_TEXTURE) {
+      if (ntree.runtime->execdata) {
+        ntreeTexEndExecTree(ntree.runtime->execdata);
+      }
+      /* Even an unlinked parameter changes the shader interface. */
+      for (const bNode *node : ntree.all_nodes()) {
+        if ((node->type_legacy == TEX_NODE_OUTPUT || STREQ(node->idname, "TextureNodeParameter")) &&
+            node->runtime->changed_flag != NTREE_CHANGED_NOTHING)
+        {
+          result.interface_changed = true;
+          break;
+        }
+      }
+      result.interface_changed |= (ntree.runtime->changed_flag &
+                                   (NTREE_CHANGED_REMOVED_NODE | NTREE_CHANGED_ANY)) != 0;
       ntreeTexCheckCyclics(&ntree);
     }
 
@@ -980,6 +1002,9 @@ class NodeTreeMainUpdater {
         this->make_node_previews_dirty(*nested_tree);
       }
     }
+    /* Materialized texture outputs depending on this tree release their cached pixel buffers;
+     * entries remain as stable image handles and regenerate on the next request. */
+    tex_material_cache_invalidate_tree(&ntree);
   }
 
   void propagate_runtime_flags(const bNodeTree &ntree)

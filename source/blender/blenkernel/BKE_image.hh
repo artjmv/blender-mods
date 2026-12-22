@@ -73,6 +73,19 @@ struct ImageRuntime {
 
   float view_offset[2] = {};
   float view_zoom = 1.0f;
+
+  /* Texture Viewer Node runtime state. Not saved in the .blend file. */
+  int texture_viewer_source_uid = 0;
+  int texture_viewer_width = 0;
+  int texture_viewer_height = 0;
+  /** 0 = none, 1 = classic Output, 2 = Viewer. */
+  int texture_viewer_target_kind = 0;
+  int texture_viewer_target_id = 0;
+  int texture_viewer_reference_output_id = 0;
+  uint64_t texture_viewer_request_key = 0;
+  uint64_t texture_viewer_pending_key = 0;
+  bool texture_viewer_dirty = true;
+  bool texture_viewer_has_buffer = false;
 };
 
 }  // namespace bke
@@ -331,6 +344,21 @@ void BKE_image_walk_all_users(
  * \param name: Only for default, when making new one.
  */
 Image *BKE_image_ensure_viewer(Main *bmain, int type, const char *name);
+/**
+ * Ensures the singleton Image data-block used by the Texture Node Editor's Viewer output.
+ */
+Image *BKE_image_ensure_texture_viewer(Main *bmain);
+/**
+ * Replace the live buffer of the Texture Viewer Node image.
+ */
+void BKE_image_texture_viewer_set_ibuf(Image *ima,
+                                       ImBuf *ibuf,
+                                       int source_session_uid,
+                                       uint64_t request_key);
+/**
+ * Invalidate the cached Texture Viewer Node image so it is re-evaluated on display.
+ */
+void BKE_image_texture_viewer_tag_dirty(Image *ima);
 /**
  * Ensures the view node cache is compatible with the scene views.
  * Reset the image cache and views when the Viewer Nodes views don't match the scene views.

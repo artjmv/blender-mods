@@ -6,11 +6,20 @@
  * \ingroup spimage
  */
 
+#include <algorithm>
+#include <cstdint>
+
 #include "DNA_brush_types.h"
 #include "DNA_mask_types.h"
 #include "DNA_mesh_types.h"
+#include "DNA_node_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
+#include "DNA_screen_types.h"
+#include "DNA_space_types.h"
+#include "DNA_texture_types.h"
+
+#include "MEM_guardedalloc.h"
 
 #include "BLI_listbase.hh"
 #include "BLI_rect.hh"
@@ -25,12 +34,21 @@
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_mesh.hh"
+#include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_paint.hh"
 #include "BKE_scene.hh"
+#include "BKE_screen.hh"
 
+#include "IMB_colormanagement.hh"
+#include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 
+#include "NOD_texture.h"
+
 #include "ED_image.hh" /* own include */
+#include "ED_node.hh"
 #include "ED_mesh.hh"
 #include "ED_screen.hh"
 #include "ED_uvedit.hh"
@@ -58,7 +76,9 @@ void ED_space_image_set(Main *bmain, SpaceImage *sima, Image *ima, bool automati
   const bool image_changed = sima->image != ima;
   sima->image = ima;
 
-  if (ima == nullptr || ima->type == IMA_TYPE_R_RESULT || ima->type == IMA_TYPE_COMPOSITE) {
+  if (ima == nullptr ||
+      ELEM(ima->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER))
+  {
     if (sima->mode == SI_MODE_PAINT) {
       sima->mode = SI_MODE_VIEW;
     }
@@ -99,7 +119,10 @@ void ED_space_image_sync(Main *bmain, Image *image, bool ignore_render_viewer)
           continue;
         }
         if (ignore_render_viewer && sima->image &&
-            ELEM(sima->image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE))
+            ELEM(sima->image->type,
+                 IMA_TYPE_R_RESULT,
+                 IMA_TYPE_COMPOSITE,
+                 IMA_TYPE_TEXTURE_VIEWER))
         {
           continue;
         }
@@ -267,6 +290,423 @@ bool ED_space_image_has_buffer(SpaceImage *sima)
   ED_space_image_release_buffer(sima, ibuf, lock);
 
   return has_buffer;
+}
+
+static bNode *texture_viewer_find_node(bNodeTree &ntree,
+                                       const int identifier,
+                                       const int16_t type_legacy)
+{
+  if (identifier <= 0) {
+    return nullptr;
+  }
+  for (bNode &node : ntree.nodes) {
+    if (node.identifier == identifier && node.type_legacy == type_legacy) {
+      return &node;
+    }
+  }
+  return nullptr;
+}
+
+static Tex *texture_viewer_scan_screen(bScreen *screen, const int wanted_uid)
+{
+  if (screen == nullptr) {
+    return nullptr;
+  }
+  Tex *first = nullptr;
+  for (ScrArea &area : screen->areabase) {
+    if (area.spacetype != SPACE_NODE) {
+      continue;
+    }
+    SpaceNode *snode = area.spacedata.first_as<SpaceNode>();
+    if (snode == nullptr || !ED_node_is_texture(snode) ||
+        snode->texfrom != SNODE_TEX_WORLD)
+    {
+      continue;
+    }
+    Tex *tex = snode->selected_texture;
+    if (tex == nullptr) {
+      continue;
+    }
+    if (wanted_uid != 0 && int(tex->id.session_uid) == wanted_uid) {
+      return tex;
+    }
+    if (first == nullptr) {
+      first = tex;
+    }
+  }
+  return first;
+}
+
+static Tex *texture_viewer_source_get(const bContext *C, const Image *ima)
+{
+  Main *bmain = CTX_data_main(C);
+  if (bmain == nullptr) {
+    return nullptr;
+  }
+  const int wanted_uid = ima != nullptr ? ima->runtime->texture_viewer_source_uid : 0;
+  if (Tex *tex = texture_viewer_scan_screen(CTX_wm_screen(C), wanted_uid)) {
+    return tex;
+  }
+  if (wanted_uid != 0) {
+    for (Tex &tex : bmain->textures) {
+      if (int(tex.id.session_uid) == wanted_uid) {
+        return &tex;
+      }
+    }
+  }
+  bScreen *current_screen = CTX_wm_screen(C);
+  for (bScreen &screen : bmain->screens) {
+    if (&screen == current_screen) {
+      continue;
+    }
+    if (Tex *tex = texture_viewer_scan_screen(&screen, wanted_uid)) {
+      return tex;
+    }
+  }
+  Tex *fallback = nullptr;
+  for (Tex &tex : bmain->textures) {
+    if (!tex.use_nodes || tex.nodetree == nullptr) {
+      continue;
+    }
+    if (fallback == nullptr) {
+      fallback = &tex;
+    }
+    if (ntreeTexDefaultOutput(tex.nodetree) != nullptr ||
+        ntreeTexFindViewer(tex.nodetree, nullptr) != nullptr)
+    {
+      return &tex;
+    }
+  }
+  return fallback;
+}
+
+static uint64_t texture_viewer_mix(uint64_t hash, const uint64_t value)
+{
+  hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+  return hash;
+}
+
+struct ImageViewerJob {
+  Main *bmain = nullptr;
+  Image *ima = nullptr;
+  int image_session_uid = 0;
+  int source_uid = 0;
+  int target_kind = 0;
+  int target_id = 0;
+  int width = 0;
+  int height = 0;
+  int cfra = 1;
+  uint64_t key = 0;
+  Tex *tex_copy = nullptr;
+  Vector<Tex *> snapshot_copies;
+  ImBuf *result = nullptr;
+};
+
+static Image *texture_viewer_image_lookup(Main *bmain,
+                                          const Image *expected,
+                                          const int session_uid)
+{
+  if (bmain == nullptr || expected == nullptr) {
+    return nullptr;
+  }
+  for (Image &image : bmain->images) {
+    if (&image == expected && int(image.id.session_uid) == session_uid &&
+        image.type == IMA_TYPE_TEXTURE_VIEWER)
+    {
+      return &image;
+    }
+  }
+  return nullptr;
+}
+
+static void image_viewer_job_free(void *customdata)
+{
+  ImageViewerJob *job = static_cast<ImageViewerJob *>(customdata);
+  if (job->result != nullptr) {
+    IMB_freeImBuf(job->result);
+    job->result = nullptr;
+  }
+  ntreeTexPreviewSnapshotFree(job->snapshot_copies);
+  job->tex_copy = nullptr;
+  MEM_delete(job);
+}
+
+static void image_viewer_startjob(void *customdata, wmJobWorkerStatus *worker_status)
+{
+  ImageViewerJob *job = static_cast<ImageViewerJob *>(customdata);
+  if (job->tex_copy == nullptr) {
+    return;
+  }
+  ImBuf *ibuf = IMB_allocImBuf(uint(job->width), uint(job->height), ImBufFlags::FloatData);
+  if (ibuf == nullptr) {
+    return;
+  }
+  ibuf->color_mode = ImColorMode::RGBA;
+  IMB_colormanagement_assign_float_colorspace(
+      ibuf, IMB_colormanagement_role_colorspace_name_get(COLOR_ROLE_SCENE_LINEAR));
+  ibuf->flags |= ImBufFlags::AlphaPremul;
+
+  bNode *viewer = nullptr;
+  bNode *output = nullptr;
+  bNodeTree *ntree = job->tex_copy->use_nodes ? job->tex_copy->nodetree : nullptr;
+  if (ntree != nullptr) {
+    if (job->target_kind == 2) {
+      viewer = texture_viewer_find_node(*ntree, job->target_id, TEX_NODE_VIEWER);
+    }
+    else if (job->target_kind == 1) {
+      output = texture_viewer_find_node(*ntree, job->target_id, TEX_NODE_OUTPUT);
+    }
+  }
+  const bool ok = ntreeTexPreviewEval(job->tex_copy,
+                                      job->width,
+                                      job->height,
+                                      job->cfra,
+                                      ibuf->float_data_for_write(),
+                                      viewer,
+                                      output,
+                                      &worker_status->stop);
+  if (!ok) {
+    IMB_freeImBuf(ibuf);
+    return;
+  }
+  job->result = ibuf;
+}
+
+static void image_viewer_completed(void *customdata)
+{
+  ImageViewerJob *job = static_cast<ImageViewerJob *>(customdata);
+  if (job->result == nullptr) {
+    return;
+  }
+  Image *ima = texture_viewer_image_lookup(job->bmain, job->ima, job->image_session_uid);
+  if (ima == nullptr || ima->runtime->texture_viewer_pending_key != job->key) {
+    return;
+  }
+  BKE_image_texture_viewer_set_ibuf(ima, job->result, job->source_uid, job->key);
+  IMB_freeImBuf(job->result);
+  job->result = nullptr;
+}
+
+static void image_viewer_canceled(void *customdata)
+{
+  ImageViewerJob *job = static_cast<ImageViewerJob *>(customdata);
+  if (job->result != nullptr) {
+    IMB_freeImBuf(job->result);
+    job->result = nullptr;
+  }
+  Image *ima = texture_viewer_image_lookup(job->bmain, job->ima, job->image_session_uid);
+  if (ima != nullptr && ima->runtime->texture_viewer_pending_key == job->key) {
+    ima->runtime->texture_viewer_pending_key = 0;
+  }
+}
+
+static void texture_viewer_schedule_job(const bContext *C,
+                                        Image *ima,
+                                        Tex *tex,
+                                        const int source_uid,
+                                        const int width,
+                                        const int height,
+                                        const int cfra,
+                                        const int target_kind,
+                                        const int target_id,
+                                        const uint64_t key)
+{
+  Main *bmain = CTX_data_main(C);
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (bmain == nullptr || wm == nullptr || tex == nullptr || ima == nullptr) {
+    ima->runtime->texture_viewer_pending_key = 0;
+    return;
+  }
+  Vector<Tex *> snapshot_copies;
+  Tex *tex_copy = ntreeTexPreviewSnapshot(tex, snapshot_copies);
+  if (tex_copy == nullptr) {
+    ima->runtime->texture_viewer_pending_key = 0;
+    return;
+  }
+  tex_gpu_ensure_context();
+  ImageViewerJob *job = MEM_new<ImageViewerJob>(__func__);
+  job->bmain = bmain;
+  job->ima = ima;
+  job->image_session_uid = int(ima->id.session_uid);
+  job->source_uid = source_uid;
+  job->target_kind = target_kind;
+  job->target_id = target_id;
+  job->width = width;
+  job->height = height;
+  job->cfra = cfra;
+  job->key = key;
+  job->tex_copy = tex_copy;
+  job->snapshot_copies = std::move(snapshot_copies);
+  ima->runtime->texture_viewer_pending_key = key;
+  wmJob *wm_job = WM_jobs_get(wm,
+                              CTX_wm_window(C),
+                              ima,
+                              "Evaluating texture viewer",
+                              WM_JOB_BACKGROUND,
+                              WM_JOB_TYPE_TEXTURE_VIEWER);
+  WM_jobs_customdata_set(wm_job, job, image_viewer_job_free);
+  WM_jobs_timer(wm_job, 0.1, 0, NC_IMAGE | ND_TEXTURE_VIEWER_PREVIEW);
+  WM_jobs_callbacks_ex(wm_job,
+                       image_viewer_startjob,
+                       nullptr,
+                       nullptr,
+                       nullptr,
+                       image_viewer_completed,
+                       image_viewer_canceled);
+  WM_jobs_start(wm, wm_job);
+}
+
+void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
+{
+  Image *ima = sima ? sima->image : nullptr;
+  if (ima == nullptr || ima->type != IMA_TYPE_TEXTURE_VIEWER) {
+    return;
+  }
+  Tex *tex = texture_viewer_source_get(C, ima);
+  if (tex == nullptr) {
+    return;
+  }
+  bke::ImageRuntime &rt = *ima->runtime;
+  const int source_uid = int(tex->id.session_uid);
+  if (rt.texture_viewer_source_uid != source_uid) {
+    rt.texture_viewer_source_uid = source_uid;
+    rt.texture_viewer_target_kind = 0;
+    rt.texture_viewer_target_id = 0;
+    rt.texture_viewer_reference_output_id = 0;
+    rt.texture_viewer_pending_key = 0;
+    rt.texture_viewer_dirty = true;
+  }
+
+  bNodeTree *ntree = tex->use_nodes ? tex->nodetree : nullptr;
+  const bNode *active = ntree != nullptr ? bke::node_get_active(*ntree) : nullptr;
+  bNode *reference_output = nullptr;
+  if (ntree != nullptr) {
+    if (active != nullptr && active->type_legacy == TEX_NODE_OUTPUT) {
+      reference_output = const_cast<bNode *>(active);
+      rt.texture_viewer_reference_output_id = active->identifier;
+    }
+    else {
+      if (rt.texture_viewer_reference_output_id > 0) {
+        reference_output = texture_viewer_find_node(
+            *ntree, rt.texture_viewer_reference_output_id, TEX_NODE_OUTPUT);
+      }
+      if (reference_output == nullptr) {
+        reference_output = const_cast<bNode *>(ntreeTexDefaultOutput(ntree));
+        rt.texture_viewer_reference_output_id = reference_output != nullptr ?
+                                                    reference_output->identifier :
+                                                    0;
+      }
+    }
+  }
+
+  bNode *target = nullptr;
+  int target_kind = 0;
+  if (ntree != nullptr) {
+    if (active != nullptr && active->type_legacy == TEX_NODE_VIEWER) {
+      target = const_cast<bNode *>(active);
+      target_kind = 2;
+    }
+    else if (active != nullptr && active->type_legacy == TEX_NODE_OUTPUT) {
+      target = const_cast<bNode *>(active);
+      target_kind = 1;
+    }
+    else {
+      if (rt.texture_viewer_target_kind == 1 || rt.texture_viewer_target_kind == 2) {
+        target = texture_viewer_find_node(*ntree,
+                                          rt.texture_viewer_target_id,
+                                          rt.texture_viewer_target_kind == 1 ?
+                                              TEX_NODE_OUTPUT :
+                                              TEX_NODE_VIEWER);
+        if (target != nullptr) {
+          target_kind = rt.texture_viewer_target_kind;
+        }
+      }
+      if (target == nullptr) {
+        if (reference_output != nullptr) {
+          target = reference_output;
+          target_kind = 1;
+        }
+        else if (bNode *viewer = const_cast<bNode *>(ntreeTexFindViewer(ntree, nullptr))) {
+          target = viewer;
+          target_kind = 2;
+        }
+      }
+    }
+  }
+  rt.texture_viewer_target_kind = target != nullptr ? target_kind : 0;
+  rt.texture_viewer_target_id = target != nullptr ? target->identifier : 0;
+
+  int width = 512, height = 512;
+  ntreeTexOutputResolution(reference_output, width, height);
+  const Scene *scene = CTX_data_scene(C);
+  const int cfra = scene != nullptr ? scene->r.cfra : 1;
+
+  uint64_t key = 0;
+  key = texture_viewer_mix(key, uint64_t(source_uid));
+  key = texture_viewer_mix(key, uint64_t(tex->use_nodes ? 1 : 0));
+  if (ntree != nullptr) {
+    key = texture_viewer_mix(key, ntreeTexTreeState(ntree));
+  }
+  key = texture_viewer_mix(key, uint64_t(cfra));
+  key = texture_viewer_mix(key, uint64_t(width));
+  key = texture_viewer_mix(key, uint64_t(height));
+  key = texture_viewer_mix(key, uint64_t(rt.texture_viewer_target_kind));
+  key = texture_viewer_mix(key, uint64_t(rt.texture_viewer_target_id));
+  key = texture_viewer_mix(key, uint64_t(tex->flag & TEX_PRV_ALPHA));
+
+  if (rt.texture_viewer_has_buffer && rt.texture_viewer_request_key == key &&
+      rt.texture_viewer_width == width && rt.texture_viewer_height == height &&
+      rt.texture_viewer_source_uid == source_uid)
+  {
+    rt.texture_viewer_dirty = false;
+    return;
+  }
+  if (rt.texture_viewer_pending_key == key) {
+    return;
+  }
+
+  if (!rt.texture_viewer_has_buffer) {
+    /* Avoid drawing an uninitialized 0x0 viewer buffer while the first background job runs. */
+    int placeholder_width = width;
+    int placeholder_height = height;
+    const int max_side = std::max(placeholder_width, placeholder_height);
+    if (max_side > 512) {
+      placeholder_width = std::max(1, (placeholder_width * 512) / max_side);
+      placeholder_height = std::max(1, (placeholder_height * 512) / max_side);
+    }
+    if (ImBuf *placeholder = IMB_allocImBuf(
+            uint(placeholder_width), uint(placeholder_height), ImBufFlags::FloatData))
+    {
+      placeholder->color_mode = ImColorMode::RGBA;
+      IMB_colormanagement_assign_float_colorspace(
+          placeholder,
+          IMB_colormanagement_role_colorspace_name_get(COLOR_ROLE_SCENE_LINEAR));
+      placeholder->flags |= ImBufFlags::AlphaPremul;
+      float *pixels = placeholder->float_data_for_write();
+      if (pixels != nullptr) {
+        const size_t count = size_t(placeholder_width) * size_t(placeholder_height);
+        for (size_t i = 0; i < count; i++) {
+          pixels[i * 4 + 0] = 0.0f;
+          pixels[i * 4 + 1] = 0.0f;
+          pixels[i * 4 + 2] = 0.0f;
+          pixels[i * 4 + 3] = 1.0f;
+        }
+      }
+      BKE_image_texture_viewer_set_ibuf(ima, placeholder, source_uid, 0);
+      IMB_freeImBuf(placeholder);
+    }
+  }
+
+  texture_viewer_schedule_job(C,
+                              ima,
+                              tex,
+                              source_uid,
+                              width,
+                              height,
+                              cfra,
+                              rt.texture_viewer_target_kind,
+                              rt.texture_viewer_target_id,
+                              key);
 }
 
 void ED_space_image_get_size(SpaceImage *sima, int *r_width, int *r_height)
@@ -475,7 +915,9 @@ void ED_space_image_scopes_update(const bContext *C,
   /* We also don't update scopes of render result during render. */
   if (G.is_rendering) {
     const Image *image = sima->image;
-    if (image != nullptr && ELEM(image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE)) {
+    if (image != nullptr &&
+        ELEM(image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER))
+    {
       return;
     }
   }
@@ -488,7 +930,8 @@ void ED_space_image_scopes_update(const bContext *C,
 
 bool ED_space_image_show_render(const SpaceImage *sima)
 {
-  return (sima->image && ELEM(sima->image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE));
+  return (sima->image &&
+          ELEM(sima->image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER));
 }
 
 bool ED_space_image_show_paint(const SpaceImage *sima)

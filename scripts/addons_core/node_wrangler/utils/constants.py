@@ -108,6 +108,7 @@ draw_color_sets = {
 def get_texture_node_types():
     return [
         "ShaderNodeTexBrick",
+        "ShaderNodeTexProcedural",
         "ShaderNodeTexChecker",
         "ShaderNodeTexEnvironment",
         "ShaderNodeTexGabor",

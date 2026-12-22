@@ -860,7 +860,7 @@ struct SpaceNode {
 
   /** Context, no need to save in file? well... pinning... */
   struct ID *id = nullptr, *from = nullptr;
-
+  struct Tex *selected_texture = nullptr;
   eSpaceNode_Flag flag = {};
 
   /** Direction for offsetting nodes on insertion. */

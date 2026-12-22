@@ -191,7 +191,7 @@ void BKE_image_save_options_update(ImageSaveOptions *opts, const Image *image)
   /* Auto update color space when changing save as render and file type. */
   if (opts->save_as_render) {
     if (!opts->prev_save_as_render) {
-      if (ELEM(image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE)) {
+      if (ELEM(image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER)) {
         BKE_image_format_init_for_write(&opts->im_format, opts->scene, nullptr);
       }
       else {

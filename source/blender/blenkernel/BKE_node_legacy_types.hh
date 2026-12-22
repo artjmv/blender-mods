@@ -143,6 +143,7 @@
 #define SH_NODE_LIGHT_ITER_INTERNAL_INPUT 724
 #define SH_NODE_LIGHT_ITER_INTERNAL_OUTPUT 725
 #define SH_NODE_BSDF_OPEN_PBR 726
+#define SH_NODE_TEX_PROCEDURAL 727
 
 /** \} */
 
@@ -300,10 +301,89 @@
 #define TEX_NODE_AT 423
 #define TEX_NODE_COMBINE_COLOR 424
 #define TEX_NODE_SEPARATE_COLOR 425
+#define TEX_NODE_COMBINE_XYZ 426
+#define TEX_NODE_SEPARATE_XYZ 427
+#define TEX_NODE_GAMMA 428
+#define TEX_NODE_BRIGHTCONTRAST 429
+#define TEX_NODE_CLAMP 430
+#define TEX_NODE_MAP_RANGE 431
+#define TEX_NODE_MAPPING 432
+#define TEX_NODE_CURVE_FLOAT 433
+#define TEX_NODE_CURVE_VECTOR 434
+#define TEX_NODE_VECTOR_ROTATE 435
+#define TEX_NODE_NORMAL_BLEND 437
+#define TEX_NODE_SHAPE 436
+#define TEX_NODE_POLYGON 438
+#define TEX_NODE_NORMAL_INTENSITY 439
+#define TEX_NODE_LEVELS 440
+#define TEX_NODE_PATTERN 442
+#define TEX_NODE_NORMAL_COMBINE 443
+#define TEX_NODE_HISTOGRAM_SCAN 444
+#define TEX_NODE_RANDOM_TRANSFORM 445
+#define TEX_NODE_HISTOGRAM_RANGE 446
+#define TEX_NODE_HEIGHT_BLEND 447
+/* Internal hidden node used to exercise the GPU multipass neighbor pipeline. */
+#define TEX_NODE_GPU_TEST 448
+/* Blur filter (COM01): symmetric pixel-radius kernel, Global pass on the GPU evaluator. */
+#define TEX_NODE_BLUR 449
+/* Bilateral Blur filter (COM02): edge-preserving guided blur, Global pass on the GPU evaluator. */
+#define TEX_NODE_BILATERAL_BLUR 450
+/* Dilate/Erode morphological filter (COM03): Step, Distance, Threshold and Feather modes. */
+#define TEX_NODE_DILATE_ERODE 451
+/* Filter (COM04): fixed 3x3 convolution kernels (Soften, Sharpen, edge filters, Shadow). */
+#define TEX_NODE_FILTER 452
+/* Warp (WRP01): height-gradient image deformation with a linkable intensity scale. */
+#define TEX_NODE_WARP 453
+/* 454 retired: grid sampling is part of Scatter. */
+/* Directional Warp (WRP02): fixed-direction deformation driven by a scalar displacement map. */
+#define TEX_NODE_DIRECTIONAL_WARP 455
+/* Scatter (GEN06): connected pattern distributed by a density and mask field over candidates. */
+#define TEX_NODE_SCATTER 457
+/* Multi Directional Warp (WRP03): several Directional Warp samples around a base angle combined
+ * channel-wise (Average, Maximum or Minimum). */
+#define TEX_NODE_MULTI_DIRECTIONAL_WARP 458
+/* Slope Blur (WRP04): iterative gradient-aligned blur of Color along the Slope field gradient
+ * combined channel-wise (Average, Maximum or Minimum). */
+#define TEX_NODE_SLOPE_BLUR 459
+/* Distance Transform (DST01): exact Euclidean distance to the closest mask pixel, reusable by
+ * the Bevel node (DST02). */
+#define TEX_NODE_DISTANCE_TRANSFORM 460
+/* Flood Fill (REG01): deterministic labels for connected foreground regions of a mask. */
+#define TEX_NODE_FLOOD_FILL 461
+/* Bevel (DST02): profiled Bevel of mask edges using exact Euclidean distance fields. */
+#define TEX_NODE_BEVEL 462
+/* Auto Levels (MSK04): global min/max normalization by luminance or per RGB channel. */
+#define TEX_NODE_AUTO_LEVELS 463
+/* Edge Detect (DST03): mask contours from the COM04 Sobel gradient, thresholded, with a
+ * pixel Width ramp from the DST01 exact Distance Transform and optional pre-smoothing. */
+#define TEX_NODE_EDGE_DETECT 464
+/* Flood Fill to Random Color (REG02): deterministic per-region color from the REG01 labels and
+ * a Seed, with Background preserved for pixels outside the mask. */
+#define TEX_NODE_FLOOD_FILL_RANDOM_COLOR 465
+#define TEX_NODE_FLOOD_FILL_GRADIENT 466
+/* Dirt (AGE02): accumulates dirt from ambient occlusion, cavities, toroidal value noise and an
+ * external mask, with Amount/Contrast/Scale sockets and a Tileable flag. */
+#define TEX_NODE_DIRT 467
+#define TEX_NODE_EDGE_WEAR 468
 
 /* 501-599 reserved. Use like this: TEX_NODE_PROC + TEX_CLOUDS, etc */
 #define TEX_NODE_PROC 500
 #define TEX_NODE_PROC_MAX 600
+
+/* Modern procedural texture nodes in the Texture Node Editor. They reuse the Shader Editor node
+ * storage and CPU multi-functions (601..609). */
+#define TEX_NODE_MODERN_NOISE 601
+#define TEX_NODE_MODERN_VORONOI 602
+#define TEX_NODE_MODERN_GABOR 603
+#define TEX_NODE_MODERN_WHITE_NOISE 604
+#define TEX_NODE_MODERN_WAVE 605
+#define TEX_NODE_MODERN_GRADIENT 606
+#define TEX_NODE_MODERN_MAGIC 607
+#define TEX_NODE_MODERN_BRICK 608
+#define TEX_NODE_MODERN_CHECKER 609
+#define TEX_NODE_MODERN_VECTORMATH 610
+#define TEX_NODE_MODERN_FIRST 601
+#define TEX_NODE_MODERN_MAX 611
 
 /** \} */
 

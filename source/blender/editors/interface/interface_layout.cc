@@ -3459,6 +3459,27 @@ bool Layout::image(const StringRef key, const FunctionRef<ImBuf *()> create_fn)
   return ibuf != nullptr;
 }
 
+void Layout::preview(const float aspect,
+                     std::function<void(const bContext *C, rcti *rect)> draw_fn)
+{
+  Block *block = this->block();
+  block_layout_set_current(block, this);
+  Button *but = uiDefBut(block,
+                         ButtonType::Extra,
+                         "",
+                         0,
+                         0,
+                         UI_UNIT_X * 10,
+                         1,
+                         nullptr,
+                         0.0f,
+                         0.0f,
+                         "");
+  but->preview_aspect = std::max(aspect, 0.01f);
+  this->root_->use_dynamic_height = true;
+  button_func_drawextra_set(block, std::move(draw_fn));
+}
+
 void Layout::link(const StringRef url, const StringRef name, int icon)
 {
   wmOperatorType *ot = WM_operatortype_find("WM_OT_url_open", false); /* print error next */
@@ -5866,6 +5887,16 @@ static void resolve_image_height(Button *button)
   button->rect.ymin = button->rect.ymax - std::max(height, 1.0f);
 }
 
+/** Keep the preview aspect ratio for the resolved button width. */
+static void resolve_preview_height(Button *button)
+{
+  if (button->preview_aspect <= 0.0f) {
+    return;
+  }
+  const float height = BLI_rctf_size_x(&button->rect) / button->preview_aspect;
+  button->rect.ymin = button->rect.ymax - std::max(height, 1.0f);
+}
+
 void Layout::resolve_dynamic_height()
 {
   if (this->items().is_empty()) {
@@ -5931,6 +5962,9 @@ void Layout::resolve_dynamic_height()
         }
         else if (sub_bitem->but->type == ButtonType::Image) {
           resolve_image_height(sub_bitem->but);
+        }
+        else if (sub_bitem->but->type == ButtonType::Extra) {
+          resolve_preview_height(sub_bitem->but);
         }
       }
       else {
@@ -6693,6 +6727,11 @@ Layout *uiItemsAlertBox(Block *block, const int size, const AlertIcon icon)
 }
 
 /** \} */
+
+void Layout::dynamic_height_enable()
+{
+  this->root_->use_dynamic_height = true;
+}
 
 LayoutRoot *Layout::root() const
 {

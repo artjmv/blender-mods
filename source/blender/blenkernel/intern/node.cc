@@ -1336,6 +1336,8 @@ static void node_blend_write_storage(BlendWriter *writer, bNodeTree *ntree, bNod
            CMP_NODE_CURVE_RGB,
            CMP_NODE_HUECORRECT,
            TEX_NODE_CURVE_RGB,
+           TEX_NODE_CURVE_FLOAT,
+           TEX_NODE_CURVE_VECTOR,
            TEX_NODE_CURVE_TIME))
   {
     BKE_curvemapping_curves_blend_write(writer, static_cast<const CurveMapping *>(node->storage));
@@ -2031,6 +2033,8 @@ static void node_blend_read_data_storage(BlendDataReader *reader, bNodeTree *ntr
     case CMP_NODE_CURVE_RGB:
     case CMP_NODE_HUECORRECT:
     case TEX_NODE_CURVE_RGB:
+    case TEX_NODE_CURVE_FLOAT:
+    case TEX_NODE_CURVE_VECTOR:
     case TEX_NODE_CURVE_TIME: {
       BKE_curvemapping_blend_read(reader, static_cast<CurveMapping *>(node->storage));
       break;
@@ -2066,7 +2070,9 @@ static void node_blend_read_data_storage(BlendDataReader *reader, bNodeTree *ntr
     }
     case TEX_NODE_IMAGE: {
       ImageUser *iuser = static_cast<ImageUser *>(node->storage);
-      iuser->scene = nullptr;
+      if (iuser != nullptr) {
+        iuser->scene = nullptr;
+      }
       break;
     }
     default:
@@ -6195,6 +6201,7 @@ void node_system_init()
 
 void node_system_exit()
 {
+  tex_gpu_shutdown();
   get_node_type_alias_map().clear();
 
   const Vector<bNodeType *> node_types = get_node_type_map().extract_vector();

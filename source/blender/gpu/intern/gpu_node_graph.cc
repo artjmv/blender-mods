@@ -990,6 +990,57 @@ bool GPU_link(GPUMaterial *mat, const char *name, ...)
   return true;
 }
 
+void GPU_material_add_generated_glsl(GPUMaterial *mat, const char *source)
+{
+  if (mat == nullptr || source == nullptr || source[0] == '\0') {
+    return;
+  }
+  GPUNodeGraph *graph = gpu_material_node_graph(mat);
+  for (const std::string &existing : graph->generated_glsl) {
+    if (existing == source) {
+      return;
+    }
+  }
+  graph->generated_glsl.emplace_back(source);
+}
+
+void GPU_material_add_generated_dependency(GPUMaterial *mat, const char *dependency)
+{
+  if (mat == nullptr || dependency == nullptr || dependency[0] == '\0') {
+    return;
+  }
+  GPUNodeGraph *graph = gpu_material_node_graph(mat);
+  for (const std::string &existing : graph->generated_dependencies) {
+    if (existing == dependency) {
+      return;
+    }
+  }
+  graph->generated_dependencies.emplace_back(dependency);
+}
+
+GPUNodeLink *GPU_link_generated(GPUMaterial *mat,
+                                const char *name,
+                                const int input_count,
+                                const GPUType *input_types,
+                                GPUNodeLink *const *input_links,
+                                const GPUType output_type)
+{
+  GPUNodeGraph *graph = gpu_material_node_graph(mat);
+  GPUNode *node = gpu_node_create(name);
+  node->is_generated = true;
+  graph->generated_node_names.emplace_back(name);
+  node->name = graph->generated_node_names.back().c_str();
+  for (int i = 0; i < input_count; i++) {
+    if (input_links[i] != nullptr) {
+      gpu_node_input_link(node, input_links[i], input_types[i]);
+    }
+  }
+  GPUNodeLink *out_link = nullptr;
+  gpu_node_output(node, output_type, &out_link);
+  BLI_addtail(&graph->nodes, node);
+  return out_link;
+}
+
 static bool gpu_stack_link_v(GPUMaterial *material,
                              const bNode *bnode,
                              const char *name,

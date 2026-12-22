@@ -15,6 +15,8 @@
 
 #include "BKE_node.hh"
 
+#include "node_texture_preview.hh"
+
 #include "UI_interface.hh"
 #include "UI_interface_layout.hh"
 #include "UI_view2d.hh"
@@ -22,6 +24,7 @@
 namespace blender {
 
 struct ARegion;
+struct ImBuf;
 struct NodeInsertOfsData;
 struct View2D;
 struct bContext;
@@ -301,6 +304,9 @@ struct SpaceNode_Runtime {
    */
   Map<ComputeContextHash, std::unique_ptr<space_node::NestedTreePreviews>>
       tree_previews_per_context;
+
+  /** Inline Texture Viewer previews for the displayed texture tree. */
+  std::unique_ptr<space_node::TextureViewerPreviews> texture_viewer_previews;
 
   /**
    * Temporary data for node add menu in order to provide longer-term storage for context pointers.
@@ -671,6 +677,12 @@ MenuType swap_root_catalogs_menu_type();
 /* `node_sync_sockets.cc` */
 
 void NODE_OT_sockets_sync(wmOperatorType *ot);
+void NODE_OT_texture_image_bake(wmOperatorType *ot);
+
+/* `node_draw.cc` */
+void node_draw_texture_viewer_preview(const bContext &C,
+                                      const ImBuf *preview,
+                                      const rcti &rect);
 
 /* node_socket_tooltip.cc */
 

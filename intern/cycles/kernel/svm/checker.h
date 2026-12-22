@@ -6,17 +6,33 @@
 
 #include "kernel/svm/node_types.h"
 #include "kernel/svm/util.h"
+#include "kernel/svm/modern_periodic.h"
 
 CCL_NAMESPACE_BEGIN
 
 /* Checker */
 
-ccl_device float svm_checker(float3 p)
+ccl_device float svm_checker(const float3 co, const float scale, const int tile_axes)
 {
-  /* avoid precision issues on unit coordinates */
-  p.x = (p.x + 0.000001f) * 0.999999f;
-  p.y = (p.y + 0.000001f) * 0.999999f;
-  p.z = (p.z + 0.000001f) * 0.999999f;
+  float3 p;
+  if (tile_axes != 0 && scale != 0.0f) {
+    float snapped = fmaxf(1.0f, floorf(fabsf(scale) + 0.5f));
+    if (scale < 0.0f) {
+      snapped = -snapped;
+    }
+    p.x = ((tile_axes & 1) != 0) ? snapped * ccl_tile_wrap_period(co.x) + 0.000001f :
+                                   (co.x * scale + 0.000001f) * 0.999999f;
+    p.y = ((tile_axes & 2) != 0) ? snapped * ccl_tile_wrap_period(co.y) + 0.000001f :
+                                   (co.y * scale + 0.000001f) * 0.999999f;
+    p.z = ((tile_axes & 4) != 0) ? snapped * ccl_tile_wrap_period(co.z) + 0.000001f :
+                                   (co.z * scale + 0.000001f) * 0.999999f;
+  }
+  else {
+    /* avoid precision issues on unit coordinates */
+    p.x = (co.x * scale + 0.000001f) * 0.999999f;
+    p.y = (co.y * scale + 0.000001f) * 0.999999f;
+    p.z = (co.z * scale + 0.000001f) * 0.999999f;
+  }
 
   const int xi = abs(float_to_int(floorf(p.x)));
   const int yi = abs(float_to_int(floorf(p.y)));
@@ -33,7 +49,7 @@ ccl_device_noinline void svm_node_tex_checker(
   const float3 color2 = stack_load(stack, node.color2);
   const float scale = stack_load(stack, node.scale);
 
-  const float f = svm_checker(co * scale);
+  const float f = svm_checker(co, scale, node.tile_axes & 7);
 
   if (stack_valid(node.color_offset)) {
     stack_store_float3(stack, node.color_offset, (f == 1.0f) ? color1 : color2);

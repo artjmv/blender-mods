@@ -5,8 +5,11 @@
 #pragma once
 
 #include "gpu_shader_common_hash.bsl.hh"
+#include "gpu_shader_material_tileable.bsl.hh"
 
-float2 calc_brick_texture(float3 p,
+float2 calc_brick_texture(float3 co,
+                          float scale,
+                          int tile_axes,
                           float mortar_size,
                           float mortar_smooth,
                           float bias,
@@ -17,25 +20,80 @@ float2 calc_brick_texture(float3 p,
                           float squash_amount,
                           int squash_frequency)
 {
-  int bricknum, rownum;
-  float offset = 0.0f;
-  float x, y;
+  bool tx = (tile_axes & 1) != 0;
+  bool ty = (tile_axes & 2) != 0;
+  float3 p = co * scale;
+  float3 q = co;
 
-  rownum = int(floor(p.y / row_height));
+  float bw_base = brick_width;
+  float bw_squash = brick_width * squash_amount;
+  float rh = row_height;
+  int nx_base = 0;
+  int nx_squash = 0;
+  int ny = 0;
+  bool periodic = false;
 
-  if (offset_frequency != 0 && squash_frequency != 0) {
-    brick_width *= (rownum % squash_frequency != 0) ? 1.0f : squash_amount;           /* squash */
-    offset = (rownum % offset_frequency != 0) ? 0.0f : (brick_width * offset_amount); /* offset */
+  if ((tx || ty) && scale != 0.0f && brick_width > 0.0f && row_height > 0.0f) {
+    periodic = true;
+    float period_abs = 2.0f * abs(scale);
+    if (tx) {
+      q.x = bl_tile_wrap_period(q.x);
+      p.x = q.x * scale;
+      nx_base = max(1, int(floor(period_abs / brick_width + 0.5f)));
+      bw_base = period_abs / float(nx_base);
+      if (squash_amount > 0.0f) {
+        nx_squash = max(1, int(floor(period_abs / (bw_base * squash_amount) + 0.5f)));
+        bw_squash = period_abs / float(nx_squash);
+      }
+      else {
+        nx_squash = nx_base;
+        bw_squash = bw_base;
+      }
+    }
+    if (ty) {
+      q.y = bl_tile_wrap_period(q.y);
+      p.y = q.y * scale;
+      ny = max(1, int(floor(period_abs / row_height + 0.5f)));
+      rh = period_abs / float(ny);
+    }
   }
 
-  bricknum = int(floor((p.x + offset) / brick_width));
+  int rownum = int(floor(p.y / rh));
+  int rownum_key = rownum;
+  if (periodic && ty && ny > 0) {
+    rownum_key = bl_tile_wrap_index(rownum, ny);
+  }
 
-  x = (p.x + offset) - brick_width * bricknum;
-  y = p.y - row_height * rownum;
+  float row_width = bw_base;
+  float offset = 0.0f;
+  bool squashed_row = false;
+  if (offset_frequency != 0 && squash_frequency != 0) {
+    squashed_row = (rownum_key % squash_frequency) == 0;
+    if (squashed_row) {
+      row_width = (periodic && tx) ? bw_squash : bw_base * squash_amount;
+    }
+    offset = (rownum_key % offset_frequency != 0) ? 0.0f : (row_width * offset_amount);
+  }
+  if (!(row_width > 1.0e-20f)) {
+    row_width = 1.0e-20f;
+  }
 
-  float tint = clamp((integer_noise((rownum << 16) + (bricknum & 0xFFFF)) + bias), 0.0f, 1.0f);
+  int bricknum = int(floor((p.x + offset) / row_width));
+  int bricknum_key = bricknum;
+  if (periodic && tx) {
+    int bricks = squashed_row ? nx_squash : nx_base;
+    if (bricks > 0) {
+      bricknum_key = bl_tile_wrap_index(bricknum, bricks);
+    }
+  }
 
-  float min_dist = min(min(x, y), min(brick_width - x, row_height - y));
+  float x = (p.x + offset) - row_width * bricknum;
+  float y = p.y - rh * rownum;
+
+  uint hash_key = (uint(rownum_key) << 16u) + (uint(bricknum_key) & 0xFFFFu);
+  float tint = clamp((integer_noise(int(hash_key)) + bias), 0.0f, 1.0f);
+
+  float min_dist = min(min(x, y), min(row_width - x, rh - y));
   if (min_dist >= mortar_size) {
     return float2(tint, 0.0f);
   }
@@ -61,10 +119,13 @@ void node_tex_brick(float3 co,
                     float offset_frequency,
                     float squash_amount,
                     float squash_frequency,
+                    float tile_axes,
                     float4 &color,
                     float &fac)
 {
-  float2 f2 = calc_brick_texture(co * scale,
+  float2 f2 = calc_brick_texture(co,
+                                 scale,
+                                 int(tile_axes),
                                  mortar_size,
                                  mortar_smooth,
                                  bias,

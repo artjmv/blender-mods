@@ -94,6 +94,7 @@ void register_node_type_sh_squeeze();
 void register_node_type_sh_subsurface_scattering();
 void register_node_type_sh_tangent();
 void register_node_type_sh_tex_brick();
+void register_node_type_sh_tex_procedural();
 void register_node_type_sh_tex_checker();
 void register_node_type_sh_tex_coord();
 void register_node_type_sh_tex_environment();

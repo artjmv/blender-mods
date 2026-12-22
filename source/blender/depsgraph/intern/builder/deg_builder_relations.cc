@@ -3389,8 +3389,8 @@ void DepsgraphRelationBuilder::build_texture(Tex *texture)
   build_animdata(&texture->id);
   build_parameters(&texture->id);
 
-  /* texture's nodetree */
-  if (texture->nodetree) {
+  /* texture's nodetree is only part of evaluation for Texture Nodes */
+  if (texture->type == TEX_NODES && texture->nodetree) {
     build_nodetree(texture->nodetree);
     OperationKey ntree_key(
         &texture->nodetree->id, NodeType::NTREE_OUTPUT, OperationCode::NTREE_OUTPUT);

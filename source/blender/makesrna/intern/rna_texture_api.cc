@@ -24,6 +24,8 @@
 #  include "RE_pipeline.h"
 #  include "RE_texture.h"
 
+#  include "NOD_texture.h"
+
 namespace blender {
 
 static void texture_evaluate(Tex *tex, const float value[3], float r_color[4])
@@ -35,6 +37,11 @@ static void texture_evaluate(Tex *tex, const float value[3], float r_color[4])
 
   copy_v3_v3(r_color, texres.trgba);
   r_color[3] = texres.tin;
+}
+
+static void texture_eval_cache_clear(Tex * /*tex*/)
+{
+  tex_gpu_cache_clear();
 }
 
 }  // namespace blender
@@ -81,6 +88,12 @@ void RNA_api_texture(StructRNA *srna)
       1e4);
   RNA_def_parameter_flags(parm, PROP_THICK_WRAP, ParameterFlag(0));
   RNA_def_function_output(func, parm);
+
+  func = RNA_def_function(srna, "eval_cache_clear", "texture_eval_cache_clear");
+  RNA_def_function_ui_description(
+      func,
+      "Drop the cached GPU shaders, cached evaluation results and pooled textures so the next "
+      "evaluation runs cold");
 }
 
 }  // namespace blender

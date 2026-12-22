@@ -1724,7 +1724,7 @@ void BKE_image_packfile_ensure(
     BKE_reportf(reports, RPT_ERROR, "Cannot pack linked image '%s'", image->id.name + 2);
     return;
   }
-  if (ELEM(image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE)) {
+  if (ELEM(image->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER)) {
     BKE_report(reports, RPT_ERROR, "Cannot pack render result or viewer node images");
     return;
   }
@@ -2878,6 +2878,37 @@ Image *BKE_image_ensure_viewer(Main *bmain, int type, const char *name)
   return ima;
 }
 
+Image *BKE_image_ensure_texture_viewer(Main *bmain)
+{
+  return BKE_image_ensure_viewer(bmain, IMA_TYPE_TEXTURE_VIEWER, "Texture Viewer Node");
+}
+
+void BKE_image_texture_viewer_set_ibuf(Image *ima,
+                                       ImBuf *ibuf,
+                                       const int source_session_uid,
+                                       const uint64_t request_key)
+{
+  if (ima == nullptr || ima->type != IMA_TYPE_TEXTURE_VIEWER || ibuf == nullptr) {
+    return;
+  }
+  std::scoped_lock lock(ima->runtime->cache_mutex);
+  imagecache_put(ima, ImageCacheKey{}, ibuf);
+  ima->runtime->texture_viewer_source_uid = source_session_uid;
+  ima->runtime->texture_viewer_width = ibuf->x;
+  ima->runtime->texture_viewer_height = ibuf->y;
+  ima->runtime->texture_viewer_request_key = request_key;
+  ima->runtime->texture_viewer_dirty = false;
+  ima->runtime->texture_viewer_has_buffer = true;
+}
+
+void BKE_image_texture_viewer_tag_dirty(Image *ima)
+{
+  if (ima == nullptr || ima->type != IMA_TYPE_TEXTURE_VIEWER) {
+    return;
+  }
+  ima->runtime->texture_viewer_dirty = true;
+}
+
 static void image_viewer_create_views(const RenderData *rd, Image *ima)
 {
   if ((rd->scemode & R_MULTIVIEW) == 0) {
@@ -2985,7 +3016,9 @@ static void image_walk_ntree_all_users(
         if (node->id && node->type_legacy == TEX_NODE_IMAGE) {
           Image *ima = id_cast<Image *>(node->id);
           ImageUser *iuser = static_cast<ImageUser *>(node->storage);
-          callback(ima, id, iuser, customdata);
+          if (iuser != nullptr) {
+            callback(ima, id, iuser, customdata);
+          }
         }
       }
       break;
@@ -3072,7 +3105,7 @@ static void image_walk_id_all_users(
       if (tex->type == TEX_IMAGE && tex->ima) {
         callback(tex->ima, &tex->id, &tex->iuser, customdata);
       }
-      if (tex->nodetree && tex->use_nodes && !skip_nested_nodes) {
+      if (tex->type == TEX_NODES && tex->nodetree && !skip_nested_nodes) {
         image_walk_ntree_all_users(tex->nodetree, &tex->id, customdata, callback);
       }
       break;
@@ -4955,6 +4988,20 @@ static ImBuf *image_acquire_ibuf(Image *ima,
             /* Composite Viewer, all handled in compositor */
             /* fake ibuf, will be filled in compositor */
             ibuf = IMB_allocImBuf(256, 256, ImBufFlags::ByteData | ImBufFlags::FloatData);
+            imagecache_put(ima, key, ibuf);
+          }
+        }
+      }
+      else if (ima->type == IMA_TYPE_TEXTURE_VIEWER) {
+        if (r_lock) {
+          /* unlock in BKE_image_release_ibuf */
+          BLI_thread_lock(LOCK_VIEWER);
+          *r_lock = ima;
+
+          ibuf = imagecache_get(ima, key, nullptr);
+          if (!ibuf) {
+            /* Filled in by the Image Editor from the Texture Node Editor output. */
+            ibuf = IMB_allocImBuf(0, 0, ImBufFlags::ByteData | ImBufFlags::FloatData);
             imagecache_put(ima, key, ibuf);
           }
         }

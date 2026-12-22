@@ -23,7 +23,9 @@
 
 #define INITIALIZE_VORONOIPARAMS(FEATURE) \
   params.feature = FEATURE; \
-  params.metric = int(metric); \
+  params.metric = int(metric) & 3; \
+  params.tile_axes = int(metric) >> 2; \
+  params.cell_period = 0; \
   params.scale = scale; \
   params.detail = clamp(detail, 0.0f, 15.0f); \
   params.roughness = clamp(roughness, 0.0f, 1.0f); \
@@ -181,7 +183,8 @@ void node_tex_voronoi_n_sphere_radius_1d(float3 /*coord*/,
 
   w *= scale;
 
-  outRadius = voronoi_n_sphere_radius(params, w);
+  float4 radius_ratio = voronoi_octave_ratio(params, 1.0f);
+  outRadius = voronoi_n_sphere_radius(params, voronoi_rescale(w, radius_ratio));
 }
 
 /* **** 2D Voronoi **** */
@@ -335,7 +338,8 @@ void node_tex_voronoi_n_sphere_radius_2d(float3 coord,
 
   coord *= scale;
 
-  outRadius = voronoi_n_sphere_radius(params, coord.xy);
+  float4 radius_ratio = voronoi_octave_ratio(params, 1.0f);
+  outRadius = voronoi_n_sphere_radius(params, voronoi_rescale(coord.xy, radius_ratio));
 }
 
 /* **** 3D Voronoi **** */
@@ -489,7 +493,8 @@ void node_tex_voronoi_n_sphere_radius_3d(float3 coord,
 
   coord *= scale;
 
-  outRadius = voronoi_n_sphere_radius(params, coord);
+  float4 radius_ratio = voronoi_octave_ratio(params, 1.0f);
+  outRadius = voronoi_n_sphere_radius(params, voronoi_rescale(coord, radius_ratio));
 }
 
 /* **** 4D Voronoi **** */
@@ -651,5 +656,6 @@ void node_tex_voronoi_n_sphere_radius_4d(float3 coord,
   w *= scale;
   coord *= scale;
 
-  outRadius = voronoi_n_sphere_radius(params, float4(coord, w));
+  float4 radius_ratio = voronoi_octave_ratio(params, 1.0f);
+  outRadius = voronoi_n_sphere_radius(params, voronoi_rescale(float4(coord, w), radius_ratio));
 }

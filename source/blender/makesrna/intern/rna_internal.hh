@@ -328,6 +328,11 @@ int rna_ID_owner_editable_if_in_bmain(const PointerRNA *ptr, const char **r_info
 PropertyRNA *rna_def_asset_library_ui_reference_common(StructRNA *srna,
                                                        const char *get,
                                                        const char *set);
+int rna_texture_output_get(PointerRNA *ptr);
+int rna_consumer_output_get(PointerRNA *ptr);
+void rna_consumer_output_set(PointerRNA *ptr, int value);
+const EnumPropertyItem *rna_consumer_outputs(bContext *, PointerRNA *, PropertyRNA *, bool *);
+const EnumPropertyItem *rna_texture_outputs(bContext *, PointerRNA *, PropertyRNA *, bool *);
 const EnumPropertyItem *rna_asset_library_ui_reference_itemf(bContext *C,
                                                              PointerRNA *ptr,
                                                              PropertyRNA *prop,
@@ -695,6 +700,24 @@ StructDefRNA *rna_find_struct_def(StructRNA *srna);
 FunctionDefRNA *rna_find_function_def(FunctionRNA *func);
 PropertyDefRNA *rna_find_parameter_def(PropertyRNA *parm);
 PropertyDefRNA *rna_find_struct_property_def(StructRNA *srna, PropertyRNA *prop);
+#endif
+
+#ifndef RNA_RUNTIME
+/* Shared Shader/Texture node RNA property definitions. */
+void def_sh_tex_brick(BlenderRNA *brna, StructRNA *srna);
+void def_vector_math(BlenderRNA *brna, StructRNA *srna);
+void def_clamp(BlenderRNA *brna, StructRNA *srna);
+void def_map_range(BlenderRNA *brna, StructRNA *srna);
+void def_sh_mapping(BlenderRNA *brna, StructRNA *srna);
+void def_sh_vector_rotate(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex_checker(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex_gabor(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex_gradient(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex_magic(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex_noise(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex_voronoi(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex_wave(BlenderRNA *brna, StructRNA *srna);
+void def_sh_tex_white_noise(BlenderRNA *brna, StructRNA *srna);
 #endif
 
 /* Pointer Handling */

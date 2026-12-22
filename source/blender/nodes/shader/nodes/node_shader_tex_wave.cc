@@ -9,10 +9,14 @@
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
+#include "DNA_texture_types.h"
+
 #include "BKE_texture.h"
 
 #include "BLI_math_vector_c.hh"
+#include "BLI_math_base.hh"
 #include "BLI_noise.hh"
+#include "BLI_noise_periodic.hh"
 
 #include "NOD_multi_function.hh"
 
@@ -113,6 +117,7 @@ static int node_shader_gpu_tex_wave(GPUMaterial *mat,
   float rings_direction = tex->rings_direction;
   float wave_profile = tex->wave_profile;
 
+  float tile_axes = 0.0f;
   return GPU_stack_link(mat,
                         node,
                         "node_tex_wave",
@@ -121,7 +126,8 @@ static int node_shader_gpu_tex_wave(GPUMaterial *mat,
                         GPU_constant(&wave_type),
                         GPU_constant(&bands_direction),
                         GPU_constant(&rings_direction),
-                        GPU_constant(&wave_profile));
+                        GPU_constant(&wave_profile),
+                        GPU_constant(&tile_axes));
 }
 
 class WaveFunction : public mf::MultiFunction {
@@ -130,13 +136,19 @@ class WaveFunction : public mf::MultiFunction {
   int bands_direction_;
   int rings_direction_;
   int wave_profile_;
+  int tile_axes_;
 
  public:
-  WaveFunction(int wave_type, int bands_direction, int rings_direction, int wave_profile)
+  WaveFunction(int wave_type,
+               int bands_direction,
+               int rings_direction,
+               int wave_profile,
+               int tile_axes)
       : wave_type_(wave_type),
         bands_direction_(bands_direction),
         rings_direction_(rings_direction),
-        wave_profile_(wave_profile)
+        wave_profile_(wave_profile),
+        tile_axes_(tile_axes)
   {
     static const mf::Signature signature = []() {
       mf::Signature signature;
@@ -170,57 +182,139 @@ class WaveFunction : public mf::MultiFunction {
     MutableSpan<float> r_fac = params.uninitialized_single_output<float>(8, "Fac");
 
     mask.foreach_index([&](const int64_t i) {
-      float3 p = vector[i] * scale[i];
-      /* Prevent precision issues on unit coordinates. */
-      p = (p + 0.000001f) * 0.999999f;
+      const float s = scale[i];
+      const float3 co = vector[i];
+      const bool tx = (tile_axes_ & 1) != 0;
+      const bool ty = (tile_axes_ & 2) != 0;
+      const bool tz = (tile_axes_ & 4) != 0;
+
+      float3 wco = co;
+      if (tx) {
+        wco.x = noise::periodic::wrap_period(wco.x);
+      }
+      if (ty) {
+        wco.y = noise::periodic::wrap_period(wco.y);
+      }
+      if (tz) {
+        wco.z = noise::periodic::wrap_period(wco.z);
+      }
+
+      auto axis_coeff = [&](const float coeff, const bool tiled) {
+        return tiled ? noise::periodic::wave_coeff(coeff, true) : coeff;
+      };
 
       float n = 0.0f;
       float val = 0.0f;
 
-      switch (wave_type_) {
-        case SHD_WAVE_BANDS:
+      if (tile_axes_ == 0) {
+        float3 p = co * s;
+        /* Prevent precision issues on unit coordinates. */
+        p = (p + 0.000001f) * 0.999999f;
+        switch (wave_type_) {
+          case SHD_WAVE_BANDS:
+            switch (bands_direction_) {
+              case SHD_WAVE_BANDS_DIRECTION_X:
+                n = p.x * 20.0f;
+                break;
+              case SHD_WAVE_BANDS_DIRECTION_Y:
+                n = p.y * 20.0f;
+                break;
+              case SHD_WAVE_BANDS_DIRECTION_Z:
+                n = p.z * 20.0f;
+                break;
+              case SHD_WAVE_BANDS_DIRECTION_DIAGONAL:
+                n = (p.x + p.y + p.z) * 10.0f;
+                break;
+            }
+            break;
+          case SHD_WAVE_RINGS: {
+            float3 rp = p;
+            switch (rings_direction_) {
+              case SHD_WAVE_RINGS_DIRECTION_X:
+                rp *= float3(0.0f, 1.0f, 1.0f);
+                break;
+              case SHD_WAVE_RINGS_DIRECTION_Y:
+                rp *= float3(1.0f, 0.0f, 1.0f);
+                break;
+              case SHD_WAVE_RINGS_DIRECTION_Z:
+                rp *= float3(1.0f, 1.0f, 0.0f);
+                break;
+              case SHD_WAVE_RINGS_DIRECTION_SPHERICAL:
+                /* Ignore. */
+                break;
+            }
+            n = len_v3(rp) * 20.0f;
+            break;
+          }
+        }
+        n += phase[i];
+        if (distortion[i] != 0.0f) {
+          n += distortion[i] *
+               (noise::perlin_fbm<float3>(p * dscale[i], detail[i], droughness[i], 2.0f, true) *
+                    2.0f -
+                1.0f);
+        }
+      }
+      else {
+        if (wave_type_ == SHD_WAVE_BANDS) {
           switch (bands_direction_) {
             case SHD_WAVE_BANDS_DIRECTION_X:
-              n = p.x * 20.0f;
+              n = axis_coeff(20.0f * s, tx) * wco.x;
               break;
             case SHD_WAVE_BANDS_DIRECTION_Y:
-              n = p.y * 20.0f;
+              n = axis_coeff(20.0f * s, ty) * wco.y;
               break;
             case SHD_WAVE_BANDS_DIRECTION_Z:
-              n = p.z * 20.0f;
+              n = axis_coeff(20.0f * s, tz) * wco.z;
               break;
             case SHD_WAVE_BANDS_DIRECTION_DIAGONAL:
-              n = (p.x + p.y + p.z) * 10.0f;
+              n = axis_coeff(10.0f * s, tx) * wco.x + axis_coeff(10.0f * s, ty) * wco.y +
+                  axis_coeff(10.0f * s, tz) * wco.z;
               break;
           }
-          break;
-        case SHD_WAVE_RINGS:
-          float3 rp = p;
-          switch (rings_direction_) {
-            case SHD_WAVE_RINGS_DIRECTION_X:
-              rp *= float3(0.0f, 1.0f, 1.0f);
-              break;
-            case SHD_WAVE_RINGS_DIRECTION_Y:
-              rp *= float3(1.0f, 0.0f, 1.0f);
-              break;
-            case SHD_WAVE_RINGS_DIRECTION_Z:
-              rp *= float3(1.0f, 1.0f, 0.0f);
-              break;
-            case SHD_WAVE_RINGS_DIRECTION_SPHERICAL:
-              /* Ignore. */
-              break;
+        }
+        else {
+          bool use_x = rings_direction_ != SHD_WAVE_RINGS_DIRECTION_X;
+          bool use_y = rings_direction_ != SHD_WAVE_RINGS_DIRECTION_Y;
+          bool use_z = rings_direction_ != SHD_WAVE_RINGS_DIRECTION_Z;
+          if (rings_direction_ == SHD_WAVE_RINGS_DIRECTION_SPHERICAL) {
+            use_x = use_y = use_z = true;
           }
-          n = len_v3(rp) * 20.0f;
-          break;
-      }
+          const float s2 = s * s;
+          float sq = 0.0f;
+          if (use_x) {
+            sq += tx ? s2 * noise::periodic::ring_sq(wco.x, true) : (s * co.x) * (s * co.x);
+          }
+          if (use_y) {
+            sq += ty ? s2 * noise::periodic::ring_sq(wco.y, true) : (s * co.y) * (s * co.y);
+          }
+          if (use_z) {
+            sq += tz ? s2 * noise::periodic::ring_sq(wco.z, true) : (s * co.z) * (s * co.z);
+          }
+          n = sqrtf(sq) * 20.0f;
+        }
 
-      n += phase[i];
+        n += phase[i];
 
-      if (distortion[i] != 0.0f) {
-        n += distortion[i] *
-             (noise::perlin_fbm<float3>(p * dscale[i], detail[i], droughness[i], 2.0f, true) *
-                  2.0f -
-              1.0f);
+        if (distortion[i] != 0.0f) {
+          const float ds = s * dscale[i];
+          const float detail_c = math::clamp(detail[i], 0.0f, 15.0f);
+          const float fbm = noise::tile_noise(float4(wco.x, wco.y, wco.z, 0.0f),
+                                              3,
+                                              tile_axes_,
+                                              ds,
+                                              1,
+                                              detail_c,
+                                              droughness[i],
+                                              2.0f,
+                                              0.0f,
+                                              1.0f,
+                                              0.0f,
+                                              true,
+                                              false)
+                                .x;
+          n += distortion[i] * (fbm * 2.0f - 1.0f);
+        }
       }
 
       switch (wave_profile_) {
@@ -254,6 +348,7 @@ class WaveFunction : public mf::MultiFunction {
     hash.add(bands_direction_);
     hash.add(rings_direction_);
     hash.add(wave_profile_);
+    hash.add(tile_axes_);
   }
 };
 
@@ -261,8 +356,10 @@ static void sh_node_wave_tex_build_multi_function(NodeMultiFunctionBuilder &buil
 {
   const bNode &node = builder.node();
   NodeTexWave *tex = static_cast<NodeTexWave *>(node.storage);
+  const int flags = tex->base.tile_flags;
+  const int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & 7) : 0;
   builder.construct_and_set_matching_fn<WaveFunction>(
-      tex->wave_type, tex->bands_direction, tex->rings_direction, tex->wave_profile);
+      tex->wave_type, tex->bands_direction, tex->rings_direction, tex->wave_profile, axes);
 }
 
 NODE_SHADER_MATERIALX_BEGIN

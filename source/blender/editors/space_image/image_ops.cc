@@ -2011,6 +2011,19 @@ static ImageSaveData *image_save_as_init(bContext *C, wmOperator *op)
     return nullptr;
   }
 
+  if (RNA_boolean_get(op->ptr, "texture_raw_png")) {
+    ImageSaveOptions &opts = isd->opts;
+    BKE_image_format_set(&opts.im_format, nullptr, R_IMF_IMTYPE_PNG);
+    opts.im_format.depth = R_IMF_CHAN_DEPTH_16;
+    opts.im_format.color_mode = ImColorMode::RGBA;
+    const char *data_space = IMB_colormanagement_role_colorspace_name_get(COLOR_ROLE_DATA);
+    IMB_colormanagement_colorspace_settings_set(&opts.im_format.linear_colorspace_settings,
+                                               data_space);
+    opts.orig_imtype = opts.prev_imtype = opts.im_format.imtype;
+    STRNCPY(opts.orig_colorspace, data_space);
+    BKE_image_path_ext_from_imformat_ensure(opts.filepath, &opts.im_format);
+  }
+
   isd->opts.do_newpath = true;
 
   if (!RNA_struct_property_is_set(op->ptr, "filepath")) {
@@ -2222,6 +2235,9 @@ void IMAGE_OT_save_as(wmOperatorType *ot)
                          "Copy",
                          "Create a new image file without modifying the current image in Blender");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+
+  prop = RNA_def_boolean(ot->srna, "texture_raw_png", false, "Raw Texture PNG", "");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
 
   image_operator_prop_allow_tokens(ot);
   WM_operator_properties_filesel(ot,
@@ -2453,7 +2469,7 @@ void IMAGE_OT_save_sequence(wmOperatorType *ot)
 
 static bool image_should_be_saved_when_modified(Image *ima)
 {
-  return !ELEM(ima->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE);
+  return !ELEM(ima->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER);
 }
 
 static bool image_should_be_saved(Image *ima, bool *r_is_format_writable)
@@ -3497,7 +3513,7 @@ static bool image_pack_test(Image *ima, const char **r_error_message)
     return false;
   }
 
-  if (ELEM(ima->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE)) {
+  if (ELEM(ima->type, IMA_TYPE_R_RESULT, IMA_TYPE_COMPOSITE, IMA_TYPE_TEXTURE_VIEWER)) {
     *r_error_message = N_("Render Result and Viewer Nodes cannot be packed");
     return false;
   }

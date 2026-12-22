@@ -488,6 +488,7 @@ set(SRC
   BKE_node.hh
   BKE_node_enum.hh
   BKE_node_legacy_types.hh
+  BKE_texture_transform.hh
   BKE_node_runtime.hh
   BKE_node_socket_value.hh
   BKE_node_socket_value_fwd.hh

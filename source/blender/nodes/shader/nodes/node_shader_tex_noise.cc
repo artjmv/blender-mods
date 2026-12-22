@@ -6,6 +6,7 @@
  * \ingroup shdnodes
  */
 
+#include "DNA_texture_types.h"
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
@@ -182,13 +183,14 @@ static int node_shader_gpu_tex_noise(GPUMaterial *mat,
 
 class NoiseFunction : public mf::MultiFunction {
  private:
+  int tile_axes_;
   int dimensions_;
   int type_;
   bool normalize_;
 
  public:
-  NoiseFunction(int dimensions, int type, bool normalize)
-      : dimensions_(dimensions), type_(type), normalize_(normalize)
+  NoiseFunction(int tile_axes, int dimensions, int type, bool normalize)
+      : tile_axes_(tile_axes), dimensions_(dimensions), type_(type), normalize_(normalize)
   {
     BLI_assert(dimensions >= 1 && dimensions <= 4);
     BLI_assert(type >= 0 && type <= 4);
@@ -285,6 +287,29 @@ class NoiseFunction : public mf::MultiFunction {
     const bool compute_factor = !r_factor.is_empty();
     const bool compute_color = !r_color.is_empty();
 
+    if (dimensions_ > 1 && (tile_axes_ & (dimensions_ == 2 ? 3 : 7))) {
+      const VArray<float3> &vector = params.readonly_single_input<float3>(0, "Vector");
+      const VArray<float> w = dimensions_ == 4 ? params.readonly_single_input<float>(1, "W") :
+                                                VArray<float>{};
+      mask.foreach_index([&](int64_t i) {
+        const float3 v = vector[i];
+        const float4 point(v.x, v.y, v.z, dimensions_ == 4 ? w[i] : 0.0f);
+        /* tile_noise takes the node-local coordinate and folds the periodic axes. */
+        const float3 rgb = noise::tile_noise(point, dimensions_, tile_axes_, scale[i],
+                                             type_, math::clamp(detail[i], 0.0f, 15.0f),
+                                             math::max(roughness[i], 0.0f), lacunarity[i],
+                                             offset[i], gain[i], distortion[i], normalize_,
+                                             compute_color);
+        if (compute_factor) {
+          r_factor[i] = rgb.x;
+        }
+        if (compute_color) {
+          r_color[i] = ColorGeometry4f(rgb.x, rgb.y, rgb.z, 1.0f);
+        }
+      });
+      return;
+    }
+
     IndexMaskMemory memory;
     /* Split the mask so that all elements in the same mask can use the same code path during noise
      * evaluation. */
@@ -372,6 +397,7 @@ class NoiseFunction : public mf::MultiFunction {
   {
     static constexpr int8_t id = 0;
     hash.add(&id);
+    hash.add(tile_axes_);
     hash.add(dimensions_);
     hash.add(type_);
     hash.add(normalize_);
@@ -381,7 +407,10 @@ class NoiseFunction : public mf::MultiFunction {
 static void sh_node_noise_build_multi_function(NodeMultiFunctionBuilder &builder)
 {
   const NodeTexNoise &storage = node_storage(builder.node());
-  builder.construct_and_set_matching_fn<NoiseFunction>(
+  const int flags = storage.base.tile_flags;
+  const int dim_mask = storage.dimensions == 1 ? 0 : (storage.dimensions == 2 ? 3 : 7);
+  const int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & dim_mask) : 0;
+  builder.construct_and_set_matching_fn<NoiseFunction>(axes,
       storage.dimensions, storage.type, storage.normalize);
 }
 

@@ -1143,6 +1143,7 @@ NODE_DEFINE(GradientTextureNode)
   type_enum.insert("quadratic_sphere", NODE_BLEND_QUADRATIC_SPHERE);
   type_enum.insert("spherical", NODE_BLEND_SPHERICAL);
   SOCKET_ENUM(gradient_type, "Type", type_enum, NODE_BLEND_LINEAR);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
 
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);
 
@@ -1163,6 +1164,7 @@ void GradientTextureNode::compile(SVMCompiler &compiler)
                     NODE_TEX_GRADIENT,
                     SVMNodeTexGradient{
                         .gradient_type = gradient_type,
+                        .tile_axes = tile_axes,
                         .co = vector_offset,
                         .fac_offset = compiler.output("Fac"),
                         .color_offset = compiler.output("Color"),
@@ -1186,6 +1188,7 @@ NODE_DEFINE(NoiseTextureNode)
   NodeType *type = NodeType::add("noise_texture", create, NodeType::SHADER);
 
   TEXTURE_MAPPING_DEFINE(NoiseTextureNode);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
 
   static NodeEnum dimensions_enum;
   dimensions_enum.insert("1D", 1);
@@ -1231,7 +1234,7 @@ void NoiseTextureNode::compile(SVMCompiler &compiler)
   compiler.add_node(this,
                     NODE_TEX_NOISE,
                     SVMNodeTexNoise{
-                        .dimensions = uint(dimensions),
+                        .dimensions = uint(dimensions) | (uint(tile_axes) << 8),
                         .noise_type = type,
                         .normalize = uint(use_normalize),
                         .w = compiler.input_float("W"),
@@ -1271,6 +1274,7 @@ NODE_DEFINE(GaborTextureNode)
   type_enum.insert("2D", NODE_GABOR_TYPE_2D);
   type_enum.insert("3D", NODE_GABOR_TYPE_3D);
   SOCKET_ENUM(type, "Type", type_enum, NODE_GABOR_TYPE_2D);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
 
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);
   SOCKET_IN_FLOAT(scale, "Scale", 5.0f);
@@ -1298,6 +1302,7 @@ void GaborTextureNode::compile(SVMCompiler &compiler)
                     NODE_TEX_GABOR,
                     SVMNodeTexGabor{
                         .gabor_type = type,
+                        .tile_axes = tile_axes,
                         .orientation_3d = compiler.input_float3("Orientation 3D"),
                         .scale = compiler.input_float("Scale"),
                         .frequency = compiler.input_float("Frequency"),
@@ -1339,6 +1344,7 @@ NODE_DEFINE(VoronoiTextureNode)
   metric_enum.insert("manhattan", NODE_VORONOI_MANHATTAN);
   metric_enum.insert("chebychev", NODE_VORONOI_CHEBYCHEV);
   metric_enum.insert("minkowski", NODE_VORONOI_MINKOWSKI);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
   SOCKET_ENUM(metric, "Distance Metric", metric_enum, NODE_VORONOI_EUCLIDEAN);
 
   static NodeEnum feature_enum;
@@ -1381,7 +1387,7 @@ void VoronoiTextureNode::compile(SVMCompiler &compiler)
   compiler.add_node(this,
                     NODE_TEX_VORONOI,
                     SVMNodeTexVoronoi{
-                        .dimensions = uint(dimensions),
+                        .dimensions = uint(dimensions) | (uint(tile_axes) << 8),
                         .feature = feature,
                         .metric = metric,
                         .w = compiler.input_float("W"),
@@ -1512,6 +1518,7 @@ NODE_DEFINE(WhiteNoiseTextureNode)
   dimensions_enum.insert("3D", 3);
   dimensions_enum.insert("4D", 4);
   SOCKET_ENUM(dimensions, "Dimensions", dimensions_enum, 3);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
 
   SOCKET_IN_POINT(vector, "Vector", zero_float3());
   SOCKET_IN_FLOAT(w, "W", 0.0f);
@@ -1530,6 +1537,7 @@ void WhiteNoiseTextureNode::compile(SVMCompiler &compiler)
                     NODE_TEX_WHITE_NOISE,
                     SVMNodeTexWhiteNoise{
                         .dimensions = uint(dimensions),
+                        .tile_axes = tile_axes,
                         .vector = compiler.input_float3("Vector"),
                         .w = compiler.input_float("W"),
                         .value_offset = compiler.output("Value"),
@@ -1577,6 +1585,7 @@ NODE_DEFINE(WaveTextureNode)
   profile_enum.insert("saw", NODE_WAVE_PROFILE_SAW);
   profile_enum.insert("tri", NODE_WAVE_PROFILE_TRI);
   SOCKET_ENUM(profile, "Profile", profile_enum, NODE_WAVE_PROFILE_SIN);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
 
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);
   SOCKET_IN_FLOAT(scale, "Scale", 1.0f);
@@ -1605,6 +1614,7 @@ void WaveTextureNode::compile(SVMCompiler &compiler)
                         .bands_direction = bands_direction,
                         .rings_direction = rings_direction,
                         .profile = profile,
+                        .tile_axes = tile_axes,
                         .scale = compiler.input_float("Scale"),
                         .distortion = compiler.input_float("Distortion"),
                         .detail = compiler.input_float("Detail"),
@@ -1640,6 +1650,7 @@ NODE_DEFINE(MagicTextureNode)
   TEXTURE_MAPPING_DEFINE(MagicTextureNode);
 
   SOCKET_INT(depth, "Depth", 2);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
 
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);
   SOCKET_IN_FLOAT(scale, "Scale", 5.0f);
@@ -1664,6 +1675,7 @@ void MagicTextureNode::compile(SVMCompiler &compiler)
                         .scale = compiler.input_float("Scale"),
                         .distortion = compiler.input_float("Distortion"),
                         .depth = uint8_t(depth),
+                        .tile_axes = tile_axes,
                         .co = vector_offset,
                         .color_offset = compiler.output("Color"),
                         .fac_offset = compiler.output("Fac"),
@@ -1692,6 +1704,7 @@ NODE_DEFINE(CheckerTextureNode)
   SOCKET_IN_COLOR(color1, "Color1", zero_float3());
   SOCKET_IN_COLOR(color2, "Color2", zero_float3());
   SOCKET_IN_FLOAT(scale, "Scale", 1.0f);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
 
   SOCKET_OUT_COLOR(color, "Color");
   SOCKET_OUT_FLOAT(fac, "Fac");
@@ -1712,6 +1725,7 @@ void CheckerTextureNode::compile(SVMCompiler &compiler)
                         .color1 = compiler.input_float3("Color1"),
                         .color2 = compiler.input_float3("Color2"),
                         .scale = compiler.input_float("Scale"),
+                        .tile_axes = tile_axes,
                         .co = vector_offset,
                         .color_offset = compiler.output("Color"),
                         .fac_offset = compiler.output("Fac"),
@@ -1727,6 +1741,233 @@ void CheckerTextureNode::compile(OSLCompiler &compiler)
   compiler.add(this, "node_checker_texture");
 }
 
+/* Classic Texture node */
+
+NODE_DEFINE(TextureClassicNode)
+{
+  NodeType *type = NodeType::add("texture_classic", create, NodeType::SHADER);
+
+  SOCKET_INT(variant, "Variant", 0);
+  SOCKET_INT(noise_basis, "Noise Basis", 0);
+  SOCKET_INT(noise_basis2, "Noise Basis 2", 0);
+  SOCKET_INT(noise_type, "Noise Type", 0);
+  SOCKET_INT(noise_depth, "Noise Depth", 2);
+  SOCKET_INT(stype, "SType", 0);
+  SOCKET_INT(vn_distm, "Voronoi Distance Metric", 0);
+  SOCKET_INT(vn_coltype, "Voronoi Color Type", 0);
+  SOCKET_INT(flags, "Flags", 0);
+  SOCKET_INT(tile_x, "Tile X", 0);
+  SOCKET_INT(tile_y, "Tile Y", 0);
+  SOCKET_INT(brick_offset_freq, "Brick Offset Freq", 0);
+  SOCKET_INT(brick_squash_freq, "Brick Squash Freq", 0);
+  SOCKET_FLOAT(contrast, "Contrast", 1.0f);
+  SOCKET_FLOAT(bright, "Bright", 1.0f);
+  SOCKET_FLOAT(saturation, "Saturation", 1.0f);
+  SOCKET_FLOAT(rfac, "R Fac", 1.0f);
+  SOCKET_FLOAT(gfac, "G Fac", 1.0f);
+  SOCKET_FLOAT(bfac, "B Fac", 1.0f);
+  SOCKET_FLOAT(turbul, "Turbulence", 5.0f);
+  SOCKET_FLOAT(dist_amount, "Distortion", 1.0f);
+  SOCKET_FLOAT(vn_w1, "W1", 1.0f);
+  SOCKET_FLOAT(vn_w2, "W2", 0.0f);
+  SOCKET_FLOAT(vn_w3, "W3", 0.0f);
+  SOCKET_FLOAT(vn_w4, "W4", 0.0f);
+  SOCKET_FLOAT(vn_mexp, "Minkovsky Exponent", 2.5f);
+  SOCKET_FLOAT(ns_outscale, "Output Scale", 1.0f);
+  SOCKET_FLOAT(mg_H, "H", 1.0f);
+  SOCKET_FLOAT(mg_lacunarity, "Lacunarity", 2.0f);
+  SOCKET_FLOAT(mg_octaves, "Octaves", 2.0f);
+  SOCKET_FLOAT(mg_offset, "Offset", 1.0f);
+  SOCKET_FLOAT(mg_gain, "Gain", 1.0f);
+  SOCKET_FLOAT(brick_offset, "Brick Offset", 0.5f);
+  SOCKET_FLOAT(brick_squash, "Brick Squash", 1.0f);
+
+  SOCKET_IN_POINT(vector, "Vector", zero_float3());
+  SOCKET_IN_COLOR(color1, "Color1", zero_float3());
+  SOCKET_IN_COLOR(color2, "Color2", one_float3());
+  SOCKET_IN_COLOR(color3, "Color3", zero_float3());
+  SOCKET_IN_FLOAT(f1, "F1", 0.0f);
+  SOCKET_IN_FLOAT(f2, "F2", 0.0f);
+  SOCKET_IN_FLOAT(f3, "F3", 0.0f);
+  SOCKET_IN_FLOAT(f4, "F4", 0.0f);
+  SOCKET_IN_FLOAT(f5, "F5", 0.0f);
+  SOCKET_IN_FLOAT(f6, "F6", 0.0f);
+  SOCKET_IN_FLOAT(f7, "F7", 0.0f);
+  SOCKET_IN_FLOAT(f8, "F8", 0.0f);
+  SOCKET_IN_FLOAT(f9, "F9", 0.0f);
+  SOCKET_IN_FLOAT(f10, "F10", 0.0f);
+
+  SOCKET_OUT_COLOR(color, "Color");
+  SOCKET_OUT_FLOAT(fac, "Fac");
+  SOCKET_OUT_FLOAT(alpha, "Alpha");
+
+  return type;
+}
+
+TextureClassicNode::TextureClassicNode() : ShaderNode(get_node_type()) {}
+
+void TextureClassicNode::compile(SVMCompiler &compiler)
+{
+  compiler.add_node(
+      this,
+      NODE_TEX_CLASSIC,
+      SVMNodeTexClassic{
+          .variant = variant,
+          .noise_basis = noise_basis,
+          .noise_basis2 = noise_basis2,
+          .noise_type = noise_type,
+          .noise_depth = noise_depth,
+          .stype = stype,
+          .vn_distm = vn_distm,
+          .vn_coltype = vn_coltype,
+          .flags = flags,
+          .tile_x = tile_x,
+          .tile_y = tile_y,
+          .brick_offset_freq = brick_offset_freq,
+          .brick_squash_freq = brick_squash_freq,
+          .contrast = contrast,
+          .bright = bright,
+          .saturation = saturation,
+          .rfac = rfac,
+          .gfac = gfac,
+          .bfac = bfac,
+          .turbul = turbul,
+          .dist_amount = dist_amount,
+          .vn_w1 = vn_w1,
+          .vn_w2 = vn_w2,
+          .vn_w3 = vn_w3,
+          .vn_w4 = vn_w4,
+          .vn_mexp = vn_mexp,
+          .ns_outscale = ns_outscale,
+          .mg_H = mg_H,
+          .mg_lacunarity = mg_lacunarity,
+          .mg_octaves = mg_octaves,
+          .mg_offset = mg_offset,
+          .mg_gain = mg_gain,
+          .brick_offset = brick_offset,
+          .brick_squash = brick_squash,
+          .color1 = compiler.input_float3("Color1"),
+          .color2 = compiler.input_float3("Color2"),
+          .color3 = compiler.input_float3("Color3"),
+          .f1 = compiler.input_float("F1"),
+          .f2 = compiler.input_float("F2"),
+          .f3 = compiler.input_float("F3"),
+          .f4 = compiler.input_float("F4"),
+          .f5 = compiler.input_float("F5"),
+          .f6 = compiler.input_float("F6"),
+          .f7 = compiler.input_float("F7"),
+          .f8 = compiler.input_float("F8"),
+          .f9 = compiler.input_float("F9"),
+          .f10 = compiler.input_float("F10"),
+          .co = compiler.input_link("Vector"),
+          .out_color = compiler.output("Color"),
+          .out_fac = compiler.output("Fac"),
+          .out_alpha = compiler.output("Alpha"),
+      });
+}
+
+void TextureClassicNode::compile(OSLCompiler & /*compiler*/) {}
+
+/* GEN01 Shape Texture node */
+
+NODE_DEFINE(TextureShapeNode)
+{
+  NodeType *type = NodeType::add("texture_shape", create, NodeType::SHADER);
+
+  SOCKET_INT(shape, "Shape", 0);
+  SOCKET_INT(tile_flags, "Tile Flags", 0);
+  SOCKET_IN_POINT(vector, "Vector", zero_float3());
+  SOCKET_IN_VECTOR(position, "Position", zero_float3());
+  SOCKET_IN_VECTOR(size, "Size", make_float3(0.5f, 0.5f, 0.5f));
+  SOCKET_IN_FLOAT(rotation, "Rotation", 0.0f);
+  SOCKET_IN_FLOAT(softness, "Softness", 0.02f);
+  SOCKET_IN_FLOAT(sides, "Sides", 6.0f);
+  SOCKET_IN_FLOAT(points, "Points", 5.0f);
+  SOCKET_IN_FLOAT(inner_radius, "Inner Radius", 0.5f);
+  SOCKET_IN_FLOAT(outer_radius, "Outer Radius", 1.0f);
+  SOCKET_IN_FLOAT(roundness, "Roundness", 0.0f);
+  SOCKET_IN_FLOAT(corner_radius, "Corner Radius", 0.25f);
+  SOCKET_IN_FLOAT(thickness, "Thickness", 0.25f);
+  SOCKET_IN_FLOAT(start_angle, "Start Angle", 0.0f);
+  SOCKET_IN_FLOAT(sweep_angle, "Sweep Angle", 3.14159265f);
+  SOCKET_IN_FLOAT(offset, "Offset", 0.0f);
+  SOCKET_IN_FLOAT(falloff, "Falloff", 1.0f);
+  SOCKET_IN_FLOAT(profile_height, "Profile Height", 1.0f);
+  SOCKET_IN_FLOAT(sharpness, "Sharpness", 2.0f);
+  SOCKET_IN_FLOAT(sigma, "Sigma", 0.25f);
+  SOCKET_IN_FLOAT(intensity, "Intensity", 1.0f);
+  SOCKET_IN_FLOAT(phase, "Phase", 0.0f);
+  SOCKET_IN_FLOAT(repetitions, "Repetitions", 4.0f);
+  SOCKET_IN_FLOAT(frequency, "Frequency", 2.0f);
+  SOCKET_IN_FLOAT(amplitude, "Amplitude", 0.25f);
+  SOCKET_IN_FLOAT(contrast, "Contrast", 0.5f);
+  SOCKET_IN_FLOAT(distribution, "Distribution", 0.5f);
+  SOCKET_IN_FLOAT(exponent, "Exponent", 2.0f);
+  SOCKET_IN_FLOAT(bevel_width, "Bevel Width", 0.15f);
+  SOCKET_IN_FLOAT(bevel_profile, "Bevel Profile", 0.5f);
+  SOCKET_IN_FLOAT(head_width, "Head Width", 0.6f);
+  SOCKET_IN_FLOAT(head_length, "Head Length", 0.4f);
+  SOCKET_IN_FLOAT(shaft_width, "Shaft Width", 0.3f);
+
+  SOCKET_OUT_FLOAT(mask, "Mask");
+  SOCKET_OUT_FLOAT(distance, "Distance");
+  SOCKET_OUT_FLOAT(height, "Height");
+  SOCKET_OUT_VECTOR(local_vector, "Local Vector");
+
+  return type;
+}
+
+TextureShapeNode::TextureShapeNode() : ShaderNode(get_node_type()) {}
+
+void TextureShapeNode::compile(SVMCompiler &compiler)
+{
+  compiler.add_node(
+      this,
+      NODE_TEX_SHAPE,
+      SVMNodeTexShape{
+          .shape = shape,
+          .tile_flags = tile_flags,
+          .vector = compiler.input_float3("Vector"),
+          .position = compiler.input_float3("Position"),
+          .size = compiler.input_float3("Size"),
+          .rotation = compiler.input_float("Rotation"),
+          .softness = compiler.input_float("Softness"),
+          .sides = compiler.input_float("Sides"),
+          .points = compiler.input_float("Points"),
+          .inner_radius = compiler.input_float("Inner Radius"),
+          .outer_radius = compiler.input_float("Outer Radius"),
+          .roundness = compiler.input_float("Roundness"),
+          .corner_radius = compiler.input_float("Corner Radius"),
+          .thickness = compiler.input_float("Thickness"),
+          .start_angle = compiler.input_float("Start Angle"),
+          .sweep_angle = compiler.input_float("Sweep Angle"),
+          .offset = compiler.input_float("Offset"),
+          .falloff = compiler.input_float("Falloff"),
+          .profile_height = compiler.input_float("Profile Height"),
+          .sharpness = compiler.input_float("Sharpness"),
+          .sigma = compiler.input_float("Sigma"),
+          .intensity = compiler.input_float("Intensity"),
+          .phase = compiler.input_float("Phase"),
+          .repetitions = compiler.input_float("Repetitions"),
+          .frequency = compiler.input_float("Frequency"),
+          .amplitude = compiler.input_float("Amplitude"),
+          .contrast = compiler.input_float("Contrast"),
+          .distribution = compiler.input_float("Distribution"),
+          .exponent = compiler.input_float("Exponent"),
+          .bevel_width = compiler.input_float("Bevel Width"),
+          .bevel_profile = compiler.input_float("Bevel Profile"),
+          .head_width = compiler.input_float("Head Width"),
+          .head_length = compiler.input_float("Head Length"),
+          .shaft_width = compiler.input_float("Shaft Width"),
+          .out_mask = compiler.output("Mask"),
+          .out_distance = compiler.output("Distance"),
+          .out_height = compiler.output("Height"),
+          .out_local = compiler.output("Local Vector"),
+      });
+}
+
+void TextureShapeNode::compile(OSLCompiler & /*compiler*/) {}
+
 /* Brick Texture */
 
 NODE_DEFINE(BrickTextureNode)
@@ -1739,6 +1980,7 @@ NODE_DEFINE(BrickTextureNode)
   SOCKET_INT(offset_frequency, "Offset Frequency", 2);
   SOCKET_FLOAT(squash, "Squash", 1.0f);
   SOCKET_INT(squash_frequency, "Squash Frequency", 2);
+  SOCKET_INT(tile_axes, "Tile Axes", 0);
 
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_GENERATED);
 
@@ -1771,6 +2013,7 @@ void BrickTextureNode::compile(SVMCompiler &compiler)
                         .color1 = compiler.input_float3("Color1"),
                         .color2 = compiler.input_float3("Color2"),
                         .mortar = compiler.input_float3("Mortar"),
+                        .tile_axes = tile_axes,
                         .scale = compiler.input_float("Scale"),
                         .mortar_size = compiler.input_float("Mortar Size"),
                         .bias = compiler.input_float("Bias"),

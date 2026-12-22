@@ -62,6 +62,16 @@ class NodeMultiFunctionBuilder : NonCopyable, NonMovable {
   const bNode &node();
   const bNodeTree &tree();
   const mf::MultiFunction &function();
+  /** Transfer ownership of the created multi-function to the caller. */
+  std::shared_ptr<mf::MultiFunction> owned_function()
+  {
+    return owned_built_fn_;
+  }
+  /** Raw built function pointer; may point to a static function not owned by the builder. */
+  const mf::MultiFunction *raw_function() const
+  {
+    return built_fn_;
+  }
 
   /**
    * If the created multi-function references data from the node it was created for, it should also

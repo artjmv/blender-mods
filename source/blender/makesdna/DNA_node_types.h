@@ -126,6 +126,15 @@ enum eNodeSocketDisplayShape : char {
   SOCK_DISPLAY_SHAPE_LIST = 8,
 };
 
+/** Semantic socket color override, resolved by the node editor (#bNodeSocket.color_override).
+ * Sockets without an override take the color of their data type. */
+enum eNodeSocketColorOverride : char {
+  /** Use the color of the socket data type. */
+  SOCK_COLOR_OVERRIDE_NONE = 0,
+  /** Turquoise, used to mark signed distance field outputs. */
+  SOCK_COLOR_OVERRIDE_SDF = 1,
+};
+
 /** Socket side (input/output). */
 enum eNodeSocketInOut : short {
   SOCK_IN = 1 << 0,
@@ -1487,7 +1496,10 @@ struct bNodeSocket {
    * output. */
   char attribute_domain = 0;
 
-  char _pad[2] = {};
+  /** Semantic drawing color, overrides the color derived from the socket type. */
+  eNodeSocketColorOverride color_override = SOCK_COLOR_OVERRIDE_NONE;
+
+  char _pad[1] = {};
 
   /** Custom dynamic defined label. */
   char label[/*MAX_NAME*/ 64] = "";
@@ -2635,6 +2647,12 @@ struct NodeSetAlpha {
 struct NodeTexBase {
   TexMapping tex_mapping;
   ColorMapping color_mapping;
+  /** #TEX_TILE_ON and axis-off bits for periodic procedural textures. */
+  char tile_flags = 0;
+  /** Complement the generator outputs: `Mask` becomes `1 - Mask` and the signed distance field
+   * changes sign, swapping inside and outside. */
+  char invert = 0;
+  char _pad[6] = {};
 };
 
 struct NodeTexSky {
@@ -2795,6 +2813,37 @@ struct TexNodeOutput {
   DNA_DEFINE_CXX_METHODS(TexNodeOutput)
 
   char name[64] = "";
+  /** Resolution preset: 128, 256, 1024, 2048, 4096; 0 means 512; -1 means Custom. */
+  int resolution = 0;
+  /* Custom sizing is kept when switching temporarily to a preset. Zero values from older
+   * files resolve to 512x512. */
+  int custom_width = 512;
+  int custom_height = 512;
+  /** Keep the aspect ratio while editing custom resolution. */
+  char resolution_lock = 1;
+  char _pad[7] = {};
+};
+
+/** TEX_image_output: bakes a connected procedural branch into a native Image. */
+struct TexNodeImageOutput {
+  DNA_DEFINE_CXX_METHODS(TexNodeImageOutput)
+
+  int width = 1024;
+  int height = 1024;
+  float z_offset = 0.0f;
+  /** Output color space: 0 = sRGB, 1 = Non-Color. */
+  int color_space = 0;
+  /** Keep the X/Y aspect ratio while editing resolution. */
+  char resolution_lock = 1;
+  /** Store a floating-point image buffer instead of 8-bit. */
+  char use_float = 0;
+  /** Write the Alpha input into the image alpha channel. */
+  char use_alpha = 0;
+  /** Reserved update mode, 0 = manual bake. */
+  char update_mode = 0;
+  /** True while the node owns an internally generated, updatable image. */
+  char owns_image = 0;
+  char _pad[7] = {};
 };
 
 struct NodeKeyingScreenData {

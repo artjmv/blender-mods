@@ -15,6 +15,7 @@
 #include "gpu_shader_common_hash.bsl.hh"
 #include "gpu_shader_material_fractal_noise.bsl.hh"
 #include "gpu_shader_material_noise.bsl.hh"
+#include "gpu_shader_material_tileable.bsl.hh"
 
 float random_float_offset(float seed)
 {
@@ -40,6 +41,170 @@ float4 random_vec4_offset(float seed)
                 100.0f + hash_vec2_to_float(float2(seed, 1.0f)) * 100.0f,
                 100.0f + hash_vec2_to_float(float2(seed, 2.0f)) * 100.0f,
                 100.0f + hash_vec2_to_float(float2(seed, 3.0f)) * 100.0f);
+}
+
+/* Texture Editor. `local` is the node-local coordinate (period T = 2 on the enabled axes) and
+ * `frequency` is the requested lattice frequency for this octave. Mirrors the CPU reference in
+ * noise.cc: each octave snaps to round(|frequency| * 2) cells per period, keys wrap modulo
+ * `cells` and gradient displacements stay in the local cell. `seed_scaled` is a distortion or
+ * Color channel offset in scaled-coordinate units, folded into a constant lattice offset so the
+ * fractional coordinate stays bounded. */
+float tile_perlin(float4 local, int dims, int axes, float frequency, float scale,
+                  float octave_scale, float4 seed_scaled)
+{
+  int cells = bl_tile_axis_cells(frequency, true);
+  float eff_freq = bl_tile_axis_frequency(frequency, true);
+  float4 frac_part = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 weights = frac_part;
+  int4 lower = int4(0, 0, 0, 0);
+  int4 upper = lower;
+  for (int a = 0; a < dims; ++a) {
+    bool repeat_axis = (axes & (1 << a)) != 0 && cells > 0;
+    float eff = repeat_axis ? eff_freq : frequency;
+    float coord = local[a];
+    if (repeat_axis) {
+      coord = bl_tile_wrap_period(coord);
+    }
+    float seed_factor = repeat_axis ? eff_freq / scale : octave_scale;
+    float seed_term = seed_scaled[a] * seed_factor;
+    if (repeat_axis) {
+      seed_term = bl_tile_wrap_cell_coord(seed_term, cells);
+    }
+    float seed_floor = floor(seed_term);
+    float seed_frac = seed_term - seed_floor;
+    int seed_int = int(seed_floor);
+    float v = coord * eff + seed_frac;
+    if (!repeat_axis && abs(v) >= 2147483520.0f) {
+      v -= floor(v / 100000.0f) * 100000.0f;
+    }
+    float base = floor(v);
+    float t = v - base;
+    frac_part[a] = t;
+    weights[a] = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+    int k = int(base);
+    if (repeat_axis) {
+      k = k + seed_int;
+      k = k % cells;
+      k = k < 0 ? k + cells : k;
+      upper[a] = k + 1 == cells ? 0 : k + 1;
+    }
+    else {
+      k = k + seed_int;
+      upper[a] = k + 1;
+    }
+    lower[a] = k;
+  }
+  float result = 0.0f;
+  for (int corner = 0; corner < (1 << dims); ++corner) {
+    int4 key = lower;
+    float4 d = frac_part;
+    float weight = 1.0f;
+    for (int a = 0; a < dims; ++a) {
+      if ((corner & (1 << a)) != 0) {
+        key[a] = upper[a];
+        d[a] -= 1.0f;
+        weight *= weights[a];
+      }
+      else {
+        weight *= 1.0f - weights[a];
+      }
+    }
+    if (dims == 2) {
+      uint h = hash_int2(key.x, key.y);
+      result += weight * noise_grad(h, d.x, d.y) * 0.6616f;
+    }
+    else if (dims == 3) {
+      uint h = hash_int3(key.x, key.y, key.z);
+      result += weight * noise_grad(h, d.x, d.y, d.z) * 0.9820f;
+    }
+    else {
+      uint h = hash_int4(key.x, key.y, key.z, key.w);
+      result += weight * noise_grad(h, d.x, d.y, d.z, d.w) * 0.8344f;
+    }
+  }
+  return result;
+}
+
+float tile_fractal(float4 local, int dims, int axes, float scale, int kind, float detail,
+                   float roughness, float lacunarity, float offset, float gain, bool normalize,
+                   float4 seed_scaled)
+{
+  float sum = kind == 0 ? 1.0f : 0.0f;
+  float amp = 1.0f;
+  float total = 0.0f;
+  float weight = 1.0f;
+  float octave_scale = 1.0f;
+  for (int i = 0; i <= int(detail) + 1; ++i) {
+    float part = i <= int(detail) ? 1.0f : detail - floor(detail);
+    if (part == 0.0f || (kind == 3 && i > int(detail)) || (kind == 2 && weight <= 0.001f)) {
+      break;
+    }
+    /* Full and partial (fractional Detail) octaves all use round(|scale*lacunarity^i|*2) / 2
+     * cells per unit, so every term repeats on T = 2. */
+    float n = tile_perlin(local, dims, axes, scale * octave_scale, scale, octave_scale,
+                          seed_scaled);
+    if (kind == 0) {
+      sum *= 1.0f + part * amp * n;
+    }
+    else if (kind == 1) {
+      if (part != 1.0f && normalize) {
+        float a = sum / total;
+        float b = (sum + n * amp) / (total + amp);
+        return 0.5f + 0.5f * (a + part * (b - a));
+      }
+      sum += part * amp * n;
+      total += amp;
+    }
+    else if (kind == 2) {
+      weight = min(weight, 1.0f);
+      float signal = (n + offset) * amp;
+      sum += part * weight * signal;
+      weight *= gain * signal;
+    }
+    else if (kind == 3) {
+      float signal = offset - abs(n);
+      signal *= signal * weight;
+      sum += signal * amp;
+      weight = min(1.0f, max(0.0f, signal * gain));
+    }
+    else {
+      sum += part * (n + offset) * amp * (i == 0 ? 1.0f : sum);
+    }
+    amp *= roughness;
+    octave_scale *= lacunarity;
+  }
+  return kind == 1 && normalize ? 0.5f + 0.5f * sum / total : sum;
+}
+
+float3 tile_noise(float4 p, int dims, int axes, float scale, int kind, float detail,
+                  float roughness, float lacunarity, float offset, float gain,
+                  float distortion, bool normalize, bool color)
+{
+  /* p is the local coordinate; fold enabled axes into one period before any other math. */
+  for (int a = 0; a < dims; ++a) {
+    if ((axes & (1 << a)) != 0) {
+      p[a] = bl_tile_wrap_period(p[a]);
+    }
+  }
+  if (distortion != 0.0f && scale != 0.0f) {
+    /* Periodic distortion field, sampled before deforming the coordinate. */
+    float4 original = p;
+    for (int a = 0; a < dims; ++a) {
+      float4 seed = random_vec4_offset(float(a));
+      float field = tile_perlin(original, dims, axes, scale, scale, 1.0f, seed);
+      p[a] += distortion * field / scale;
+    }
+  }
+  float3 result = float3(0.0f, 0.0f, 0.0f);
+  for (int channel = 0; channel < (color ? 3 : 1); ++channel) {
+    float4 seed = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (channel != 0) {
+      seed = random_vec4_offset(float(dims + channel - 1));
+    }
+    result[channel] = tile_fractal(p, dims, axes, scale, kind, detail, roughness,
+                                   lacunarity, offset, gain, normalize, seed);
+  }
+  return result;
 }
 
 /* Templated random offset resolution based on coordinate type */
@@ -349,6 +514,15 @@ void node_noise_tex_fbm_2d(float3 co,
                            float &value,
                            float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 2, int(normalize) >> 1,
+                            scale, 1, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float2, NoiseFBM<float2>>(co.xy * scale,
                                                     detail,
                                                     roughness,
@@ -377,6 +551,15 @@ void node_noise_tex_fbm_3d(float3 co,
                            float &value,
                            float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 3, int(normalize) >> 1,
+                            scale, 1, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float3, NoiseFBM<float3>>(co * scale,
                                                     detail,
                                                     roughness,
@@ -405,7 +588,16 @@ void node_noise_tex_fbm_4d(float3 co,
                            float &value,
                            float4 &color)
 {
-  noise_fractal_distorted<float4, NoiseFBM<float4>>(float4(co, w) * scale,
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, w), 4, int(normalize) >> 1,
+                            scale, 1, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
+  noise_fractal_distorted<float4, NoiseFBM<float4>>(float4(co, w),
                                                     detail,
                                                     roughness,
                                                     lacunarity,
@@ -463,6 +655,15 @@ void node_noise_tex_multi_fractal_2d(float3 co,
                                      float &value,
                                      float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 2, int(normalize) >> 1,
+                            scale, 0, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float2, NoiseMultiFractal<float2>>(co.xy * scale,
                                                              detail,
                                                              roughness,
@@ -491,6 +692,15 @@ void node_noise_tex_multi_fractal_3d(float3 co,
                                      float &value,
                                      float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 3, int(normalize) >> 1,
+                            scale, 0, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float3, NoiseMultiFractal<float3>>(co * scale,
                                                              detail,
                                                              roughness,
@@ -519,7 +729,16 @@ void node_noise_tex_multi_fractal_4d(float3 co,
                                      float &value,
                                      float4 &color)
 {
-  noise_fractal_distorted<float4, NoiseMultiFractal<float4>>(float4(co, w) * scale,
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, w), 4, int(normalize) >> 1,
+                            scale, 0, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
+  noise_fractal_distorted<float4, NoiseMultiFractal<float4>>(float4(co, w),
                                                              detail,
                                                              roughness,
                                                              lacunarity,
@@ -577,6 +796,15 @@ void node_noise_tex_hetero_terrain_2d(float3 co,
                                       float &value,
                                       float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 2, int(normalize) >> 1,
+                            scale, 4, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float2, NoiseHeteroTerrain<float2>>(co.xy * scale,
                                                               detail,
                                                               roughness,
@@ -605,6 +833,15 @@ void node_noise_tex_hetero_terrain_3d(float3 co,
                                       float &value,
                                       float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 3, int(normalize) >> 1,
+                            scale, 4, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float3, NoiseHeteroTerrain<float3>>(co * scale,
                                                               detail,
                                                               roughness,
@@ -633,7 +870,16 @@ void node_noise_tex_hetero_terrain_4d(float3 co,
                                       float &value,
                                       float4 &color)
 {
-  noise_fractal_distorted<float4, NoiseHeteroTerrain<float4>>(float4(co, w) * scale,
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, w), 4, int(normalize) >> 1,
+                            scale, 4, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
+  noise_fractal_distorted<float4, NoiseHeteroTerrain<float4>>(float4(co, w),
                                                               detail,
                                                               roughness,
                                                               lacunarity,
@@ -691,6 +937,15 @@ void node_noise_tex_hybrid_multi_fractal_2d(float3 co,
                                             float &value,
                                             float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 2, int(normalize) >> 1,
+                            scale, 2, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float2, NoiseHybridMultiFractal<float2>>(co.xy * scale,
                                                                    detail,
                                                                    roughness,
@@ -719,6 +974,15 @@ void node_noise_tex_hybrid_multi_fractal_3d(float3 co,
                                             float &value,
                                             float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 3, int(normalize) >> 1,
+                            scale, 2, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float3, NoiseHybridMultiFractal<float3>>(co * scale,
                                                                    detail,
                                                                    roughness,
@@ -747,7 +1011,16 @@ void node_noise_tex_hybrid_multi_fractal_4d(float3 co,
                                             float &value,
                                             float4 &color)
 {
-  noise_fractal_distorted<float4, NoiseHybridMultiFractal<float4>>(float4(co, w) * scale,
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, w), 4, int(normalize) >> 1,
+                            scale, 2, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
+  noise_fractal_distorted<float4, NoiseHybridMultiFractal<float4>>(float4(co, w),
                                                                    detail,
                                                                    roughness,
                                                                    lacunarity,
@@ -805,6 +1078,15 @@ void node_noise_tex_ridged_multi_fractal_2d(float3 co,
                                             float &value,
                                             float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 2, int(normalize) >> 1,
+                            scale, 3, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float2, NoiseRidgedMultiFractal<float2>>(co.xy * scale,
                                                                    detail,
                                                                    roughness,
@@ -833,6 +1115,15 @@ void node_noise_tex_ridged_multi_fractal_3d(float3 co,
                                             float &value,
                                             float4 &color)
 {
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, 0.0f), 3, int(normalize) >> 1,
+                            scale, 3, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
   noise_fractal_distorted<float3, NoiseRidgedMultiFractal<float3>>(co * scale,
                                                                    detail,
                                                                    roughness,
@@ -861,7 +1152,16 @@ void node_noise_tex_ridged_multi_fractal_4d(float3 co,
                                             float &value,
                                             float4 &color)
 {
-  noise_fractal_distorted<float4, NoiseRidgedMultiFractal<float4>>(float4(co, w) * scale,
+  if (normalize >= 2.0f) {
+    float3 rgb = tile_noise(float4(co, w), 4, int(normalize) >> 1,
+                            scale, 3, clamp(detail, 0.0f, 15.0f), max(roughness, 0.0f),
+                            lacunarity, offset, gain, distortion, (int(normalize) & 1) != 0,
+                            compute_color != 0.0f);
+    value = rgb.x;
+    color = float4(rgb, 1.0f);
+    return;
+  }
+  noise_fractal_distorted<float4, NoiseRidgedMultiFractal<float4>>(float4(co, w),
                                                                    detail,
                                                                    roughness,
                                                                    lacunarity,

@@ -22,6 +22,7 @@ from .lazy_connect import *
 from .lazy_mix import *
 from .link_active_to_selected import *
 from .link_to_output import *
+from .texture import *
 from .merge_selected import *
 from .reload_images import *
 from .reset_backdrop import *
@@ -52,6 +53,10 @@ classes = (
     NODE_OT_lazy_mix,
     NODE_OT_link_active_to_selected,
     NODE_OT_link_to_output,
+    NODE_OT_nw_texture_preview,
+    NODE_OT_nw_texture_mapping,
+    NODE_OT_nw_texture_output,
+    NODE_OT_nw_bake_selected,
     NODE_OT_merge_selected,
     NODE_OT_reload_images,
     NODE_OT_reset_backdrop,

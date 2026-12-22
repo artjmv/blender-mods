@@ -38,6 +38,64 @@ from bl_ui.properties_data_light import (
 from bl_operators.geometry_nodes import geometry_modifier_poll
 
 
+class NODE_OT_new_consumer_texture(bpy.types.Operator):
+    """Create a procedural texture or duplicate the assigned resource"""
+    bl_idname = "node.new_consumer_texture"
+    bl_label = "New Texture"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context, "texture_consumer", None) is not None
+
+    def execute(self, context):
+        node = context.texture_consumer
+        texture = node.texture.copy() if node.texture else bpy.data.textures.new("Texture", type='NODES')
+        texture.use_fake_user = True
+        texture.type = 'NODES'
+        node.texture = texture
+        return {'FINISHED'}
+
+
+class NODE_OT_new_independent_texture(bpy.types.Operator):
+    """Create a texture or copy the selected texture and its node tree"""
+    bl_idname = "node.new_independent_texture"
+    bl_label = "New Texture"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        space = context.space_data
+        return (space and space.type == 'NODE_EDITOR' and
+                space.tree_type == 'TextureNodeTree' and space.texture_type == 'TEXTURE' and not space.pin)
+
+    def execute(self, context):
+        space = context.space_data
+        source = space.selected_texture
+        texture = source.copy() if source else bpy.data.textures.new("Texture", type='NODES')
+        texture.use_fake_user = True
+        texture.type = 'NODES'
+        space.pin = False
+        space.selected_texture = texture
+        return {'FINISHED'}
+
+
+class NODE_PT_independent_texture_preview(bpy.types.Panel):
+    bl_space_type = 'NODE_EDITOR'
+    bl_region_type = 'UI'
+    bl_category = "Item"
+    bl_label = "Texture Preview"
+
+    @classmethod
+    def poll(cls, context):
+        space = context.space_data
+        return (space.tree_type == 'TextureNodeTree' and space.texture_type == 'TEXTURE' and
+                space.selected_texture is not None)
+
+    def draw(self, context):
+        self.layout.template_preview(context.space_data.selected_texture)
+
+
 class NODE_HT_header(Header):
     bl_space_type = 'NODE_EDITOR'
 
@@ -125,20 +183,26 @@ class NODE_HT_header(Header):
                     row.template_ID(lineset, "linestyle", new="scene.freestyle_linestyle_new")
 
         elif snode.tree_type == 'TextureNodeTree':
-            layout.prop(snode, "texture_type", text="")
+            row = layout.row()
+            row.enabled = not snode.pin
+            row.prop(snode, "texture_type", text="")
 
             NODE_MT_editor_menus.draw_collapsible(context, layout)
 
-            if snode_id:
-                layout.prop(snode_id, "use_nodes")
-
-            layout.separator_spacer()
-
-            if id_from:
-                if snode.texture_type == 'BRUSH':
-                    layout.template_ID(id_from, "texture", new="texture.new")
-                else:
-                    layout.template_ID(id_from, "active_texture", new="texture.new")
+            if snode.texture_type == 'TEXTURE':
+                layout.separator_spacer()
+                row = layout.row()
+                row.enabled = not snode.pin
+                row.template_ID(snode, "selected_texture", new="node.new_independent_texture")
+            else:
+                if snode_id:
+                    layout.prop(snode_id, "use_nodes")
+                layout.separator_spacer()
+                if id_from:
+                    if snode.texture_type == 'BRUSH':
+                        layout.template_ID(id_from, "texture", new="texture.new")
+                    else:
+                        layout.template_ID(id_from, "active_texture", new="texture.new")
 
         elif snode.tree_type == 'CompositorNodeTree':
             layout.prop(snode, "node_tree_sub_type", text="")
@@ -1251,6 +1315,9 @@ class NODE_AST_compositor(bpy.types.AssetShelf):
 
 
 classes = (
+    NODE_OT_new_consumer_texture,
+    NODE_OT_new_independent_texture,
+    NODE_PT_independent_texture_preview,
     NODE_HT_header,
     NODE_MT_editor_menus,
     NODE_MT_add,

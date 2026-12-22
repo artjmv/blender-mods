@@ -646,6 +646,7 @@ static_assert(sizeof(SVMNodeTexVoronoi) % sizeof(uint) == 0);
 /* NODE_TEX_GABOR */
 struct SVMNodeTexGabor {
   NodeGaborType gabor_type;
+  int tile_axes;
   SVMInputFloat3 orientation_3d;
   SVMInputFloat scale;
   SVMInputFloat frequency;
@@ -665,6 +666,7 @@ struct SVMNodeTexWave {
   NodeWaveBandsDirection bands_direction;
   NodeWaveRingsDirection rings_direction;
   NodeWaveProfile profile;
+  int tile_axes;
   SVMInputFloat scale;
   SVMInputFloat distortion;
   SVMInputFloat detail;
@@ -684,6 +686,7 @@ struct SVMNodeTexMagic {
   SVMInputFloat scale;
   SVMInputFloat distortion;
   uint8_t depth;
+  int tile_axes;
   SVMStackOffset co;
   SVMStackOffset color_offset;
   SVMStackOffset fac_offset;
@@ -696,6 +699,7 @@ struct SVMNodeTexChecker {
   SVMInputFloat3 color1;
   SVMInputFloat3 color2;
   SVMInputFloat scale;
+  int tile_axes;
   SVMStackOffset co;
   SVMStackOffset color_offset;
   SVMStackOffset fac_offset;
@@ -704,11 +708,115 @@ struct SVMNodeTexChecker {
 static_assert(alignof(SVMNodeTexChecker) <= alignof(uint));
 static_assert(sizeof(SVMNodeTexChecker) % sizeof(uint) == 0);
 
+/* NODE_TEX_CLASSIC */
+struct SVMNodeTexClassic {
+  int variant;
+  int noise_basis;
+  int noise_basis2;
+  int noise_type;
+  int noise_depth;
+  int stype;
+  int vn_distm;
+  int vn_coltype;
+  int flags;
+  /* Legacy Tileable axes (1 = periodic on that axis). */
+  int tile_x;
+  int tile_y;
+  int brick_offset_freq;
+  int brick_squash_freq;
+  float contrast;
+  float bright;
+  float saturation;
+  float rfac;
+  float gfac;
+  float bfac;
+  float turbul;
+  float dist_amount;
+  float vn_w1;
+  float vn_w2;
+  float vn_w3;
+  float vn_w4;
+  float vn_mexp;
+  float ns_outscale;
+  float mg_H;
+  float mg_lacunarity;
+  float mg_octaves;
+  float mg_offset;
+  float mg_gain;
+  float brick_offset;
+  float brick_squash;
+  SVMInputFloat3 color1;
+  SVMInputFloat3 color2;
+  SVMInputFloat3 color3;
+  SVMInputFloat f1;
+  SVMInputFloat f2;
+  SVMInputFloat f3;
+  SVMInputFloat f4;
+  SVMInputFloat f5;
+  SVMInputFloat f6;
+  SVMInputFloat f7;
+  SVMInputFloat f8;
+  SVMInputFloat f9;
+  SVMInputFloat f10;
+  SVMStackOffset co;
+  SVMStackOffset out_color;
+  SVMStackOffset out_fac;
+  SVMStackOffset out_alpha;
+  uint8_t _pad[3];
+};
+static_assert(alignof(SVMNodeTexClassic) <= alignof(uint));
+static_assert(sizeof(SVMNodeTexClassic) % sizeof(uint) == 0);
+
+/* NODE_TEX_SHAPE */
+struct SVMNodeTexShape {
+  int shape;
+  int tile_flags;
+  SVMInputFloat3 vector;
+  SVMInputFloat3 position;
+  SVMInputFloat3 size;
+  SVMInputFloat rotation;
+  SVMInputFloat softness;
+  SVMInputFloat sides;
+  SVMInputFloat points;
+  SVMInputFloat inner_radius;
+  SVMInputFloat outer_radius;
+  SVMInputFloat roundness;
+  SVMInputFloat corner_radius;
+  SVMInputFloat thickness;
+  SVMInputFloat start_angle;
+  SVMInputFloat sweep_angle;
+  SVMInputFloat offset;
+  SVMInputFloat falloff;
+  SVMInputFloat profile_height;
+  SVMInputFloat sharpness;
+  SVMInputFloat sigma;
+  SVMInputFloat intensity;
+  SVMInputFloat phase;
+  SVMInputFloat repetitions;
+  SVMInputFloat frequency;
+  SVMInputFloat amplitude;
+  SVMInputFloat contrast;
+  SVMInputFloat distribution;
+  SVMInputFloat exponent;
+  SVMInputFloat bevel_width;
+  SVMInputFloat bevel_profile;
+  SVMInputFloat head_width;
+  SVMInputFloat head_length;
+  SVMInputFloat shaft_width;
+  SVMStackOffset out_mask;
+  SVMStackOffset out_distance;
+  SVMStackOffset out_height;
+  SVMStackOffset out_local;
+};
+static_assert(alignof(SVMNodeTexShape) <= alignof(uint));
+static_assert(sizeof(SVMNodeTexShape) % sizeof(uint) == 0);
+
 /* NODE_TEX_BRICK */
 struct SVMNodeTexBrick {
   SVMInputFloat3 color1;
   SVMInputFloat3 color2;
   SVMInputFloat3 mortar;
+  int tile_axes;
   SVMInputFloat scale;
   SVMInputFloat mortar_size;
   SVMInputFloat bias;
@@ -730,6 +838,7 @@ static_assert(sizeof(SVMNodeTexBrick) % sizeof(uint) == 0);
 /* NODE_TEX_WHITE_NOISE */
 struct SVMNodeTexWhiteNoise {
   uint dimensions;
+  int tile_axes;
   SVMInputFloat3 vector;
   SVMInputFloat w;
   SVMStackOffset value_offset;
@@ -742,6 +851,7 @@ static_assert(sizeof(SVMNodeTexWhiteNoise) % sizeof(uint) == 0);
 /* NODE_TEX_GRADIENT */
 struct SVMNodeTexGradient {
   NodeGradientType gradient_type;
+  int tile_axes;
   SVMStackOffset co;
   SVMStackOffset fac_offset;
   SVMStackOffset color_offset;

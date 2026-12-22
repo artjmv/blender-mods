@@ -23,6 +23,7 @@
 #include "DNA_object_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_windowmanager_types.h"
 
 #include "MEM_guardedalloc.h"
@@ -34,6 +35,7 @@
 #include "BKE_compute_contexts.hh"
 #include "BKE_context.hh"
 #include "BKE_idprop.hh"
+#include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_lib_query.hh"
 #include "BKE_lib_remap.hh"
@@ -742,6 +744,7 @@ static void node_init(wmWindowManager * /*wm*/, ScrArea * /*area*/) {}
 static void node_exit(wmWindowManager *wm, ScrArea *area)
 {
   SpaceNode *snode = area->spacedata.first_as<SpaceNode>();
+  ed::space_node::texture_viewer_previews_free(*wm, *snode);
   free_previews(*wm, *snode);
 }
 
@@ -774,10 +777,38 @@ static void node_area_listener(const wmSpaceTypeListenerParams *params)
   ScrArea *area = params->area;
   const wmNotifier *wmn = params->notifier;
 
+  /* Inline Viewer thumbnails only need a redraw of this editor. Do not invalidate the
+   * Texture Preview panel or the separate full-resolution Texture Viewer Node image. */
+  if (wmn->category == NC_NODE && wmn->data == ND_TEXTURE_VIEWER_PREVIEW) {
+    ED_area_tag_redraw(area);
+    return;
+  }
+
   /* NOTE: #ED_area_tag_refresh will re-execute compositor. */
   SpaceNode *snode = area->spacedata.first_as<SpaceNode>();
   /* shaderfrom is only used for new shading nodes, otherwise all shaders are from objects */
   short shader_type = snode->shaderfrom;
+
+  /* A standalone texture can be absent from the scene depsgraph, so its preview
+   * cannot rely on scene shading updates to invalidate the cached result. */
+  if (ED_node_is_texture(snode) && snode->texfrom == SNODE_TEX_WORLD &&
+      snode->selected_texture &&
+      (wmn->category == NC_NODE || wmn->category == NC_TEXTURE ||
+       (wmn->category == NC_SPACE && wmn->data == ND_SPACE_NODE)))
+  {
+    for (ARegion &region : area->regionbase) {
+      for (uiPreview &preview : region.ui_previews) {
+        if (preview.id_session_uid == snode->selected_texture->id.session_uid) {
+          preview.tag |= UI_PREVIEW_TAG_DIRTY;
+          ED_region_tag_redraw(&region);
+        }
+      }
+    }
+    if (params->bmain) {
+      Image *viewer_image = BKE_image_ensure_texture_viewer(const_cast<Main *>(params->bmain));
+      BKE_image_texture_viewer_tag_dirty(viewer_image);
+    }
+  }
 
   /* preview renders */
   switch (wmn->category) {
@@ -1508,6 +1539,9 @@ static void node_widgets()
 
 static void node_id_remap(ID *old_id, ID *new_id, SpaceNode *snode)
 {
+  if (snode->selected_texture && &snode->selected_texture->id == old_id) {
+    snode->selected_texture = reinterpret_cast<Tex *>(new_id);
+  }
   if (snode->id == old_id) {
     /* nasty DNA logic for SpaceNode:
      * ideally should be handled by editor code, but would be bad level call
@@ -1610,6 +1644,7 @@ static void node_foreach_id(SpaceLink *space_link, LibraryForeachIDData *data)
                               bke::node_tree_from_id(snode->id) == snode->nodetree;
 
   BKE_LIB_FOREACHID_PROCESS_ID(data, snode->id, IDWALK_CB_DIRECT_WEAK_LINK);
+  BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, snode->selected_texture, IDWALK_CB_DIRECT_WEAK_LINK);
   BKE_LIB_FOREACHID_PROCESS_ID(data, snode->from, IDWALK_CB_DIRECT_WEAK_LINK);
 
   bNodeTreePath *path = snode->treepath.first();

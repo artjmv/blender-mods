@@ -297,6 +297,13 @@ static void image_refresh(const bContext *C, ScrArea *area)
   }
 }
 
+static void image_texture_viewer_tag_dirty(SpaceImage *sima)
+{
+  if (sima->image && sima->image->type == IMA_TYPE_TEXTURE_VIEWER) {
+    BKE_image_texture_viewer_tag_dirty(sima->image);
+  }
+}
+
 static void image_listener(const wmSpaceTypeListenerParams *params)
 {
   wmWindow *win = params->window;
@@ -314,6 +321,7 @@ static void image_listener(const wmSpaceTypeListenerParams *params)
     case NC_SCENE:
       switch (wmn->data) {
         case ND_FRAME:
+          image_texture_viewer_tag_dirty(sima);
           image_scopes_tag_refresh(area);
           ED_area_tag_refresh(area);
           ED_area_tag_redraw(area);
@@ -344,6 +352,13 @@ static void image_listener(const wmSpaceTypeListenerParams *params)
       }
       break;
     case NC_IMAGE:
+      if (wmn->data == ND_TEXTURE_VIEWER_PREVIEW) {
+        if (sima->image && sima->image->type == IMA_TYPE_TEXTURE_VIEWER) {
+          image_scopes_tag_refresh(area);
+          ED_area_tag_redraw(area);
+        }
+        break;
+      }
       if (wmn->reference == sima->image || !wmn->reference) {
         if (wmn->action != NA_PAINTING) {
           image_scopes_tag_refresh(area);
@@ -352,9 +367,32 @@ static void image_listener(const wmSpaceTypeListenerParams *params)
         }
       }
       break;
+    case NC_NODE:
+      if (wmn->data == ND_TEXTURE_VIEWER_PREVIEW) {
+        break;
+      }
+      if (sima->image && sima->image->type == IMA_TYPE_TEXTURE_VIEWER) {
+        image_texture_viewer_tag_dirty(sima);
+        image_scopes_tag_refresh(area);
+        ED_area_tag_refresh(area);
+        ED_area_tag_redraw(area);
+      }
+      break;
+    case NC_TEXTURE:
+      if (sima->image && sima->image->type == IMA_TYPE_TEXTURE_VIEWER) {
+        image_texture_viewer_tag_dirty(sima);
+        image_scopes_tag_refresh(area);
+        ED_area_tag_refresh(area);
+        ED_area_tag_redraw(area);
+      }
+      break;
     case NC_SPACE:
       if (wmn->data == ND_SPACE_IMAGE) {
         image_scopes_tag_refresh(area);
+        ED_area_tag_redraw(area);
+      }
+      else if (wmn->data == ND_SPACE_NODE) {
+        image_texture_viewer_tag_dirty(sima);
         ED_area_tag_redraw(area);
       }
       break;
@@ -438,6 +476,7 @@ static void image_listener(const wmSpaceTypeListenerParams *params)
     }
     case NC_WM:
       if (wmn->data == ND_UNDO) {
+        image_texture_viewer_tag_dirty(sima);
         ED_area_tag_redraw(area);
         ED_area_tag_refresh(area);
       }
@@ -776,7 +815,8 @@ static void image_main_region_draw(const bContext *C, ARegion *region)
   Scene *scene = CTX_data_scene(C);
   View2D *v2d = &region->v2d;
   Image *image = ED_space_image(sima);
-  /* Typically a render result or viewer image from the compositor. */
+  ED_space_image_texture_viewer_update(C, sima);
+  /* Typically a render result or viewer image from the compositor or texture editor. */
   const bool show_viewer = (image && image->source == IMA_SRC_VIEWER);
   const bool show_compositor_viewer = show_viewer && image->type == IMA_TYPE_COMPOSITE;
 
@@ -973,6 +1013,9 @@ static void image_main_region_listener(const wmRegionListenerParams *params)
         WM_gizmomap_tag_refresh(region->runtime->gizmo_map);
         ED_region_tag_redraw(region);
       }
+      break;
+    case NC_TEXTURE:
+      ED_region_tag_redraw(region);
       break;
     case NC_SCREEN:
       if (ELEM(wmn->data, ND_LAYER)) {

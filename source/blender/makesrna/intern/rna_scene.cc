@@ -9344,7 +9344,6 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   prop = RNA_def_property(srna, "bake_curvature_radius", PROP_FLOAT, PROP_NONE);
   RNA_def_property_float_sdna(prop, nullptr, "bake_curvature_radius");
   RNA_def_property_range(prop, 0.00001f, 1000.0f);
-  RNA_def_property_float_default(prop, 0.01f);
   RNA_def_property_ui_text(
       prop,
       "Radius",

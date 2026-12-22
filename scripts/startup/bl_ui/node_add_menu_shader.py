@@ -398,6 +398,7 @@ class NODE_MT_shader_node_texture_base(node_add_menu.NodeMenu):
         layout = self.layout
 
         self.node_operator(layout, "ShaderNodeTexBrick")
+        self.node_operator(layout, "ShaderNodeTexProcedural")
         self.node_operator(layout, "ShaderNodeTexChecker")
         self.node_operator(layout, "ShaderNodeTexEnvironment")
         self.node_operator(layout, "ShaderNodeTexGabor")

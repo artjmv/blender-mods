@@ -78,10 +78,7 @@ int multitex_ext(struct Tex *tex,
                  bool skip_load_image);
 
 /**
- * Nodes disabled.
- * extern-tex doesn't support nodes (#ntreeBeginExec() can't be called when rendering is going on).
- *
- * Use it for stuff which is out of render pipeline.
+ * Evaluate a texture outside the render pipeline, including its default node output.
  */
 int multitex_ext_safe(struct Tex *tex,
                       const float texvec[3],
@@ -100,7 +97,6 @@ int multitex_nodes(struct Tex *tex,
                    const float texvec[3],
                    struct TexResult *texres,
                    short thread,
-                   short which_output,
                    const struct MTex *mtex,
                    struct ImagePool *pool);
 

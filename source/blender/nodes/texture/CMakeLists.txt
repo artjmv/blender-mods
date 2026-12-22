@@ -7,6 +7,9 @@ set(INC
   ..
   ../intern
   ../../editors/include
+  ../../functions
+  ../../gpu
+  ../../gpu/intern
   ../../makesrna
   # RNA_prototypes.hh
   ${CMAKE_BINARY_DIR}/source/blender/makesrna
@@ -18,32 +21,113 @@ set(INC_SYS
 set(SRC
   nodes/node_texture_at.cc
   nodes/node_texture_bricks.cc
+  nodes/node_texture_blur.cc
+  nodes/node_texture_bilateral_blur.cc
+  nodes/node_texture_dilate_erode.cc
+  nodes/node_texture_distance_transform.cc
+  nodes/node_texture_bevel.cc
+  nodes/node_texture_edge_detect.cc
+  nodes/node_texture_dirt.cc
+  nodes/node_texture_flood_fill.cc
+  nodes/node_texture_flood_fill_random_color.cc
+  nodes/node_texture_flood_fill_gradient.cc
+  nodes/node_texture_filter.cc
+  nodes/node_texture_warp.cc
+  nodes/node_texture_directional_warp.cc
+  nodes/node_texture_multi_directional_warp.cc
+  nodes/node_texture_slope_blur.cc
+  nodes/node_texture_scatter.cc
   nodes/node_texture_checker.cc
   nodes/node_texture_combine_color.cc
   nodes/node_texture_common.cc
   nodes/node_texture_coord.cc
   nodes/node_texture_curves.cc
   nodes/node_texture_distance.cc
+  nodes/node_texture_color_adjust.cc
+  nodes/node_texture_range_mapping.cc
+  nodes/node_texture_levels.cc
+  nodes/node_texture_auto_levels.cc
+  nodes/node_texture_histogram_scan.cc
+  nodes/node_texture_histogram_range.cc
+  nodes/node_texture_height_blend.cc
+  nodes/node_texture_gpu_test.cc
+  nodes/node_texture_curve_vector.cc
+  nodes/node_texture_normal_blend.cc
+  nodes/node_texture_xyz.cc
   nodes/node_texture_hueSatVal.cc
   nodes/node_texture_image.cc
+  nodes/node_texture_image_output.cc
   nodes/node_texture_invert.cc
   nodes/node_texture_math.cc
   nodes/node_texture_mixRgb.cc
+  nodes/node_texture_modern.cc
+  nodes/node_texture_normal_intensity.cc
+  nodes/node_texture_normal_combine.cc
   nodes/node_texture_output.cc
+  nodes/node_texture_pattern.cc
+  nodes/node_texture_polygon.cc
   nodes/node_texture_proc.cc
   nodes/node_texture_rotate.cc
   nodes/node_texture_scale.cc
   nodes/node_texture_separate_color.cc
+  nodes/node_texture_shape.cc
+  nodes/node_texture_random_transform.cc
   nodes/node_texture_texture.cc
   nodes/node_texture_translate.cc
   nodes/node_texture_valToNor.cc
   nodes/node_texture_valToRgb.cc
   nodes/node_texture_viewer.cc
 
+  node_texture_gpu.cc
+  node_texture_gpu_cache.cc
+  node_texture_gpu_graph.cc
+  node_texture_gpu_integration.cc
+  node_texture_gpu_pool.cc
+  node_texture_gpu_sampling.cc
+  node_texture_gpu_periodic_noise.cc
+  node_texture_gpu_periodic_voronoi.cc
+  node_texture_gpu_periodic_musgrave.cc
+  node_texture_gpu_periodic_marble_wood.cc
+  node_texture_gpu_periodic_magic.cc
+  node_texture_materialize.cc
+  node_texture_output_contract.cc
   node_texture_register.cc
   node_texture_tree.cc
   node_texture_util.cc
 
+  node_texture_gpu.hh
+  node_texture_gpu_cache.hh
+  node_texture_gpu_graph.hh
+  node_texture_gpu_integration.hh
+  node_texture_gpu_pool.hh
+  node_texture_gpu_sampling.hh
+  node_texture_gpu_periodic_noise.hh
+  node_texture_gpu_periodic_voronoi.hh
+  node_texture_gpu_periodic_musgrave.hh
+  node_texture_gpu_periodic_marble_wood.hh
+  node_texture_gpu_periodic_magic.hh
+  node_texture_periodic_glsl.hh
+  node_texture_shape_math.hh
+  node_texture_blur_math.hh
+  node_texture_dilate_erode_math.hh
+  node_texture_distance_transform_math.hh
+  node_texture_auto_levels_math.hh
+  node_texture_bevel_math.hh
+  node_texture_edge_detect_math.hh
+  node_texture_flood_fill_math.hh
+  node_texture_flood_fill_random_color_math.hh
+  node_texture_flood_fill_gradient_math.hh
+  node_texture_filter_math.hh
+  node_texture_warp_math.hh
+  node_texture_directional_warp_math.hh
+  node_texture_multi_directional_warp_math.hh
+  node_texture_slope_blur_math.hh
+  node_texture_tile_sampler_math.hh
+  node_texture_scatter_math.hh
+  node_texture_random_transform_math.hh
+  node_texture_polygon_math.hh
+  node_texture_distribution_math.hh
+  node_texture_pattern.hh
   node_texture_register.hh
   node_texture_util.hh
 )
@@ -55,6 +139,7 @@ set(LIB
   PRIVATE bf::bmesh
   PRIVATE bf::depsgraph
   PRIVATE bf::dna
+  PRIVATE bf::gpu
   PRIVATE bf::imbuf
   PRIVATE bf::intern::guardedalloc
   bf_nodes

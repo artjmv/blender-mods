@@ -91,6 +91,8 @@ set(SRC_KERNEL_SVM_HEADERS
   svm/node_types.h
   svm/node_types_template.h
   svm/noise.h
+  svm/modern_periodic.h
+  svm/shape.h
   svm/noisetex.h
   svm/normal.h
   svm/ramp.h

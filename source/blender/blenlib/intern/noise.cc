@@ -21,6 +21,7 @@
 #include "BLI_multi_eval_varray.hh"
 #include "BLI_multi_value_map.hh"
 #include "BLI_noise.hh"
+#include "BLI_noise_periodic.hh"
 #include "BLI_noise_varray.hh"
 
 /* Some noise functions integer overflow as part of expected operation. */
@@ -973,6 +974,207 @@ BLI_INLINE float4 perlin_distortion(float4 position, float strength)
                 perlin_signed(position + random_float4_offset(3.0f)) * strength);
 }
 
+/* Texture Editor. `local` is the node-local coordinate (period T = 2 on the enabled axes) and
+ * `frequency` is the requested lattice frequency for this octave. Each octave is snapped to an
+ * integer number of lattice cells per period (cells = round(|frequency| * 2)) and the hash keys
+ * wrap modulo `cells`; gradient displacements stay in the local cell so the interpolation is
+ * unchanged. `seed_scaled` is a legacy offset expressed in scaled-coordinate units (distortion
+ * or Color channel seed); it is added as a constant lattice offset without inflating the
+ * coordinate used for the fractional part, which keeps shifted samples bit-close. */
+static float tile_perlin(float4 local,
+                         const int dims,
+                         const int axes,
+                         const float frequency,
+                         const float scale,
+                         const float octave_scale,
+                         const float4 seed_scaled)
+{
+  const int cells = periodic::axis_cells(frequency, true);
+  const float eff_freq = periodic::axis_frequency(frequency, true);
+  float4 frac_part = float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 weights = frac_part;
+  int4 lower = int4(0, 0, 0, 0);
+  int4 upper = lower;
+  for (int a = 0; a < dims; ++a) {
+    const bool repeat_axis = (axes & (1 << a)) != 0 && cells > 0;
+    const float eff = repeat_axis ? eff_freq : frequency;
+    float coord = local[a];
+    if (!std::isfinite(coord)) {
+      coord = 0.0f;
+    }
+    if (repeat_axis) {
+      coord = periodic::wrap_period(coord);
+    }
+    /* Distortion and Color seeds are defined in scaled-coordinate units; convert them to a
+     * constant lattice offset for this octave on every axis (integer key + fractional cell). */
+    const float seed_factor = repeat_axis ? eff_freq / scale : octave_scale;
+    float seed_term = seed_scaled[a] * seed_factor;
+    if (!std::isfinite(seed_term)) {
+      seed_term = 0.0f;
+    }
+    if (repeat_axis) {
+      seed_term = periodic::wrap_cell_coord(seed_term, cells);
+    }
+    const float seed_floor = std::floor(seed_term);
+    const float seed_frac = seed_term - seed_floor;
+    const int seed_int = int(seed_floor);
+    float v = coord * eff + seed_frac;
+    if (!std::isfinite(v)) {
+      v = 0.0f;
+    }
+    else if (!repeat_axis && std::abs(v) >= 2147483520.0f) {
+      v -= std::floor(v / 100000.0f) * 100000.0f;
+    }
+    const float base = std::floor(v);
+    const float t = v - base;
+    frac_part[a] = t;
+    weights[a] = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+    int k = int(base);
+    if (repeat_axis) {
+      k = periodic::wrap_cell(k + seed_int, cells);
+      upper[a] = k + 1 == cells ? 0 : k + 1;
+    }
+    else {
+      k = k + seed_int;
+      upper[a] = k + 1;
+    }
+    lower[a] = k;
+  }
+  float result = 0.0f;
+  for (int corner = 0; corner < (1 << dims); ++corner) {
+    int4 key = lower;
+    float4 d = frac_part;
+    float weight = 1.0f;
+    for (int a = 0; a < dims; ++a) {
+      if ((corner & (1 << a)) != 0) {
+        key[a] = upper[a];
+        d[a] -= 1.0f;
+        weight *= weights[a];
+      }
+      else {
+        weight *= 1.0f - weights[a];
+      }
+    }
+    if (dims == 2) {
+      uint h = hash(key.x, key.y);
+      result += weight * noise_grad(h, d.x, d.y) * 0.6616f;
+    }
+    else if (dims == 3) {
+      uint h = hash(key.x, key.y, key.z);
+      result += weight * noise_grad(h, d.x, d.y, d.z) * 0.9820f;
+    }
+    else {
+      uint h = hash(key.x, key.y, key.z, key.w);
+      result += weight * noise_grad(h, d.x, d.y, d.z, d.w) * 0.8344f;
+    }
+  }
+  return result;
+}
+
+static float tile_fractal(float4 local,
+                          int dims,
+                          int axes,
+                          float scale,
+                          int kind,
+                          float detail,
+                          float roughness,
+                          float lacunarity,
+                          float offset,
+                          float gain,
+                          bool normalize,
+                          float4 seed_scaled)
+{
+  float sum = kind == 0 ? 1.0f : 0.0f;
+  float amp = 1.0f;
+  float total = 0.0f;
+  float weight = 1.0f;
+  float octave_scale = 1.0f;
+  for (int i = 0; i <= int(detail) + 1; ++i) {
+    float part = i <= int(detail) ? 1.0f : detail - std::floor(detail);
+    if (part == 0.0f || (kind == 3 && i > int(detail)) || (kind == 2 && weight <= 0.001f)) {
+      break;
+    }
+    /* Every full and partial (fractional Detail) octave uses the effective frequency
+     * round(|scale * lacunarity^i| * 2) / 2 cells per unit, so all of them repeat on T = 2. */
+    float n = tile_perlin(local, dims, axes, scale * octave_scale, scale, octave_scale,
+                          seed_scaled);
+    if (kind == 0) {
+      sum *= 1.0f + part * amp * n;
+    }
+    else if (kind == 1) {
+      if (part != 1.0f && normalize) {
+        float a = sum / total;
+        float b = (sum + n * amp) / (total + amp);
+        return 0.5f + 0.5f * (a + part * (b - a));
+      }
+      sum += part * amp * n;
+      total += amp;
+    }
+    else if (kind == 2) {
+      weight = std::min(weight, 1.0f);
+      float signal = (n + offset) * amp;
+      sum += part * weight * signal;
+      weight *= gain * signal;
+    }
+    else if (kind == 3) {
+      float signal = offset - std::abs(n);
+      signal *= signal * weight;
+      sum += signal * amp;
+      weight = std::min(1.0f, std::max(0.0f, signal * gain));
+    }
+    else {
+      sum += part * (n + offset) * amp * (i == 0 ? 1.0f : sum);
+    }
+    amp *= roughness;
+    octave_scale *= lacunarity;
+  }
+  return kind == 1 && normalize ? 0.5f + 0.5f * sum / total : sum;
+}
+
+float3 tile_noise(float4 p,
+                  int dims,
+                  int axes,
+                  float scale,
+                  int kind,
+                  float detail,
+                  float roughness,
+                  float lacunarity,
+                  float offset,
+                  float gain,
+                  float distortion,
+                  bool normalize,
+                  bool color)
+{
+  /* p is the local coordinate; fold enabled axes into one period before any other math. */
+  for (int a = 0; a < dims; ++a) {
+    if ((axes & (1 << a)) != 0) {
+      p[a] = periodic::wrap_period(p[a]);
+    }
+  }
+  if (distortion != 0.0f && scale != 0.0f) {
+    /* The distortion field is periodic by itself (same effective frequency rule) and is sampled
+     * before deforming the coordinate. The resulting deformed field stays periodic because the
+     * offset depends only on the folded local coordinate. */
+    const float4 original = p;
+    for (int a = 0; a < dims; ++a) {
+      const float4 seed = random_float4_offset(float(a));
+      const float field = tile_perlin(original, dims, axes, scale, scale, 1.0f, seed);
+      p[a] += distortion * field / scale;
+    }
+  }
+  float3 result = float3(0.0f, 0.0f, 0.0f);
+  for (int channel = 0; channel < (color ? 3 : 1); ++channel) {
+    /* Channel seeds follow the same per-octave lattice-offset rule as the distortion field. */
+    float4 seed = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (channel != 0) {
+      seed = random_float4_offset(float(dims + channel - 1));
+    }
+    result[channel] = tile_fractal(p, dims, axes, scale, kind, detail, roughness,
+                                   lacunarity, offset, gain, normalize, seed);
+  }
+  return result;
+}
+
 /* Distorted fractal perlin noise. */
 
 template<typename T>
@@ -1282,6 +1484,76 @@ float4 voronoi_position(const float coord)
   return {0.0f, 0.0f, 0.0f, coord};
 }
 
+static inline float4 voronoi_octave_ratio(VoronoiParams &params, float scale)
+{
+  float4 ratio = float4(1.0f, 1.0f, 1.0f, 1.0f);
+  if (params.tile_axes == 0) {
+    return ratio;
+  }
+  const auto axis = periodic::octave_axis(params.scale * scale, 2.0);
+  const int cells = axis.cells;
+  const float factor = cells == 0 ? 1.0f : float(axis.frequency / (params.scale * scale));
+  if ((params.tile_axes & 1) != 0) {
+    ratio.x = factor;
+    params.cell_period.x = cells;
+  }
+  if ((params.tile_axes & 2) != 0) {
+    ratio.y = factor;
+    params.cell_period.y = cells;
+  }
+  if ((params.tile_axes & 4) != 0) {
+    ratio.z = factor;
+    params.cell_period.z = cells;
+  }
+  return ratio;
+}
+
+static inline float voronoi_rescale(float coord, float4 ratio)
+{
+  return coord;
+}
+
+static inline float2 voronoi_rescale(float2 coord, float4 ratio)
+{
+  coord.x *= ratio.x;
+  coord.y *= ratio.y;
+  return coord;
+}
+
+static inline float3 voronoi_rescale(float3 coord, float4 ratio)
+{
+  coord.x *= ratio.x;
+  coord.y *= ratio.y;
+  coord.z *= ratio.z;
+  return coord;
+}
+
+static inline float4 voronoi_rescale(float4 coord, float4 ratio)
+{
+  coord.x *= ratio.x;
+  coord.y *= ratio.y;
+  coord.z *= ratio.z;
+  return coord;
+}
+
+static float voronoi_key(const VoronoiParams &params, const float cell)
+{
+  const int period = params.cell_period.w;
+  if (period <= 0) {
+    return cell;
+  }
+  const double m = std::fmod(double(cell), double(period));
+  return m == 0.0 ? 0.0f : float(m < 0.0 ? m + period : m);
+}
+
+template<typename T> static T voronoi_key(const VoronoiParams &params, T cell)
+{
+  for (int axis = 0; axis < T::type_length; axis++) {
+    cell[axis] = periodic::wrap_cell(cell[axis], params.cell_period[axis]);
+  }
+  return cell;
+}
+
 VoronoiOutput voronoi_f1(const VoronoiParams &params, const float coord)
 {
   float cellPosition = floorf(coord);
@@ -1293,7 +1565,7 @@ VoronoiOutput voronoi_f1(const VoronoiParams &params, const float coord)
   for (int i = -1; i <= 1; i++) {
     float cellOffset = i;
     float pointPosition = cellOffset +
-                          hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+                          hash_float_to_float(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
     float distanceToPoint = voronoi_distance(pointPosition, localPosition);
     if (distanceToPoint < minDistance) {
       targetOffset = cellOffset;
@@ -1304,7 +1576,7 @@ VoronoiOutput voronoi_f1(const VoronoiParams &params, const float coord)
 
   VoronoiOutput octave;
   octave.distance = minDistance;
-  octave.color = hash_float_to_float3(cellPosition + targetOffset);
+  octave.color = hash_float_to_float3(voronoi_key(params, cellPosition + targetOffset));
   octave.position = voronoi_position(targetPosition + cellPosition);
   return octave;
 }
@@ -1323,7 +1595,7 @@ VoronoiOutput voronoi_smooth_f1(const VoronoiParams &params,
   for (int i = -2; i <= 2; i++) {
     float cellOffset = i;
     float pointPosition = cellOffset +
-                          hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+                          hash_float_to_float(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
     float distanceToPoint = voronoi_distance(pointPosition, localPosition);
     h = h == -1.0f ?
             1.0f :
@@ -1332,7 +1604,7 @@ VoronoiOutput voronoi_smooth_f1(const VoronoiParams &params,
     float correctionFactor = params.smoothness * h * (1.0f - h);
     smoothDistance = mix(smoothDistance, distanceToPoint, h) - correctionFactor;
     correctionFactor /= 1.0f + 3.0f * params.smoothness;
-    float3 cellColor = hash_float_to_float3(cellPosition + cellOffset);
+    float3 cellColor = hash_float_to_float3(voronoi_key(params, cellPosition + cellOffset));
     if (calc_color) {
       /* Only compute Color output if necessary, as it is very expensive. */
       smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
@@ -1361,7 +1633,7 @@ VoronoiOutput voronoi_f2(const VoronoiParams &params, const float coord)
   for (int i = -1; i <= 1; i++) {
     float cellOffset = i;
     float pointPosition = cellOffset +
-                          hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+                          hash_float_to_float(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
     float distanceToPoint = voronoi_distance(pointPosition, localPosition);
     if (distanceToPoint < distanceF1) {
       distanceF2 = distanceF1;
@@ -1380,7 +1652,7 @@ VoronoiOutput voronoi_f2(const VoronoiParams &params, const float coord)
 
   VoronoiOutput octave;
   octave.distance = distanceF2;
-  octave.color = hash_float_to_float3(cellPosition + offsetF2);
+  octave.color = hash_float_to_float3(voronoi_key(params, cellPosition + offsetF2));
   octave.position = voronoi_position(positionF2 + cellPosition);
   return octave;
 }
@@ -1390,17 +1662,19 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float coord)
   float cellPosition = floorf(coord);
   float localPosition = coord - cellPosition;
 
-  float midPointPosition = hash_float_to_float(cellPosition) * params.randomness;
-  float leftPointPosition = -1.0f + hash_float_to_float(cellPosition - 1.0f) * params.randomness;
-  float rightPointPosition = 1.0f + hash_float_to_float(cellPosition + 1.0f) * params.randomness;
+  float midPointPosition = hash_float_to_float(voronoi_key(params, cellPosition)) * params.randomness;
+  float leftPointPosition = -1.0f + hash_float_to_float(voronoi_key(params, cellPosition - 1.0f)) * params.randomness;
+  float rightPointPosition = 1.0f + hash_float_to_float(voronoi_key(params, cellPosition + 1.0f)) * params.randomness;
   float distanceToMidLeft = fabsf((midPointPosition + leftPointPosition) / 2.0f - localPosition);
   float distanceToMidRight = fabsf((midPointPosition + rightPointPosition) / 2.0f - localPosition);
 
   return math::min(distanceToMidLeft, distanceToMidRight);
 }
 
-float voronoi_n_sphere_radius(const VoronoiParams &params, const float coord)
+float voronoi_n_sphere_radius(const VoronoiParams &base_params, const float input_coord)
 {
+  VoronoiParams params = base_params;
+  const float coord = voronoi_rescale(input_coord, voronoi_octave_ratio(params, 1.0f));
   float cellPosition = floorf(coord);
   float localPosition = coord - cellPosition;
 
@@ -1410,7 +1684,7 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float coord)
   for (int i = -1; i <= 1; i++) {
     float cellOffset = i;
     float pointPosition = cellOffset +
-                          hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+                          hash_float_to_float(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
     float distanceToPoint = fabsf(pointPosition - localPosition);
     if (distanceToPoint < minDistance) {
       minDistance = distanceToPoint;
@@ -1427,7 +1701,7 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float coord)
     }
     float cellOffset = i + closestPointOffset;
     float pointPosition = cellOffset +
-                          hash_float_to_float(cellPosition + cellOffset) * params.randomness;
+                          hash_float_to_float(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
     float distanceToPoint = fabsf(closestPoint - pointPosition);
     if (distanceToPoint < minDistance) {
       minDistance = distanceToPoint;
@@ -1458,7 +1732,7 @@ VoronoiOutput voronoi_f1(const VoronoiParams &params, const float2 coord)
     for (int i = -1; i <= 1; i++) {
       int2 cellOffset(i, j);
       float2 pointPosition = float2(cellOffset) +
-                             hash_int2_to_float2(cellPosition + cellOffset) * params.randomness;
+                             hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
       float distanceToPoint = voronoi_distance_bound(pointPosition, localPosition, params);
       if (distanceToPoint < minDistance) {
         targetOffset = cellOffset;
@@ -1470,7 +1744,7 @@ VoronoiOutput voronoi_f1(const VoronoiParams &params, const float2 coord)
 
   VoronoiOutput octave;
   octave.distance = voronoi_distance(targetPosition, localPosition, params);
-  octave.color = hash_int2_to_float3(cellPosition + targetOffset);
+  octave.color = hash_int2_to_float3(voronoi_key(params, cellPosition + targetOffset));
   octave.position = voronoi_position(targetPosition + cellPosition_f);
   return octave;
 }
@@ -1491,7 +1765,7 @@ VoronoiOutput voronoi_smooth_f1(const VoronoiParams &params,
     for (int i = -2; i <= 2; i++) {
       int2 cellOffset(i, j);
       float2 pointPosition = float2(cellOffset) +
-                             hash_int2_to_float2(cellPosition + cellOffset) * params.randomness;
+                             hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
       float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
       h = h == -1.0f ?
               1.0f :
@@ -1503,7 +1777,7 @@ VoronoiOutput voronoi_smooth_f1(const VoronoiParams &params,
       correctionFactor /= 1.0f + 3.0f * params.smoothness;
       if (calc_color) {
         /* Only compute Color output if necessary, as it is very expensive. */
-        float3 cellColor = hash_int2_to_float3(cellPosition + cellOffset);
+        float3 cellColor = hash_int2_to_float3(voronoi_key(params, cellPosition + cellOffset));
         smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
       }
       smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
@@ -1533,7 +1807,7 @@ VoronoiOutput voronoi_f2(const VoronoiParams &params, const float2 coord)
     for (int i = -1; i <= 1; i++) {
       int2 cellOffset(i, j);
       float2 pointPosition = float2(cellOffset) +
-                             hash_int2_to_float2(cellPosition + cellOffset) * params.randomness;
+                             hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
       float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
       if (distanceToPoint < distanceF1) {
         distanceF2 = distanceF1;
@@ -1553,7 +1827,7 @@ VoronoiOutput voronoi_f2(const VoronoiParams &params, const float2 coord)
 
   VoronoiOutput octave;
   octave.distance = distanceF2;
-  octave.color = hash_int2_to_float3(cellPosition + offsetF2);
+  octave.color = hash_int2_to_float3(voronoi_key(params, cellPosition + offsetF2));
   octave.position = voronoi_position(positionF2 + cellPosition_f);
   return octave;
 }
@@ -1570,7 +1844,7 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float2 coord)
     for (int i = -1; i <= 1; i++) {
       int2 cellOffset(i, j);
       float2 vectorToPoint = float2(cellOffset) +
-                             hash_int2_to_float2(cellPosition + cellOffset) * params.randomness -
+                             hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) * params.randomness -
                              localPosition;
       float distanceToPoint = math::dot(vectorToPoint, vectorToPoint);
       if (distanceToPoint < minDistance) {
@@ -1585,7 +1859,7 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float2 coord)
     for (int i = -1; i <= 1; i++) {
       int2 cellOffset(i, j);
       float2 vectorToPoint = float2(cellOffset) +
-                             hash_int2_to_float2(cellPosition + cellOffset) * params.randomness -
+                             hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) * params.randomness -
                              localPosition;
       float2 perpendicularToEdge = vectorToPoint - vectorToClosest;
       if (math::dot(perpendicularToEdge, perpendicularToEdge) > 0.0001f) {
@@ -1599,8 +1873,10 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float2 coord)
   return minDistance;
 }
 
-float voronoi_n_sphere_radius(const VoronoiParams &params, const float2 coord)
+float voronoi_n_sphere_radius(const VoronoiParams &base_params, const float2 input_coord)
 {
+  VoronoiParams params = base_params;
+  const float2 coord = voronoi_rescale(input_coord, voronoi_octave_ratio(params, 1.0f));
   float2 cellPosition_f = math::floor(coord);
   float2 localPosition = coord - cellPosition_f;
   int2 cellPosition = int2(cellPosition_f);
@@ -1612,7 +1888,7 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float2 coord)
     for (int i = -1; i <= 1; i++) {
       int2 cellOffset(i, j);
       float2 pointPosition = float2(cellOffset) +
-                             hash_int2_to_float2(cellPosition + cellOffset) * params.randomness;
+                             hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
       float distanceToPointSq = math::length_squared(pointPosition - localPosition);
       if (distanceToPointSq < minDistanceSq) {
         minDistanceSq = distanceToPointSq;
@@ -1631,7 +1907,7 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float2 coord)
       }
       int2 cellOffset = int2(i, j) + closestPointOffset;
       float2 pointPosition = float2(cellOffset) +
-                             hash_int2_to_float2(cellPosition + cellOffset) * params.randomness;
+                             hash_int2_to_float2(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
       float distanceToPointSq = math::length_squared(closestPoint - pointPosition);
       if (distanceToPointSq < minDistanceSq) {
         minDistanceSq = distanceToPointSq;
@@ -1664,7 +1940,7 @@ VoronoiOutput voronoi_f1(const VoronoiParams &params, const float3 coord)
       for (int i = -1; i <= 1; i++) {
         int3 cellOffset(i, j, k);
         float3 pointPosition = float3(cellOffset) +
-                               hash_int3_to_float3(cellPosition + cellOffset) * params.randomness;
+                               hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
         float distanceToPoint = voronoi_distance_bound(pointPosition, localPosition, params);
         if (distanceToPoint < minDistance) {
           targetOffset = cellOffset;
@@ -1677,7 +1953,7 @@ VoronoiOutput voronoi_f1(const VoronoiParams &params, const float3 coord)
 
   VoronoiOutput octave;
   octave.distance = voronoi_distance(targetPosition, localPosition, params);
-  octave.color = hash_int3_to_float3(cellPosition + targetOffset);
+  octave.color = hash_int3_to_float3(voronoi_key(params, cellPosition + targetOffset));
   octave.position = voronoi_position(targetPosition + cellPosition_f);
   return octave;
 }
@@ -1699,7 +1975,7 @@ VoronoiOutput voronoi_smooth_f1(const VoronoiParams &params,
       for (int i = -2; i <= 2; i++) {
         int3 cellOffset(i, j, k);
         float3 pointPosition = float3(cellOffset) +
-                               hash_int3_to_float3(cellPosition + cellOffset) * params.randomness;
+                               hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
         float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
         h = h == -1.0f ?
                 1.0f :
@@ -1711,7 +1987,7 @@ VoronoiOutput voronoi_smooth_f1(const VoronoiParams &params,
         correctionFactor /= 1.0f + 3.0f * params.smoothness;
         if (calc_color) {
           /* Only compute Color output if necessary, as it is very expensive. */
-          float3 cellColor = hash_int3_to_float3(cellPosition + cellOffset);
+          float3 cellColor = hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset));
           smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
         }
         smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
@@ -1743,7 +2019,7 @@ VoronoiOutput voronoi_f2(const VoronoiParams &params, const float3 coord)
       for (int i = -1; i <= 1; i++) {
         int3 cellOffset(i, j, k);
         float3 pointPosition = float3(cellOffset) +
-                               hash_int3_to_float3(cellPosition + cellOffset) * params.randomness;
+                               hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
         float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
         if (distanceToPoint < distanceF1) {
           distanceF2 = distanceF1;
@@ -1764,7 +2040,7 @@ VoronoiOutput voronoi_f2(const VoronoiParams &params, const float3 coord)
 
   VoronoiOutput octave;
   octave.distance = distanceF2;
-  octave.color = hash_int3_to_float3(cellPosition + offsetF2);
+  octave.color = hash_int3_to_float3(voronoi_key(params, cellPosition + offsetF2));
   octave.position = voronoi_position(positionF2 + cellPosition_f);
   return octave;
 }
@@ -1782,7 +2058,7 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float3 coord)
       for (int i = -1; i <= 1; i++) {
         int3 cellOffset(i, j, k);
         float3 vectorToPoint = float3(cellOffset) +
-                               hash_int3_to_float3(cellPosition + cellOffset) * params.randomness -
+                               hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) * params.randomness -
                                localPosition;
         float distanceToPoint = math::dot(vectorToPoint, vectorToPoint);
         if (distanceToPoint < minDistance) {
@@ -1799,7 +2075,7 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float3 coord)
       for (int i = -1; i <= 1; i++) {
         int3 cellOffset(i, j, k);
         float3 vectorToPoint = float3(cellOffset) +
-                               hash_int3_to_float3(cellPosition + cellOffset) * params.randomness -
+                               hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) * params.randomness -
                                localPosition;
         float3 perpendicularToEdge = vectorToPoint - vectorToClosest;
         if (math::dot(perpendicularToEdge, perpendicularToEdge) > 0.0001f) {
@@ -1814,8 +2090,10 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float3 coord)
   return minDistance;
 }
 
-float voronoi_n_sphere_radius(const VoronoiParams &params, const float3 coord)
+float voronoi_n_sphere_radius(const VoronoiParams &base_params, const float3 input_coord)
 {
+  VoronoiParams params = base_params;
+  const float3 coord = voronoi_rescale(input_coord, voronoi_octave_ratio(params, 1.0f));
   float3 cellPosition_f = math::floor(coord);
   float3 localPosition = coord - cellPosition_f;
   int3 cellPosition = int3(cellPosition_f);
@@ -1828,7 +2106,7 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float3 coord)
       for (int i = -1; i <= 1; i++) {
         int3 cellOffset(i, j, k);
         float3 pointPosition = float3(cellOffset) +
-                               hash_int3_to_float3(cellPosition + cellOffset) * params.randomness;
+                               hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
         float distanceToPointSq = math::length_squared(pointPosition - localPosition);
         if (distanceToPointSq < minDistanceSq) {
           minDistanceSq = distanceToPointSq;
@@ -1849,7 +2127,7 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float3 coord)
         }
         int3 cellOffset = int3(i, j, k) + closestPointOffset;
         float3 pointPosition = float3(cellOffset) +
-                               hash_int3_to_float3(cellPosition + cellOffset) * params.randomness;
+                               hash_int3_to_float3(voronoi_key(params, cellPosition + cellOffset)) * params.randomness;
         float distanceToPointSq = math::length_squared(closestPoint - pointPosition);
         if (distanceToPointSq < minDistanceSq) {
           minDistanceSq = distanceToPointSq;
@@ -1884,7 +2162,7 @@ VoronoiOutput voronoi_f1(const VoronoiParams &params, const float4 coord)
         for (int i = -1; i <= 1; i++) {
           int4 cellOffset(i, j, k, u);
           float4 pointPosition = float4(cellOffset) +
-                                 hash_int4_to_float4(cellPosition + cellOffset) *
+                                 hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                      params.randomness;
           float distanceToPoint = voronoi_distance_bound(pointPosition, localPosition, params);
           if (distanceToPoint < minDistance) {
@@ -1899,7 +2177,7 @@ VoronoiOutput voronoi_f1(const VoronoiParams &params, const float4 coord)
 
   VoronoiOutput octave;
   octave.distance = voronoi_distance(targetPosition, localPosition, params);
-  octave.color = hash_int4_to_float3(cellPosition + targetOffset);
+  octave.color = hash_int4_to_float3(voronoi_key(params, cellPosition + targetOffset));
   octave.position = voronoi_position(targetPosition + cellPosition_f);
   return octave;
 }
@@ -1922,7 +2200,7 @@ VoronoiOutput voronoi_smooth_f1(const VoronoiParams &params,
         for (int i = -2; i <= 2; i++) {
           int4 cellOffset(i, j, k, u);
           float4 pointPosition = float4(cellOffset) +
-                                 hash_int4_to_float4(cellPosition + cellOffset) *
+                                 hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                      params.randomness;
           float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
           h = h == -1.0f ?
@@ -1935,7 +2213,7 @@ VoronoiOutput voronoi_smooth_f1(const VoronoiParams &params,
           correctionFactor /= 1.0f + 3.0f * params.smoothness;
           if (calc_color) {
             /* Only compute Color output if necessary, as it is very expensive. */
-            float3 cellColor = hash_int4_to_float3(cellPosition + cellOffset);
+            float3 cellColor = hash_int4_to_float3(voronoi_key(params, cellPosition + cellOffset));
             smoothColor = mix(smoothColor, cellColor, h) - correctionFactor;
           }
           smoothPosition = mix(smoothPosition, pointPosition, h) - correctionFactor;
@@ -1969,7 +2247,7 @@ VoronoiOutput voronoi_f2(const VoronoiParams &params, const float4 coord)
         for (int i = -1; i <= 1; i++) {
           int4 cellOffset(i, j, k, u);
           float4 pointPosition = float4(cellOffset) +
-                                 hash_int4_to_float4(cellPosition + cellOffset) *
+                                 hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                      params.randomness;
           float distanceToPoint = voronoi_distance(pointPosition, localPosition, params);
           if (distanceToPoint < distanceF1) {
@@ -1992,7 +2270,7 @@ VoronoiOutput voronoi_f2(const VoronoiParams &params, const float4 coord)
 
   VoronoiOutput octave;
   octave.distance = distanceF2;
-  octave.color = hash_int4_to_float3(cellPosition + offsetF2);
+  octave.color = hash_int4_to_float3(voronoi_key(params, cellPosition + offsetF2));
   octave.position = voronoi_position(positionF2 + cellPosition_f);
   return octave;
 }
@@ -2011,7 +2289,7 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float4 coord)
         for (int i = -1; i <= 1; i++) {
           int4 cellOffset(i, j, k, u);
           float4 vectorToPoint = float4(cellOffset) +
-                                 hash_int4_to_float4(cellPosition + cellOffset) *
+                                 hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                      params.randomness -
                                  localPosition;
           float distanceToPoint = math::dot(vectorToPoint, vectorToPoint);
@@ -2031,7 +2309,7 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float4 coord)
         for (int i = -1; i <= 1; i++) {
           int4 cellOffset(i, j, k, u);
           float4 vectorToPoint = float4(cellOffset) +
-                                 hash_int4_to_float4(cellPosition + cellOffset) *
+                                 hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                      params.randomness -
                                  localPosition;
           float4 perpendicularToEdge = vectorToPoint - vectorToClosest;
@@ -2048,8 +2326,10 @@ float voronoi_distance_to_edge(const VoronoiParams &params, const float4 coord)
   return minDistance;
 }
 
-float voronoi_n_sphere_radius(const VoronoiParams &params, const float4 coord)
+float voronoi_n_sphere_radius(const VoronoiParams &base_params, const float4 input_coord)
 {
+  VoronoiParams params = base_params;
+  const float4 coord = voronoi_rescale(input_coord, voronoi_octave_ratio(params, 1.0f));
   float4 cellPosition_f = math::floor(coord);
   float4 localPosition = coord - cellPosition_f;
   int4 cellPosition = int4(cellPosition_f);
@@ -2063,7 +2343,7 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float4 coord)
         for (int i = -1; i <= 1; i++) {
           int4 cellOffset(i, j, k, u);
           float4 pointPosition = float4(cellOffset) +
-                                 hash_int4_to_float4(cellPosition + cellOffset) *
+                                 hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                      params.randomness;
           float distanceToPointSq = math::length_squared(pointPosition - localPosition);
           if (distanceToPointSq < minDistanceSq) {
@@ -2087,7 +2367,7 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float4 coord)
           }
           int4 cellOffset = int4(i, j, k, u) + closestPointOffset;
           float4 pointPosition = float4(cellOffset) +
-                                 hash_int4_to_float4(cellPosition + cellOffset) *
+                                 hash_int4_to_float4(voronoi_key(params, cellPosition + cellOffset)) *
                                      params.randomness;
           float distanceToPointSq = math::length_squared(closestPoint - pointPosition);
           if (distanceToPointSq < minDistanceSq) {
@@ -2107,10 +2387,11 @@ float voronoi_n_sphere_radius(const VoronoiParams &params, const float4 coord)
 /* The fractalization logic is the same as for fBM Noise, except that some additions are replaced
  * by lerps. */
 template<typename T>
-VoronoiOutput fractal_voronoi_x_fx(const VoronoiParams &params,
+VoronoiOutput fractal_voronoi_x_fx(const VoronoiParams &base_params,
                                    const T coord,
                                    const bool calc_color /* Only used to optimize Smooth F1 */)
 {
+  VoronoiParams params = base_params;
   float amplitude = 1.0f;
   float max_amplitude = 0.0f;
   float scale = 1.0f;
@@ -2119,13 +2400,15 @@ VoronoiOutput fractal_voronoi_x_fx(const VoronoiParams &params,
   const bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceilf(params.detail); ++i) {
+    float4 ratio = voronoi_octave_ratio(params, scale);
     VoronoiOutput octave = (params.feature == NOISE_SHD_VORONOI_F2) ?
-                               voronoi_f2(params, coord * scale) :
+                               voronoi_f2(params, voronoi_rescale(coord * scale, ratio)) :
                            (params.feature == NOISE_SHD_VORONOI_SMOOTH_F1 &&
                             params.smoothness != 0.0f) ?
-                               voronoi_smooth_f1(params, coord * scale, calc_color) :
-                               voronoi_f1(params, coord * scale);
+                               voronoi_smooth_f1(params, voronoi_rescale(coord * scale, ratio), calc_color) :
+                               voronoi_f1(params, voronoi_rescale(coord * scale, ratio));
 
+    octave.position = octave.position / ratio;
     if (zero_input) {
       max_amplitude = 1.0f;
       output = octave;
@@ -2166,8 +2449,9 @@ VoronoiOutput fractal_voronoi_x_fx(const VoronoiParams &params,
 /* The fractalization logic is the same as for fBM Noise, except that some additions are replaced
  * by lerps. */
 template<typename T>
-float fractal_voronoi_distance_to_edge(const VoronoiParams &params, const T coord)
+float fractal_voronoi_distance_to_edge(const VoronoiParams &base_params, const T coord)
 {
+  VoronoiParams params = base_params;
   float amplitude = 1.0f;
   float max_amplitude = params.max_distance;
   float scale = 1.0f;
@@ -2176,7 +2460,8 @@ float fractal_voronoi_distance_to_edge(const VoronoiParams &params, const T coor
   const bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceilf(params.detail); ++i) {
-    const float octave_distance = voronoi_distance_to_edge(params, coord * scale);
+    float4 ratio = voronoi_octave_ratio(params, scale);
+    const float octave_distance = voronoi_distance_to_edge(params, voronoi_rescale(coord * scale, ratio));
 
     if (zero_input) {
       distance = octave_distance;
@@ -2395,7 +2680,10 @@ static float2 compute_2d_gabor_noise_cell(const float2 cell,
 static float2 compute_2d_gabor_noise(const float2 coordinates,
                                      const float frequency,
                                      const float isotropy,
-                                     const float base_orientation)
+                                     const float base_orientation,
+                                     const int tile_axes,
+                                     const int cells_x,
+                                     const int cells_y)
 {
   const float2 cell_position = math::floor(coordinates);
   const float2 local_position = coordinates - cell_position;
@@ -2404,7 +2692,13 @@ static float2 compute_2d_gabor_noise(const float2 coordinates,
   for (int j = -1; j <= 1; j++) {
     for (int i = -1; i <= 1; i++) {
       const float2 cell_offset = float2(i, j);
-      const float2 current_cell_position = cell_position + cell_offset;
+      float2 current_cell_position = cell_position + cell_offset;
+      if ((tile_axes & 1) != 0 && cells_x > 0) {
+        current_cell_position.x = periodic::wrap_cell_coord(current_cell_position.x, cells_x);
+      }
+      if ((tile_axes & 2) != 0 && cells_y > 0) {
+        current_cell_position.y = periodic::wrap_cell_coord(current_cell_position.y, cells_y);
+      }
       const float2 position_in_cell_space = local_position - cell_offset;
       sum += compute_2d_gabor_noise_cell(
           current_cell_position, position_in_cell_space, frequency, isotropy, base_orientation);
@@ -2514,7 +2808,11 @@ static float2 compute_3d_gabor_noise_cell(const float3 cell,
 static float2 compute_3d_gabor_noise(const float3 coordinates,
                                      const float frequency,
                                      const float isotropy,
-                                     const float3 base_orientation)
+                                     const float3 base_orientation,
+                                     const int tile_axes,
+                                     const int cells_x,
+                                     const int cells_y,
+                                     const int cells_z)
 {
   const float3 cell_position = math::floor(coordinates);
   const float3 local_position = coordinates - cell_position;
@@ -2524,7 +2822,16 @@ static float2 compute_3d_gabor_noise(const float3 coordinates,
     for (int j = -1; j <= 1; j++) {
       for (int i = -1; i <= 1; i++) {
         const float3 cell_offset = float3(i, j, k);
-        const float3 current_cell_position = cell_position + cell_offset;
+        float3 current_cell_position = cell_position + cell_offset;
+        if ((tile_axes & 1) != 0 && cells_x > 0) {
+          current_cell_position.x = periodic::wrap_cell_coord(current_cell_position.x, cells_x);
+        }
+        if ((tile_axes & 2) != 0 && cells_y > 0) {
+          current_cell_position.y = periodic::wrap_cell_coord(current_cell_position.y, cells_y);
+        }
+        if ((tile_axes & 4) != 0 && cells_z > 0) {
+          current_cell_position.z = periodic::wrap_cell_coord(current_cell_position.z, cells_z);
+        }
         const float3 position_in_cell_space = local_position - cell_offset;
         sum += compute_3d_gabor_noise_cell(
             current_cell_position, position_in_cell_space, frequency, isotropy, base_orientation);
@@ -2542,14 +2849,32 @@ void gabor(const float2 coordinates,
            const float orientation,
            float *r_value,
            float *r_phase,
-           float *r_intensity)
+           float *r_intensity,
+           const int tile_axes)
 {
-  const float2 scaled_coordinates = coordinates * scale;
+  float2 periodic_coordinates = coordinates;
+  if ((tile_axes & 1) != 0) {
+    periodic_coordinates.x = periodic::wrap_period(periodic_coordinates.x);
+  }
+  if ((tile_axes & 2) != 0) {
+    periodic_coordinates.y = periodic::wrap_period(periodic_coordinates.y);
+  }
+  const float scale_x = periodic::axis_frequency(scale, (tile_axes & 1) != 0);
+  const float scale_y = periodic::axis_frequency(scale, (tile_axes & 2) != 0);
+  const int cells_x = periodic::axis_cells(scale, (tile_axes & 1) != 0);
+  const int cells_y = periodic::axis_cells(scale, (tile_axes & 2) != 0);
+  const float2 scaled_coordinates(periodic_coordinates.x * scale_x,
+                                  periodic_coordinates.y * scale_y);
   const float isotropy = 1.0f - math::clamp(anisotropy, 0.0f, 1.0f);
   const float sanitized_frequency = math::max(0.001f, frequency);
 
-  const float2 phasor = compute_2d_gabor_noise(
-      scaled_coordinates, sanitized_frequency, isotropy, orientation);
+  const float2 phasor = compute_2d_gabor_noise(scaled_coordinates,
+                                               sanitized_frequency,
+                                               isotropy,
+                                               orientation,
+                                               tile_axes,
+                                               cells_x,
+                                               cells_y);
   const float standard_deviation = compute_2d_gabor_standard_deviation();
 
   /* Normalize the noise by dividing by six times the standard deviation, which was determined
@@ -2581,15 +2906,40 @@ void gabor(const float3 coordinates,
            const float3 orientation,
            float *r_value,
            float *r_phase,
-           float *r_intensity)
+           float *r_intensity,
+           const int tile_axes)
 {
-  const float3 scaled_coordinates = coordinates * scale;
+  float3 periodic_coordinates = coordinates;
+  if ((tile_axes & 1) != 0) {
+    periodic_coordinates.x = periodic::wrap_period(periodic_coordinates.x);
+  }
+  if ((tile_axes & 2) != 0) {
+    periodic_coordinates.y = periodic::wrap_period(periodic_coordinates.y);
+  }
+  if ((tile_axes & 4) != 0) {
+    periodic_coordinates.z = periodic::wrap_period(periodic_coordinates.z);
+  }
+  const float scale_x = periodic::axis_frequency(scale, (tile_axes & 1) != 0);
+  const float scale_y = periodic::axis_frequency(scale, (tile_axes & 2) != 0);
+  const float scale_z = periodic::axis_frequency(scale, (tile_axes & 4) != 0);
+  const int cells_x = periodic::axis_cells(scale, (tile_axes & 1) != 0);
+  const int cells_y = periodic::axis_cells(scale, (tile_axes & 2) != 0);
+  const int cells_z = periodic::axis_cells(scale, (tile_axes & 4) != 0);
+  const float3 scaled_coordinates(periodic_coordinates.x * scale_x,
+                                  periodic_coordinates.y * scale_y,
+                                  periodic_coordinates.z * scale_z);
   const float isotropy = 1.0f - math::clamp(anisotropy, 0.0f, 1.0f);
   const float sanitized_frequency = math::max(0.001f, frequency);
 
   const float3 normalized_orientation = math::normalize(orientation);
-  const float2 phasor = compute_3d_gabor_noise(
-      scaled_coordinates, sanitized_frequency, isotropy, normalized_orientation);
+  const float2 phasor = compute_3d_gabor_noise(scaled_coordinates,
+                                               sanitized_frequency,
+                                               isotropy,
+                                               normalized_orientation,
+                                               tile_axes,
+                                               cells_x,
+                                               cells_y,
+                                               cells_z);
   const float standard_deviation = compute_3d_gabor_standard_deviation();
 
   /* Normalize the noise by dividing by six times the standard deviation, which was determined

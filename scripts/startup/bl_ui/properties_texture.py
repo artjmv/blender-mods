@@ -76,7 +76,7 @@ class TEXTURE_PT_preview(TextureButtonsPanel, Panel):
     @classmethod
     def poll(cls, context):
         tex = context.texture
-        return tex and (tex.type != 'NONE' or tex.use_nodes) and (context.engine in cls.COMPAT_ENGINES)
+        return tex and tex.type != 'NONE' and (context.engine in cls.COMPAT_ENGINES)
 
     def draw(self, context):
         layout = self.layout
@@ -94,6 +94,46 @@ class TEXTURE_PT_preview(TextureButtonsPanel, Panel):
         idblock = context_tex_datablock(context)
         if isinstance(idblock, Brush):
             layout.prop(tex, "use_preview_alpha")
+
+
+class TEXTURE_PT_evaluation(TextureButtonsPanel, Panel):
+    bl_label = "Texture Evaluation"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {
+        'BLENDER_RENDER',
+        'BLENDER_EEVEE',
+        'BLENDER_WORKBENCH',
+    }
+
+    @classmethod
+    def poll(cls, context):
+        tex = context.texture
+        return tex is not None and tex.type != 'NONE' and (context.engine in cls.COMPAT_ENGINES)
+
+    def draw(self, context):
+        layout = self.layout
+        tex = context.texture
+
+        col = layout.column(align=True)
+        col.prop(tex, "eval_backend", text="Backend")
+        col.prop(tex, "eval_precision", text="Precision")
+
+        if context.preferences.view.show_developer_ui:
+            box = layout.box()
+            box.label(text="Diagnostics", icon='INFO')
+            used = {0: "None", 1: "CPU", 2: "GPU"}.get(tex.eval_backend_used, "Unknown")
+            requested = {0: "Auto", 1: "CPU", 2: "GPU"}.get(tex.eval_backend_requested,
+                                                                   "Unknown")
+            col = box.column(align=True)
+            col.label(text="Backend requested: " + requested)
+            col.label(text="Backend used: " + used)
+            col.label(text="Nodes evaluated: %d" % tex.eval_nodes)
+            col.label(text="Compile: %.2f ms" % tex.eval_compile_time)
+            col.label(text="Evaluate: %.2f ms" % tex.eval_eval_time)
+            col.label(text="Transfer: %.2f ms" % tex.eval_transfer_time)
+            col.label(text="VRAM (est.): %.2f MB" % tex.eval_vram_mb)
+            col.label(text="Cache hit: " + ("Yes" if tex.eval_cache_hit else "No"))
+            col.label(text="Fallback reason: %d" % tex.eval_fallback_reason)
 
 
 class TEXTURE_PT_context(TextureButtonsPanel, Panel):
@@ -139,6 +179,11 @@ class TEXTURE_PT_context(TextureButtonsPanel, Panel):
                 split.label(text="Type")
                 split.prop(tex, "type", text="")
 
+                if tex.type == 'NODES':
+                    split = col.split(factor=0.2)
+                    split.label(text="Output")
+                    split.prop(tex, "output", text="")
+
 
 class TEXTURE_PT_node(TextureButtonsPanel, Panel):
     bl_label = "Node"
@@ -170,7 +215,7 @@ class TextureTypePanel(TextureButtonsPanel):
     def poll(cls, context):
         tex = context.texture
         engine = context.engine
-        return tex and ((tex.type == cls.tex_type and not tex.use_nodes) and (engine in cls.COMPAT_ENGINES))
+        return tex and (tex.type == cls.tex_type and engine in cls.COMPAT_ENGINES)
 
 
 class TEXTURE_PT_clouds(TextureTypePanel, Panel):
@@ -849,7 +894,7 @@ class TextureColorsPoll:
     @classmethod
     def poll(cls, context):
         tex = context.texture
-        return tex and (tex.type != 'NONE' or tex.use_nodes) and (context.engine in cls.COMPAT_ENGINES)
+        return tex and tex.type != 'NONE' and (context.engine in cls.COMPAT_ENGINES)
 
 
 class TEXTURE_PT_colors(TextureButtonsPanel, TextureColorsPoll, Panel):
@@ -968,6 +1013,7 @@ classes = (
     TEXTURE_MT_context_menu,
     TEXTURE_UL_texslots,
     TEXTURE_PT_preview,
+    TEXTURE_PT_evaluation,
     TEXTURE_PT_context,
     TEXTURE_PT_node,
     TEXTURE_PT_clouds,

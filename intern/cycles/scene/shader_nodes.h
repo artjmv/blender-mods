@@ -261,6 +261,7 @@ class GradientTextureNode : public TextureNode {
   SHADER_NODE_CLASS(GradientTextureNode)
 
   NODE_SOCKET_API(NodeGradientType, gradient_type)
+  NODE_SOCKET_API(int, tile_axes)
   NODE_SOCKET_API(float3, vector)
 };
 
@@ -269,6 +270,7 @@ class NoiseTextureNode : public TextureNode {
   SHADER_NODE_CLASS(NoiseTextureNode)
 
   NODE_SOCKET_API(int, dimensions)
+  NODE_SOCKET_API(int, tile_axes)
   NODE_SOCKET_API(NodeNoiseType, type)
   NODE_SOCKET_API(bool, use_normalize)
   NODE_SOCKET_API(float, w)
@@ -287,6 +289,7 @@ class GaborTextureNode : public TextureNode {
   SHADER_NODE_CLASS(GaborTextureNode)
 
   NODE_SOCKET_API(NodeGaborType, type)
+  NODE_SOCKET_API(int, tile_axes)
   NODE_SOCKET_API(float3, vector)
   NODE_SOCKET_API(float, scale)
   NODE_SOCKET_API(float, frequency)
@@ -312,6 +315,7 @@ class VoronoiTextureNode : public TextureNode {
   }
 
   NODE_SOCKET_API(int, dimensions)
+  NODE_SOCKET_API(int, tile_axes)
   NODE_SOCKET_API(NodeVoronoiDistanceMetric, metric)
   NODE_SOCKET_API(NodeVoronoiFeature, feature)
   NODE_SOCKET_API(bool, use_normalize)
@@ -334,6 +338,7 @@ class WaveTextureNode : public TextureNode {
   NODE_SOCKET_API(NodeWaveBandsDirection, bands_direction)
   NODE_SOCKET_API(NodeWaveRingsDirection, rings_direction)
   NODE_SOCKET_API(NodeWaveProfile, profile)
+  NODE_SOCKET_API(int, tile_axes)
 
   NODE_SOCKET_API(float, scale)
   NODE_SOCKET_API(float, distortion)
@@ -349,6 +354,7 @@ class MagicTextureNode : public TextureNode {
   SHADER_NODE_CLASS(MagicTextureNode)
 
   NODE_SOCKET_API(int, depth)
+  NODE_SOCKET_API(int, tile_axes)
   NODE_SOCKET_API(float3, vector)
   NODE_SOCKET_API(float, scale)
   NODE_SOCKET_API(float, distortion)
@@ -362,6 +368,101 @@ class CheckerTextureNode : public TextureNode {
   NODE_SOCKET_API(float3, color1)
   NODE_SOCKET_API(float3, color2)
   NODE_SOCKET_API(float, scale)
+  NODE_SOCKET_API(int, tile_axes)
+};
+
+class TextureClassicNode : public ShaderNode {
+ public:
+  SHADER_NODE_CLASS(TextureClassicNode)
+
+  NODE_SOCKET_API(int, variant)
+  NODE_SOCKET_API(int, noise_basis)
+  NODE_SOCKET_API(int, noise_basis2)
+  NODE_SOCKET_API(int, noise_type)
+  NODE_SOCKET_API(int, noise_depth)
+  NODE_SOCKET_API(int, stype)
+  NODE_SOCKET_API(int, vn_distm)
+  NODE_SOCKET_API(int, vn_coltype)
+  NODE_SOCKET_API(int, flags)
+  NODE_SOCKET_API(int, tile_x)
+  NODE_SOCKET_API(int, tile_y)
+  NODE_SOCKET_API(int, brick_offset_freq)
+  NODE_SOCKET_API(int, brick_squash_freq)
+  NODE_SOCKET_API(float, contrast)
+  NODE_SOCKET_API(float, bright)
+  NODE_SOCKET_API(float, saturation)
+  NODE_SOCKET_API(float, rfac)
+  NODE_SOCKET_API(float, gfac)
+  NODE_SOCKET_API(float, bfac)
+  NODE_SOCKET_API(float, turbul)
+  NODE_SOCKET_API(float, dist_amount)
+  NODE_SOCKET_API(float, vn_w1)
+  NODE_SOCKET_API(float, vn_w2)
+  NODE_SOCKET_API(float, vn_w3)
+  NODE_SOCKET_API(float, vn_w4)
+  NODE_SOCKET_API(float, vn_mexp)
+  NODE_SOCKET_API(float, ns_outscale)
+  NODE_SOCKET_API(float, mg_H)
+  NODE_SOCKET_API(float, mg_lacunarity)
+  NODE_SOCKET_API(float, mg_octaves)
+  NODE_SOCKET_API(float, mg_offset)
+  NODE_SOCKET_API(float, mg_gain)
+  NODE_SOCKET_API(float, brick_offset)
+  NODE_SOCKET_API(float, brick_squash)
+  NODE_SOCKET_API(float3, vector)
+  NODE_SOCKET_API(float3, color1)
+  NODE_SOCKET_API(float3, color2)
+  NODE_SOCKET_API(float3, color3)
+  NODE_SOCKET_API(float, f1)
+  NODE_SOCKET_API(float, f2)
+  NODE_SOCKET_API(float, f3)
+  NODE_SOCKET_API(float, f4)
+  NODE_SOCKET_API(float, f5)
+  NODE_SOCKET_API(float, f6)
+  NODE_SOCKET_API(float, f7)
+  NODE_SOCKET_API(float, f8)
+  NODE_SOCKET_API(float, f9)
+  NODE_SOCKET_API(float, f10)
+};
+
+class TextureShapeNode : public ShaderNode {
+ public:
+  SHADER_NODE_CLASS(TextureShapeNode)
+
+  NODE_SOCKET_API(int, shape)
+  NODE_SOCKET_API(int, tile_flags)
+  NODE_SOCKET_API(float3, vector)
+  NODE_SOCKET_API(float3, position)
+  NODE_SOCKET_API(float3, size)
+  NODE_SOCKET_API(float, rotation)
+  NODE_SOCKET_API(float, softness)
+  NODE_SOCKET_API(float, sides)
+  NODE_SOCKET_API(float, points)
+  NODE_SOCKET_API(float, inner_radius)
+  NODE_SOCKET_API(float, outer_radius)
+  NODE_SOCKET_API(float, roundness)
+  NODE_SOCKET_API(float, corner_radius)
+  NODE_SOCKET_API(float, thickness)
+  NODE_SOCKET_API(float, start_angle)
+  NODE_SOCKET_API(float, sweep_angle)
+  NODE_SOCKET_API(float, offset)
+  NODE_SOCKET_API(float, falloff)
+  NODE_SOCKET_API(float, profile_height)
+  NODE_SOCKET_API(float, sharpness)
+  NODE_SOCKET_API(float, sigma)
+  NODE_SOCKET_API(float, intensity)
+  NODE_SOCKET_API(float, phase)
+  NODE_SOCKET_API(float, repetitions)
+  NODE_SOCKET_API(float, frequency)
+  NODE_SOCKET_API(float, amplitude)
+  NODE_SOCKET_API(float, contrast)
+  NODE_SOCKET_API(float, distribution)
+  NODE_SOCKET_API(float, exponent)
+  NODE_SOCKET_API(float, bevel_width)
+  NODE_SOCKET_API(float, bevel_profile)
+  NODE_SOCKET_API(float, head_width)
+  NODE_SOCKET_API(float, head_length)
+  NODE_SOCKET_API(float, shaft_width)
 };
 
 class BrickTextureNode : public TextureNode {
@@ -372,6 +473,7 @@ class BrickTextureNode : public TextureNode {
   NODE_SOCKET_API(float, squash)
   NODE_SOCKET_API(int, offset_frequency)
   NODE_SOCKET_API(int, squash_frequency)
+  NODE_SOCKET_API(int, tile_axes)
 
   NODE_SOCKET_API(float3, color1)
   NODE_SOCKET_API(float3, color2)
@@ -410,6 +512,7 @@ class WhiteNoiseTextureNode : public ShaderNode {
   SHADER_NODE_CLASS(WhiteNoiseTextureNode)
 
   NODE_SOCKET_API(int, dimensions)
+  NODE_SOCKET_API(int, tile_axes)
   NODE_SOCKET_API(float3, vector)
   NODE_SOCKET_API(float, w)
 };

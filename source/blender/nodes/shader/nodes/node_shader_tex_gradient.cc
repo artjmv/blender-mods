@@ -9,9 +9,13 @@
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
+#include "DNA_texture_types.h"
+
 #include "BKE_texture.h"
 
+#include "BLI_math_base.hh"
 #include "BLI_math_constants.hh"
+#include "BLI_noise_periodic.hh"
 #include "BLI_math_vector.hh"
 
 #include "NOD_multi_function.hh"
@@ -63,15 +67,19 @@ static int node_shader_gpu_tex_gradient(GPUMaterial *mat,
 
   NodeTexGradient *tex = static_cast<NodeTexGradient *>(node->storage);
   float gradient_type = tex->gradient_type;
-  return GPU_stack_link(mat, node, "node_tex_gradient", in, out, GPU_constant(&gradient_type));
+  float tile_axes = 0.0f;
+  return GPU_stack_link(
+      mat, node, "node_tex_gradient", in, out, GPU_constant(&gradient_type), GPU_constant(&tile_axes));
 }
 
 class GradientFunction : public mf::MultiFunction {
  private:
   int gradient_type_;
+  int tile_axes_;
 
  public:
-  GradientFunction(int gradient_type) : gradient_type_(gradient_type)
+  GradientFunction(int gradient_type, int tile_axes)
+      : gradient_type_(gradient_type), tile_axes_(tile_axes)
   {
     static const mf::Signature signature = []() {
       mf::Signature signature;
@@ -94,6 +102,67 @@ class GradientFunction : public mf::MultiFunction {
 
     const bool compute_color = !r_color.is_empty();
 
+    if (tile_axes_ != 0) {
+      const bool tx = (tile_axes_ & 1) != 0;
+      const bool ty = (tile_axes_ & 2) != 0;
+      const bool tz = (tile_axes_ & 4) != 0;
+      mask.foreach_index_optimized<int64_t>([&](const int64_t i) {
+        const float3 v = vector[i];
+        const float wx = tx ? noise::periodic::wrap_period(v.x) : v.x;
+        const float wy = ty ? noise::periodic::wrap_period(v.y) : v.y;
+        const float wz = tz ? noise::periodic::wrap_period(v.z) : v.z;
+        float fac_value = 0.0f;
+        switch (gradient_type_) {
+          case SHD_BLEND_LINEAR: {
+            const float x = tx ? fabsf(wx) : v.x;
+            fac_value = math::clamp(x, 0.0f, 1.0f);
+            break;
+          }
+          case SHD_BLEND_QUADRATIC: {
+            const float x = tx ? fabsf(wx) : v.x;
+            const float r = std::max(x, 0.0f);
+            fac_value = math::clamp(r * r, 0.0f, 1.0f);
+            break;
+          }
+          case SHD_BLEND_EASING: {
+            const float x = tx ? fabsf(wx) : v.x;
+            const float r = std::min(std::max(x, 0.0f), 1.0f);
+            const float t = r * r;
+            fac_value = 3.0f * t - 2.0f * t * r;
+            break;
+          }
+          case SHD_BLEND_DIAGONAL: {
+            const float x = tx ? fabsf(wx) : v.x;
+            const float y = ty ? fabsf(wy) : v.y;
+            fac_value = math::clamp((x + y) * 0.5f, 0.0f, 1.0f);
+            break;
+          }
+          case SHD_BLEND_RADIAL: {
+            const float x = tx ? fabsf(wx) : v.x;
+            const float y = ty ? fabsf(wy) : v.y;
+            const float ang = atan2f(y, x);
+            if (tx && ty) {
+              fac_value = math::clamp(ang / (float(M_PI) * 0.5f), 0.0f, 1.0f);
+            }
+            else {
+              fac_value = math::clamp(ang / (float(M_PI) * 2.0f) + 0.5f, 0.0f, 1.0f);
+            }
+            break;
+          }
+          case SHD_BLEND_QUADRATIC_SPHERE:
+          case SHD_BLEND_SPHERICAL: {
+            const float sx = tx ? noise::periodic::ring_sq(wx, true) : v.x * v.x;
+            const float sy = ty ? noise::periodic::ring_sq(wy, true) : v.y * v.y;
+            const float sz = tz ? noise::periodic::ring_sq(wz, true) : v.z * v.z;
+            const float r = std::max(0.999999f - sqrtf(sx + sy + sz), 0.0f);
+            fac_value = (gradient_type_ == SHD_BLEND_QUADRATIC_SPHERE) ? r * r : r;
+            break;
+          }
+        }
+        fac[i] = fac_value;
+      });
+    }
+    else {
     switch (gradient_type_) {
       case SHD_BLEND_LINEAR: {
         mask.foreach_index_optimized<int64_t>(
@@ -148,6 +217,8 @@ class GradientFunction : public mf::MultiFunction {
         break;
       }
     }
+    }
+
     if (compute_color) {
       mask.foreach_index_optimized<int64_t>(
           [&](const int64_t i) { r_color[i] = ColorGeometry4f(fac[i], fac[i], fac[i], 1.0f); });
@@ -159,6 +230,7 @@ class GradientFunction : public mf::MultiFunction {
     static constexpr int8_t id = 0;
     hash.add(&id);
     hash.add(gradient_type_);
+    hash.add(tile_axes_);
   }
 };
 
@@ -166,7 +238,9 @@ static void sh_node_gradient_tex_build_multi_function(NodeMultiFunctionBuilder &
 {
   const bNode &node = builder.node();
   NodeTexGradient *tex = static_cast<NodeTexGradient *>(node.storage);
-  builder.construct_and_set_matching_fn<GradientFunction>(tex->gradient_type);
+  const int flags = tex->base.tile_flags;
+  const int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & 7) : 0;
+  builder.construct_and_set_matching_fn<GradientFunction>(tex->gradient_type, axes);
 }
 
 NODE_SHADER_MATERIALX_BEGIN

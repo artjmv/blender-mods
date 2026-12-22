@@ -6,6 +6,8 @@
  * \ingroup texnodes
  */
 
+#include "BLI_math_vector_c.hh"
+#include "BKE_texture_transform.hh"
 #include "node_texture_util.hh"
 
 namespace blender {
@@ -13,6 +15,7 @@ namespace blender {
 static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_RGBA, N_("Color"), 0.0f, 0.0f, 0.0f, 1.0f},
     {SOCK_VECTOR, N_("Offset"), 0.0f, 0.0f, 0.0f, 0.0f, -10000.0f, 10000.0f, PROP_TRANSLATION},
+    {SOCK_VECTOR, N_("Pivot"), 0.0f, 0.0f, 0.0f, 0.0f, -10000.0f, 10000.0f, PROP_XYZ},
     {-1, ""},
 };
 
@@ -21,7 +24,21 @@ static bke::bNodeSocketTemplate outputs[] = {
     {-1, ""},
 };
 
-static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in, short thread)
+static void update(bNodeTree *tree, bNode *node)
+{
+  /* Files predating reference dimensions have zero-initialized custom fields. */
+  if (node->custom3 < 1.0f) {
+    node->custom3 = 1024.0f;
+  }
+  if (node->custom4 < 1.0f) {
+    node->custom4 = 1024.0f;
+  }
+  if (bNodeSocket *pivot = bke::node_find_socket(*node, SOCK_IN, "Pivot"_ustr)) {
+    bke::node_set_socket_availability(*tree, *pivot, (node->custom2 & 1) != 0);
+  }
+}
+
+static void colorfn(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
 {
   float offset[3], new_co[3];
   TexParams np = *p;
@@ -29,9 +46,16 @@ static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in,
 
   tex_input_vec(offset, in[1], p, thread);
 
-  new_co[0] = p->co[0] + offset[0];
-  new_co[1] = p->co[1] + offset[1];
-  new_co[2] = p->co[2] + offset[2];
+  const auto factor = texture_translate_factor(*node);
+  offset[0] *= factor[0];
+  offset[1] *= factor[1];
+  if (node->custom2 & 1) {
+    /* Inverse sampling places the source pivot at the requested destination. */
+    float pivot[3];
+    tex_input_vec(pivot, in[2], p, thread);
+    sub_v3_v3v3(offset, pivot, offset);
+  }
+  add_v3_v3v3(new_co, p->co, offset);
 
   tex_input_rgba(out, in[0], &np, thread);
 }
@@ -55,6 +79,7 @@ void register_node_type_tex_translate()
   ntype.nclass = NODE_CLASS_DISTORT;
   bke::node_type_socket_templates(&ntype, inputs, outputs);
   ntype.exec_fn = exec;
+  ntype.updatefunc = update;
 
   bke::node_register_type(ntype);
 }

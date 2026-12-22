@@ -33,7 +33,7 @@ class NODE_OT_delete_unused(Operator, NWBase):
         default=True)
 
     def is_unused_node(self, node):
-        end_types = ['OUTPUT_MATERIAL', 'OUTPUT', 'VIEWER', 'COMPOSITE',
+        end_types = ['OUTPUT_MATERIAL', 'OUTPUT', 'IMAGE_OUTPUT', 'VIEWER', 'COMPOSITE',
                      'SPLITVIEWER', 'OUTPUT_FILE', 'LEVELS', 'OUTPUT_LIGHT',
                      'OUTPUT_WORLD', 'GROUP_INPUT', 'GROUP_OUTPUT', 'FRAME',
                      'WARNING']
@@ -102,7 +102,7 @@ class NODE_OT_delete_unused(Operator, NWBase):
 
         if self.delete_muted:
             for node in nodes:
-                if node.mute:
+                if node.mute and node.type not in {'IMAGE_OUTPUT', 'OUTPUT', 'VIEWER'}:
                     node.select = True
                     deleted_nodes.append(node.name)
             bpy.ops.node.delete_reconnect()

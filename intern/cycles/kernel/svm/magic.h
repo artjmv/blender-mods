@@ -6,6 +6,7 @@
 
 #include "kernel/svm/node_types.h"
 #include "kernel/svm/util.h"
+#include "kernel/svm/modern_periodic.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -14,7 +15,8 @@ CCL_NAMESPACE_BEGIN
 ccl_device_noinline_cpu float3 svm_magic(const float3 p,
                                          const float scale,
                                          const int n,
-                                         float distortion)
+                                         float distortion,
+                                         const int tile_axes)
 {
   /*
    * Prevent NaNs due to input p
@@ -28,13 +30,39 @@ ccl_device_noinline_cpu float3 svm_magic(const float3 p,
    * smaller value. This is due to the value in the -2*PI to 2*PI range
    * effectively being lost due to floating point precision.
    */
-  const float px = fmodf(p.x * scale, M_2PI_F);
-  const float py = fmodf(p.y * scale, M_2PI_F);
-  const float pz = fmodf(p.z * scale, M_2PI_F);
-
-  float x = sinf((px + py + pz) * 5.0f);
-  float y = cosf((-px + py - pz) * 5.0f);
-  float z = -cosf((-px - py + pz) * 5.0f);
+  float x, y, z;
+  if (tile_axes != 0) {
+    float3 w = p;
+    if ((tile_axes & 1) != 0) {
+      w.x = ccl_tile_wrap_period(w.x);
+    }
+    if ((tile_axes & 2) != 0) {
+      w.y = ccl_tile_wrap_period(w.y);
+    }
+    if ((tile_axes & 4) != 0) {
+      w.z = ccl_tile_wrap_period(w.z);
+    }
+    const float cx = ((tile_axes & 1) != 0) ? ccl_tile_wave_coeff(5.0f * scale, true) :
+                                             5.0f * scale;
+    const float cy = ((tile_axes & 2) != 0) ? ccl_tile_wave_coeff(5.0f * scale, true) :
+                                             5.0f * scale;
+    const float cz = ((tile_axes & 4) != 0) ? ccl_tile_wave_coeff(5.0f * scale, true) :
+                                             5.0f * scale;
+    const float px = cx * w.x;
+    const float py = cy * w.y;
+    const float pz = cz * w.z;
+    x = sinf(px + py + pz);
+    y = cosf(-px + py - pz);
+    z = -cosf(-px - py + pz);
+  }
+  else {
+    const float px = fmodf(p.x * scale, M_2PI_F);
+    const float py = fmodf(p.y * scale, M_2PI_F);
+    const float pz = fmodf(p.z * scale, M_2PI_F);
+    x = sinf((px + py + pz) * 5.0f);
+    y = cosf((-px + py - pz) * 5.0f);
+    z = -cosf((-px - py + pz) * 5.0f);
+  }
 
   if (n > 0) {
     x *= distortion;
@@ -106,7 +134,7 @@ ccl_device_noinline void svm_node_tex_magic(ccl_private float *ccl_restrict stac
   const float scale = stack_load(stack, node.scale);
   const float distortion = stack_load(stack, node.distortion);
 
-  const float3 color = svm_magic(co, scale, node.depth, distortion);
+  const float3 color = svm_magic(co, scale, node.depth, distortion, node.tile_axes & 7);
 
   if (stack_valid(node.fac_offset)) {
     stack_store_float(stack, node.fac_offset, average(color));

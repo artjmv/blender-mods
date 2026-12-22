@@ -17,6 +17,7 @@
 #include "DNA_space_types.h"
 #include "DNA_userdef_types.h"
 
+#include "BKE_texture.h"
 #include "BKE_context.hh"
 #include "BKE_curve.hh"
 #include "BKE_image.hh"
@@ -190,14 +191,17 @@ static void node_buts_texture(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
   bNode *node = static_cast<bNode *>(ptr->data);
 
-  short multi = (node->id && (id_cast<Tex *>(node->id))->use_nodes &&
-                 (node->type_legacy != TEX_NODE_TEXTURE));
+  const bool multi = node->id && id_cast<Tex *>(node->id)->type == TEX_NODES;
 
-  template_id(&layout, C, ptr, "texture", "texture.new", nullptr, nullptr);
+  layout.context_ptr_set("texture_consumer", ptr);
+  template_id(&layout, C, ptr, "texture", "node.new_consumer_texture", nullptr, nullptr);
 
-  if (multi) {
-    /* Number Drawing not optimal here, better have a list. */
-    layout.prop(ptr, "node_output", DEFAULT_FLAGS, "", ICON_NONE);
+  if (multi && node->type_legacy == SH_NODE_TEX_PROCEDURAL) {
+    layout.prop(ptr, "output", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+  }
+  else if (multi) {
+    PointerRNA texptr = RNA_id_pointer_create(node->id);
+    layout.prop(&texptr, "output", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
   }
 }
 
@@ -485,6 +489,9 @@ static void node_shader_set_butfunc(bke::bNodeType *ntype)
     case SH_NODE_COMBINE_COLOR:
     case SH_NODE_SEPARATE_COLOR:
       ntype->draw_buttons = node_buts_combsep_color;
+      break;
+    case SH_NODE_TEX_PROCEDURAL:
+      ntype->draw_buttons = node_buts_texture;
       break;
     case SH_NODE_TEX_IMAGE:
       ntype->draw_buttons = node_shader_buts_tex_image;
@@ -820,23 +827,116 @@ static void node_texture_buts_proc(ui::Layout &layout, bContext * /*C*/, Pointer
     case TEX_IMAGE:
       break;
   }
+
+  /* Periodic (tileable) generation, available on the procedural generators. */
+  switch (tex->type) {
+    case TEX_CLOUDS:
+    case TEX_DISTNOISE:
+    case TEX_MAGIC:
+    case TEX_MARBLE:
+    case TEX_MUSGRAVE:
+    case TEX_STUCCI:
+    case TEX_VORONOI:
+    case TEX_WOOD: {
+      col.prop(ptr, "tileable", DEFAULT_FLAGS, IFACE_("Tileable"), ICON_NONE);
+      if (RNA_boolean_get(ptr, "tileable")) {
+        ui::Layout &row = col.row(false);
+        row.prop(ptr, "tile_x", DEFAULT_FLAGS | ui::ITEM_R_EXPAND, IFACE_("X"), ICON_NONE);
+        row.prop(ptr, "tile_y", DEFAULT_FLAGS | ui::ITEM_R_EXPAND, IFACE_("Y"), ICON_NONE);
+      }
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 static void node_texture_buts_image(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
+  PointerRNA imaptr = RNA_pointer_get(ptr, "image");
+  PointerRNA iuserptr = RNA_pointer_get(ptr, "image_user");
+
+  layout.context_ptr_set("image_user", &iuserptr);
   template_id(&layout, C, ptr, "image", "IMAGE_OT_new", "IMAGE_OT_open", nullptr);
+  layout.prop(ptr, "interpolation", DEFAULT_FLAGS, "", ICON_NONE);
+  layout.prop(ptr, "extension", DEFAULT_FLAGS, "", ICON_NONE);
+  node_buts_image_user(layout, C, &iuserptr, &imaptr, &iuserptr, false, true);
 }
 
 static void node_texture_buts_image_ex(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
-  bNode *node = static_cast<bNode *>(ptr->data);
-  PointerRNA iuserptr = RNA_pointer_create_discrete(ptr->owner_id, RNA_ImageUser, node->storage);
+  PointerRNA iuserptr = RNA_pointer_get(ptr, "image_user");
+  layout.context_ptr_set("image_user", &iuserptr);
   uiTemplateImage(&layout, C, ptr, "image", &iuserptr, false, false);
+  layout.prop(ptr, "interpolation", DEFAULT_FLAGS, IFACE_("Interpolation"), ICON_NONE);
+  layout.prop(ptr, "extension", DEFAULT_FLAGS, IFACE_("Extension"), ICON_NONE);
+}
+
+static void texture_channel_range(ui::Layout &layout, PointerRNA *ptr)
+{
+  ui::Layout &col = layout.column(true);
+  col.prop(ptr, "min_value", DEFAULT_FLAGS, IFACE_("Min"), ICON_NONE);
+  col.prop(ptr, "max_value", DEFAULT_FLAGS, IFACE_("Max"), ICON_NONE);
+}
+
+static void node_texture_buts_parameter(ui::Layout &layout, bContext *, PointerRNA *ptr)
+{
+  layout.prop(ptr, "parameter_name", DEFAULT_FLAGS, "", ICON_NONE);
+  layout.prop(ptr, "socket_type", DEFAULT_FLAGS, IFACE_("Type"), ICON_NONE);
+  if (RNA_enum_get(ptr, "socket_type") != 0) {
+    texture_channel_range(layout, ptr);
+  }
+  bNode *node = ptr->data_as<bNode>();
+  if (bNodeSocket *output = node->outputs.first()) {
+    PointerRNA socket = RNA_pointer_create_discrete(ptr->owner_id, RNA_NodeSocket, output);
+    layout.prop(&socket, "default_value", DEFAULT_FLAGS, IFACE_("Default"), ICON_NONE);
+  }
 }
 
 static void node_texture_buts_output(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
 {
   layout.prop(ptr, "filepath", DEFAULT_FLAGS, "", ICON_NONE);
+  layout.prop(ptr, "socket_type", DEFAULT_FLAGS, IFACE_("Type"), ICON_NONE);
+  layout.prop(ptr, "resolution", DEFAULT_FLAGS, "", ICON_NONE);
+  if (RNA_enum_get(ptr, "resolution") == -1) {
+    ui::Layout &col = layout.column(true);
+    col.prop(ptr, "resolution_x", DEFAULT_FLAGS, IFACE_("Width"), ICON_NONE);
+    col.prop(ptr, "resolution_y", DEFAULT_FLAGS, IFACE_("Height"), ICON_NONE);
+    col.prop(ptr, "resolution_lock", DEFAULT_FLAGS, IFACE_("Resolution Lock"), ICON_NONE);
+  }
+}
+
+static void node_texture_buts_viewer(ui::Layout &layout, bContext *C, PointerRNA *ptr)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  bNodeTree *ntree = id_cast<bNodeTree *>(ptr->owner_id);
+  SpaceNode *snode = C != nullptr ? CTX_wm_space_node(C) : nullptr;
+  if (node == nullptr || ntree == nullptr || snode == nullptr ||
+      ntree->type != NTREE_TEXTURE || node->type_legacy != TEX_NODE_VIEWER)
+  {
+    return;
+  }
+  if (!(snode->overlay.flag & SN_OVERLAY_SHOW_OVERLAYS) ||
+      !(snode->overlay.flag & SN_OVERLAY_SHOW_PREVIEWS) || node->is_muted())
+  {
+    return;
+  }
+  int ref_width = 512, ref_height = 512;
+  ed::space_node::texture_viewer_reference_resolution(
+      *snode, *ntree, ref_width, ref_height);
+  float aspect = float(ref_width) / float(ref_height);
+  /* Keep the node compact for extreme output aspect ratios; the image is letterboxed. */
+  aspect = aspect < 0.5f ? 0.5f : (aspect > 2.0f ? 2.0f : aspect);
+
+  const int tree_uid = int(ntree->id.session_uid);
+  const int node_id = node->identifier;
+  ui::Layout &col = layout.column(false);
+  col.preview(aspect, [tree_uid, node_id](const bContext *draw_ctx, rcti *rect) {
+    if (draw_ctx != nullptr && rect != nullptr) {
+      ed::space_node::texture_viewer_previews_draw(
+          *draw_ctx, *rect, tree_uid, node_id);
+    }
+  });
 }
 
 static void node_texture_buts_combsep_color(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
@@ -844,14 +944,89 @@ static void node_texture_buts_combsep_color(ui::Layout &layout, bContext * /*C*/
   layout.prop(ptr, "mode", DEFAULT_FLAGS, "", ICON_NONE);
 }
 
+static void node_texture_buts_transform(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  if (node->type_legacy == TEX_NODE_TRANSLATE) {
+    layout.prop(ptr, "offset_units", DEFAULT_FLAGS, "", ICON_NONE);
+    if (node->custom1 == 2) {
+      ui::Layout &size = layout.column(true);
+      size.prop(ptr, "reference_width", DEFAULT_FLAGS, IFACE_("Width"), ICON_NONE);
+      size.prop(ptr, "reference_height", DEFAULT_FLAGS, IFACE_("Height"), ICON_NONE);
+    }
+    layout.prop(ptr, "use_pivot", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+  }
+  ui::Layout &row = layout.row(true);
+  row.context_ptr_set("texture_transform_node", ptr);
+  row.op("NODE_OT_texture_transform_reset", IFACE_("Reset"), ICON_LOOP_BACK);
+}
+
+static void node_texture_buts_image_output(ui::Layout &layout, bContext *C, PointerRNA *ptr)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  template_id(&layout, C, ptr, "image", "IMAGE_OT_new", "IMAGE_OT_open", nullptr);
+
+  ui::Layout &col = layout.column(false);
+  col.use_property_split_set(true);
+  col.use_property_decorate_set(false);
+  col.prop(ptr, "width", DEFAULT_FLAGS, IFACE_("Width"), ICON_NONE);
+  col.prop(ptr, "height", DEFAULT_FLAGS, IFACE_("Height"), ICON_NONE);
+  col.prop(ptr, "resolution_lock", DEFAULT_FLAGS, IFACE_("Resolution Lock"), ICON_NONE);
+  col.separator();
+  col.prop(ptr, "color_space", DEFAULT_FLAGS, IFACE_("Color Space"), ICON_NONE);
+  col.prop(ptr, "use_float", DEFAULT_FLAGS, IFACE_("Float Buffer"), ICON_NONE);
+  col.prop(ptr, "use_alpha", DEFAULT_FLAGS, IFACE_("Alpha"), ICON_NONE);
+  if (RNA_boolean_get(ptr, "use_alpha")) {
+    if (node->id) {
+      PointerRNA image = RNA_pointer_get(ptr, "image");
+      col.prop(&image, "alpha_mode", DEFAULT_FLAGS, IFACE_("Image Alpha"), ICON_NONE);
+    }
+    else if (RNA_enum_get(ptr, "color_space") == 1 || RNA_boolean_get(ptr, "use_float")) {
+      layout.label(IFACE_("Alpha: Channel Packed"), ICON_NONE);
+    }
+  }
+  col.prop(ptr, "z_offset", DEFAULT_FLAGS, IFACE_("Z Offset"), ICON_NONE);
+  col.separator();
+
+  PointerRNA op_ptr = layout.op(
+      "NODE_OT_texture_image_bake", IFACE_("Bake"), ICON_RENDER_STILL);
+  RNA_string_set(&op_ptr, "node_name", node->name);
+
+  if (node->id) {
+    /* Export a copy so subsequent bakes still target the packed image. */
+    ui::Layout &row = layout.row(false);
+    PointerRNA image = RNA_pointer_get(ptr, "image");
+    row.context_ptr_set("edit_image", &image);
+    row.operator_context_set(wm::OpCallContext::InvokeDefault);
+    PointerRNA save = row.op("IMAGE_OT_save_as", IFACE_("Export..."), ICON_EXPORT);
+    RNA_boolean_set(&save, "texture_raw_png", RNA_enum_get(ptr, "color_space") == 1);
+    RNA_boolean_set(&save, "copy", true);
+    RNA_boolean_set(&save, "save_as_render", false);
+  }
+}
+
 /* only once called */
 static void node_texture_set_butfunc(bke::bNodeType *ntype)
 {
+  if (STREQ(ntype->idname.c_str(), "TextureNodeParameter")) {
+    ntype->draw_buttons = node_texture_buts_parameter;
+    return;
+  }
+  if (STREQ(ntype->idname.c_str(), "TextureNodeImageOutput")) {
+    ntype->draw_buttons = node_texture_buts_image_output;
+    return;
+  }
   if (ntype->type_legacy >= TEX_NODE_PROC && ntype->type_legacy < TEX_NODE_PROC_MAX) {
     ntype->draw_buttons = node_texture_buts_proc;
   }
   else {
     switch (ntype->type_legacy) {
+
+      case TEX_NODE_TRANSLATE:
+      case TEX_NODE_SCALE:
+      case TEX_NODE_ROTATE:
+        ntype->draw_buttons = node_texture_buts_transform;
+        break;
 
       case TEX_NODE_MATH:
         ntype->draw_buttons = node_buts_math;
@@ -865,6 +1040,12 @@ static void node_texture_set_butfunc(bke::bNodeType *ntype)
         ntype->draw_buttons = node_buts_colorramp;
         break;
 
+      case TEX_NODE_CURVE_FLOAT:
+        ntype->draw_buttons = node_buts_curvefloat;
+        break;
+      case TEX_NODE_CURVE_VECTOR:
+        ntype->draw_buttons = node_buts_curvevec;
+        break;
       case TEX_NODE_CURVE_RGB:
         ntype->draw_buttons = node_buts_curvecol;
         break;
@@ -888,6 +1069,10 @@ static void node_texture_set_butfunc(bke::bNodeType *ntype)
 
       case TEX_NODE_OUTPUT:
         ntype->draw_buttons = node_texture_buts_output;
+        break;
+
+      case TEX_NODE_VIEWER:
+        ntype->draw_buttons = node_texture_buts_viewer;
         break;
 
       case TEX_NODE_COMBINE_COLOR:
@@ -1035,6 +1220,9 @@ namespace ed::space_node {
 
 static const float virtual_node_socket_color[4] = {0.2, 0.2, 0.2, 1.0};
 
+/* Turquoise for signed distance field outputs, see #SOCK_COLOR_OVERRIDE_SDF. */
+static const float sdf_node_socket_color[4] = {0.10, 0.85, 0.78, 1.0};
+
 /* maps standard socket integer type to a color */
 static const float std_node_socket_colors[][4] = {
     {0.63, 0.63, 0.63, 1.0}, /* SOCK_FLOAT */
@@ -1071,6 +1259,19 @@ void std_node_socket_colors_get(int socket_type, float *r_color)
   BLI_assert(socket_type < std::size(std_node_socket_colors));
 
   copy_v4_v4(r_color, std_node_socket_colors[socket_type]);
+}
+
+bool std_node_socket_color_override_get(const eNodeSocketColorOverride color_override,
+                                        float *r_color)
+{
+  switch (color_override) {
+    case SOCK_COLOR_OVERRIDE_SDF:
+      copy_v4_v4(r_color, sdf_node_socket_color);
+      return true;
+    case SOCK_COLOR_OVERRIDE_NONE:
+      break;
+  }
+  return false;
 }
 
 /* Callback for colors that does not depend on the socket pointer argument to get the type. */
@@ -1199,6 +1400,30 @@ static void draw_node_socket_without_value(ui::Layout *layout,
   draw_node_socket_name_editable(layout, sock, text);
 }
 
+static void draw_texture_transform_actions(ui::Layout &column, PointerRNA *socket, bool rotate)
+{
+  ui::Layout *row = &column.row(true);
+  row->context_ptr_set("texture_transform_socket", socket);
+  auto button = [&](const char *label, const char *action) {
+    PointerRNA props = row->op("NODE_OT_texture_transform_step", label, ICON_NONE);
+    RNA_string_set(&props, "action", action);
+  };
+  if (rotate) {
+    button("âˆ’45Â°", "ROTATE_MINUS");
+    button("+45Â°", "ROTATE_PLUS");
+    row = &column.row(true);
+    row->context_ptr_set("texture_transform_socket", socket);
+    button("âˆ’90Â°", "ROTATE_MINUS_90");
+    button("+90Â°", "ROTATE_PLUS_90");
+  }
+  else {
+    button("â†”", "MIRROR_X");
+    button("â†•", "MIRROR_Y");
+    button("Ã—2", "DOUBLE");
+    button("Ã·2", "HALF");
+  }
+}
+
 static void std_node_socket_draw(
     bContext *C, ui::Layout *layout, PointerRNA *ptr, PointerRNA *node_ptr, StringRef label)
 {
@@ -1256,6 +1481,15 @@ static void std_node_socket_draw(
    * fallback default code path. */
   bool gizmo_handled = false;
 
+  if (tree->type == NTREE_TEXTURE && node->type_legacy == TEX_NODE_ROTATE &&
+      type == SOCK_FLOAT && sock->index() == 1)
+  {
+    ui::Layout &column = layout->column(false);
+    column.prop(ptr, "default_value", DEFAULT_FLAGS, label_or_empty, ICON_NONE);
+    draw_texture_transform_actions(column, ptr, true);
+    return;
+  }
+
   switch (type) {
     case SOCK_FLOAT:
     case SOCK_INT:
@@ -1281,6 +1515,26 @@ static void std_node_socket_draw(
               draw_gizmo_pin_icon(row, ptr);
               gizmo_handled = true;
             }
+          }
+          if (tree->type == NTREE_TEXTURE && node->type_legacy == TEX_NODE_SCALE &&
+              sock->index() == 1)
+          {
+            draw_texture_transform_actions(*column, ptr, false);
+            column->prop(node_ptr,
+                         "lock_proportions",
+                         DEFAULT_FLAGS,
+                         IFACE_("Lock Proportions"),
+                         (node->custom1 & 1) ? ICON_LOCKED : ICON_UNLOCKED);
+            if (node->custom1 & 1) {
+              column->prop(node_ptr, "proportional_scale", DEFAULT_FLAGS, "", ICON_NONE);
+              break;
+            }
+          }
+          if (tree->type == NTREE_TEXTURE && node->type_legacy == TEX_NODE_TRANSLATE &&
+              sock->index() == 1 && node->custom1 != 0)
+          {
+            column->prop(node_ptr, "unit_offset", DEFAULT_FLAGS, "", ICON_NONE);
+            break;
           }
           column->prop(ptr, "default_value", DEFAULT_FLAGS, "", ICON_NONE);
         }

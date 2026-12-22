@@ -23,7 +23,8 @@ template<typename T> float fractal_voronoi_distance_to_edge(VoronoiParams params
   bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceil(params.detail); ++i) {
-    float octave_distance = voronoi_distance_to_edge(params, coord * scale);
+    float4 ratio = voronoi_octave_ratio(params, scale);
+    float octave_distance = voronoi_distance_to_edge(params, voronoi_rescale(coord * scale, ratio));
 
     if (zero_input) {
       distance = octave_distance;
@@ -70,17 +71,19 @@ VoronoiOutput fractal_voronoi_x_fx(VoronoiParams params, float coord)
   bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceil(params.detail); ++i) {
+    float4 ratio = voronoi_octave_ratio(params, scale);
     VoronoiOutput octave;
     if (params.feature == SHD_VORONOI_F2) {
-      octave = voronoi_f2(params, coord * scale);
+      octave = voronoi_f2(params, voronoi_rescale(coord * scale, ratio));
     }
     else if (params.feature == SHD_VORONOI_SMOOTH_F1 && params.smoothness != 0.0f) {
-      octave = voronoi_smooth_f1(params, coord * scale);
+      octave = voronoi_smooth_f1(params, voronoi_rescale(coord * scale, ratio));
     }
     else {
-      octave = voronoi_f1(params, coord * scale);
+      octave = voronoi_f1(params, voronoi_rescale(coord * scale, ratio));
     }
 
+    octave.Position = octave.Position / ratio;
     if (zero_input) {
       max_amplitude = 1.0f;
       Output = octave;
@@ -136,17 +139,19 @@ VoronoiOutput fractal_voronoi_x_fx(VoronoiParams params, float2 coord)
   bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceil(params.detail); ++i) {
+    float4 ratio = voronoi_octave_ratio(params, scale);
     VoronoiOutput octave;
     if (params.feature == SHD_VORONOI_F2) {
-      octave = voronoi_f2(params, coord * scale);
+      octave = voronoi_f2(params, voronoi_rescale(coord * scale, ratio));
     }
     else if (params.feature == SHD_VORONOI_SMOOTH_F1 && params.smoothness != 0.0f) {
-      octave = voronoi_smooth_f1(params, coord * scale);
+      octave = voronoi_smooth_f1(params, voronoi_rescale(coord * scale, ratio));
     }
     else {
-      octave = voronoi_f1(params, coord * scale);
+      octave = voronoi_f1(params, voronoi_rescale(coord * scale, ratio));
     }
 
+    octave.Position = octave.Position / ratio;
     if (zero_input) {
       max_amplitude = 1.0f;
       Output = octave;
@@ -202,17 +207,19 @@ VoronoiOutput fractal_voronoi_x_fx(VoronoiParams params, float3 coord)
   bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceil(params.detail); ++i) {
+    float4 ratio = voronoi_octave_ratio(params, scale);
     VoronoiOutput octave;
     if (params.feature == SHD_VORONOI_F2) {
-      octave = voronoi_f2(params, coord * scale);
+      octave = voronoi_f2(params, voronoi_rescale(coord * scale, ratio));
     }
     else if (params.feature == SHD_VORONOI_SMOOTH_F1 && params.smoothness != 0.0f) {
-      octave = voronoi_smooth_f1(params, coord * scale);
+      octave = voronoi_smooth_f1(params, voronoi_rescale(coord * scale, ratio));
     }
     else {
-      octave = voronoi_f1(params, coord * scale);
+      octave = voronoi_f1(params, voronoi_rescale(coord * scale, ratio));
     }
 
+    octave.Position = octave.Position / ratio;
     if (zero_input) {
       max_amplitude = 1.0f;
       Output = octave;
@@ -268,17 +275,19 @@ VoronoiOutput fractal_voronoi_x_fx(VoronoiParams params, float4 coord)
   bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceil(params.detail); ++i) {
+    float4 ratio = voronoi_octave_ratio(params, scale);
     VoronoiOutput octave;
     if (params.feature == SHD_VORONOI_F2) {
-      octave = voronoi_f2(params, coord * scale);
+      octave = voronoi_f2(params, voronoi_rescale(coord * scale, ratio));
     }
     else if (params.feature == SHD_VORONOI_SMOOTH_F1 && params.smoothness != 0.0f) {
-      octave = voronoi_smooth_f1(params, coord * scale);
+      octave = voronoi_smooth_f1(params, voronoi_rescale(coord * scale, ratio));
     }
     else {
-      octave = voronoi_f1(params, coord * scale);
+      octave = voronoi_f1(params, voronoi_rescale(coord * scale, ratio));
     }
 
+    octave.Position = octave.Position / ratio;
     if (zero_input) {
       max_amplitude = 1.0f;
       Output = octave;

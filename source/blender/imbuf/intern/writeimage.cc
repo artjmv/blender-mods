@@ -46,6 +46,8 @@ bool IMB_save_image(ImBuf *ibuf, const char *filepath, ImBufFlags flags)
   if (ibuf == nullptr) {
     return false;
   }
+  /* Preserve independent channels when the caller supplies only storage flags. */
+  flags |= ibuf->flags & ImBufFlags::AlphaChannelPacked;
   ibuf->flags = flags;
 
   const ImFileType *type = IMB_file_type_from_ibuf(ibuf);
@@ -66,6 +68,8 @@ Vector<uint8_t> IMB_save_image_to_buffer(ImBuf *ibuf, ImBufFlags flags)
   if (ibuf == nullptr) {
     return {};
   }
+  /* Preserve independent channels when the caller supplies only storage flags. */
+  flags |= ibuf->flags & ImBufFlags::AlphaChannelPacked;
   ibuf->flags = flags;
 
   const ImFileType *type = IMB_file_type_from_ibuf(ibuf);

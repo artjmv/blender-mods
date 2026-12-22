@@ -340,7 +340,9 @@ void GPUCodegen::node_serialize(Set<StringRefNull> &used_libraries,
                                 std::stringstream &eval_ss,
                                 const GPUNode *node)
 {
-  gpu_material_library_use_function(used_libraries, node->name);
+  if (!node->is_generated) {
+    gpu_material_library_use_function(used_libraries, node->name);
+  }
 
   auto source_reference = [&](GPUInput *input) {
     BLI_assert(ELEM(input->source, GPU_SOURCE_OUTPUT, GPU_SOURCE_ATTR));
@@ -664,6 +666,16 @@ void GPUCodegen::generate_graphs()
   output.displacement = graph_serialize(
       GPU_NODE_TAG_DISPLACEMENT, graph.outlink_displacement, nullptr);
   output.thickness = graph_serialize(GPU_NODE_TAG_THICKNESS, graph.outlink_thickness, nullptr);
+  if (!graph.generated_glsl.empty()) {
+    for (const std::string &src : graph.generated_glsl) {
+      BLI_hash_mm2a_add(&hm2a_, reinterpret_cast<const uchar *>(src.c_str()), src.size());
+      output.extra_source += src;
+      output.extra_source += "\n";
+    }
+  }
+  for (const std::string &dep : graph.generated_dependencies) {
+    output.extra_dependencies.append(StringRefNull(dep.c_str()));
+  }
   if (!graph.outlink_compositor.is_empty()) {
     output.composite = graph_serialize(GPU_NODE_TAG_COMPOSITOR);
   }

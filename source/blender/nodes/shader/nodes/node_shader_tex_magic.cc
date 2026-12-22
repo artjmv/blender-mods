@@ -9,7 +9,11 @@
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
+#include "DNA_texture_types.h"
+
 #include "BKE_texture.h"
+
+#include "BLI_noise_periodic.hh"
 
 #include "NOD_multi_function.hh"
 
@@ -71,15 +75,18 @@ static int node_shader_gpu_tex_magic(GPUMaterial *mat,
   node_shader_gpu_default_tex_coord(mat, node, &in[0].link);
   node_shader_gpu_tex_mapping(mat, node, in, out);
 
-  return GPU_stack_link(mat, node, "node_tex_magic", in, out, GPU_constant(&depth));
+  float tile_axes = 0.0f;
+  return GPU_stack_link(
+      mat, node, "node_tex_magic", in, out, GPU_constant(&depth), GPU_constant(&tile_axes));
 }
 
 class MagicFunction : public mf::MultiFunction {
  private:
   int depth_;
+  int tile_axes_;
 
  public:
-  MagicFunction(int depth) : depth_(depth)
+  MagicFunction(int depth, int tile_axes) : depth_(depth), tile_axes_(tile_axes)
   {
     static const mf::Signature signature = []() {
       mf::Signature signature;
@@ -107,11 +114,42 @@ class MagicFunction : public mf::MultiFunction {
     const bool compute_factor = !r_fac.is_empty();
 
     mask.foreach_index([&](const int64_t i) {
-      const float3 co = vector[i] * scale[i];
+      const float s = scale[i];
+      float x, y, z;
+      if (tile_axes_ != 0) {
+        float3 w = vector[i];
+        if (tile_axes_ & 1) {
+          w.x = noise::periodic::wrap_period(w.x);
+        }
+        if (tile_axes_ & 2) {
+          w.y = noise::periodic::wrap_period(w.y);
+        }
+        if (tile_axes_ & 4) {
+          w.z = noise::periodic::wrap_period(w.z);
+        }
+        const float cx = ((tile_axes_ & 1) != 0) ?
+                             noise::periodic::wave_coeff(5.0f * s, true) :
+                             5.0f * s;
+        const float cy = ((tile_axes_ & 2) != 0) ?
+                             noise::periodic::wave_coeff(5.0f * s, true) :
+                             5.0f * s;
+        const float cz = ((tile_axes_ & 4) != 0) ?
+                             noise::periodic::wave_coeff(5.0f * s, true) :
+                             5.0f * s;
+        const float px = cx * w.x;
+        const float py = cy * w.y;
+        const float pz = cz * w.z;
+        x = sinf(px + py + pz);
+        y = cosf(-px + py - pz);
+        z = -cosf(-px - py + pz);
+      }
+      else {
+        const float3 co = vector[i] * s;
+        x = sinf((co[0] + co[1] + co[2]) * 5.0f);
+        y = cosf((-co[0] + co[1] - co[2]) * 5.0f);
+        z = -cosf((-co[0] - co[1] + co[2]) * 5.0f);
+      }
       const float distort = distortion[i];
-      float x = sinf((co[0] + co[1] + co[2]) * 5.0f);
-      float y = cosf((-co[0] + co[1] - co[2]) * 5.0f);
-      float z = -cosf((-co[0] - co[1] + co[2]) * 5.0f);
 
       if (depth_ > 0) {
         x *= distort;
@@ -187,6 +225,7 @@ class MagicFunction : public mf::MultiFunction {
     static constexpr int8_t id = 0;
     hash.add(&id);
     hash.add(depth_);
+    hash.add(tile_axes_);
   }
 };
 
@@ -194,7 +233,9 @@ static void sh_node_magic_tex_build_multi_function(NodeMultiFunctionBuilder &bui
 {
   const bNode &node = builder.node();
   NodeTexMagic *tex = static_cast<NodeTexMagic *>(node.storage);
-  builder.construct_and_set_matching_fn<MagicFunction>(tex->depth);
+  const int flags = tex->base.tile_flags;
+  const int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & 7) : 0;
+  builder.construct_and_set_matching_fn<MagicFunction>(tex->depth, axes);
 }
 
 }  // namespace nodes::node_shader_tex_magic_cc

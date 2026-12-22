@@ -8,7 +8,19 @@
 
 #include <algorithm>
 
+#include "DNA_node_types.h"
+#include "DNA_texture_types.h"
+
+#include "BLI_math_vector_c.hh"
+#include "BLI_listbase.hh"
 #include "BLI_string.hh"
+
+#include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+
+#include "NOD_socket_declarations.hh"
+#include "BKE_texture.h"
+#include "NOD_texture.h"
 
 #include "node_texture_util.hh"
 #include "node_util.hh"
@@ -16,10 +28,33 @@
 namespace blender {
 
 /* **************** COMPOSITE ******************** */
-static bke::bNodeSocketTemplate inputs[] = {
-    {SOCK_RGBA, N_("Color"), 0.0f, 0.0f, 0.0f, 1.0f},
-    {-1, ""},
-};
+static void output_declare(nodes::NodeDeclarationBuilder &b)
+{
+  const bNode *node = b.node_or_null();
+  if (!node) {
+    return;
+  }
+  switch (TextureChannel(node->custom2)) {
+    case TextureChannel::Float:
+      b.add_input<nodes::decl::Float>("Value"_ustr, "Color"_ustr).default_value(0.0f);
+      break;
+    case TextureChannel::Vector:
+      b.add_input<nodes::decl::Vector>("Vector"_ustr, "Color"_ustr)
+          .default_value({0.0f, 0.0f, 0.0f});
+      break;
+    default:
+      /* A Color output publishes two independent inputs: Color carries RGB (and the alpha that
+       * is kept while Alpha is left open), Alpha replaces channel A only while it is connected.
+       * The first socket keeps its legacy identifier "Color" so saved links stay valid. */
+      b.add_input<nodes::decl::Color>("Color"_ustr, "Color"_ustr)
+          .default_value({0.0f, 0.0f, 0.0f, 1.0f});
+      b.add_input<nodes::decl::Float>("Alpha"_ustr, "Alpha"_ustr)
+          .min(0.0f)
+          .max(1.0f)
+          .default_value(1.0f);
+      break;
+  }
+}
 
 /* applies to render pipeline */
 static void exec(void *data,
@@ -32,24 +67,49 @@ static void exec(void *data,
   TexCallData *cdata = static_cast<TexCallData *>(data);
   TexResult *target = cdata->target;
 
-  if (cdata->do_preview) {
-    TexParams params;
-    params_from_cdata(&params, cdata);
-
-    tex_input_rgba(target->trgba, in[0], &params, cdata->thread);
-  }
-  else {
-    /* 0 means don't care, so just use first */
-    if (cdata->which_output == node->custom1 || (cdata->which_output == 0 && node->custom1 == 1)) {
-      TexParams params;
-      params_from_cdata(&params, cdata);
-
-      tex_input_rgba(target->trgba, in[0], &params, cdata->thread);
-
-      target->tin = (target->trgba[0] + target->trgba[1] + target->trgba[2]) / 3.0f;
-      target->talpha = true;
+  if (cdata->output == nullptr) {
+    /* Materialization and targeted previews read their own socket stacks. */
+    if (cdata->do_preview) {
+      return;
     }
   }
+  else if (cdata->output != node) {
+    return;
+  }
+
+  const TextureChannel channel = TextureChannel(node->custom2);
+  const eNodeSocketDatatype target_type = channel == TextureChannel::Float ? SOCK_FLOAT :
+                                         channel == TextureChannel::Vector ? SOCK_VECTOR :
+                                                                             SOCK_RGBA;
+  TexParams params;
+  params_from_cdata(&params, cdata);
+  float value[4];
+  tex_input_channel(value, in[0], target_type, &params, cdata->thread);
+
+  if (channel == TextureChannel::Float) {
+    target->trgba[0] = target->trgba[1] = target->trgba[2] = value[0];
+    target->trgba[3] = 1.0f;
+    target->tin = value[0];
+  }
+  else if (channel == TextureChannel::Vector) {
+    copy_v3_v3(target->trgba, value);
+    target->trgba[3] = 1.0f;
+    target->tin = value[0];
+  }
+  else {
+    copy_v4_v4(target->trgba, value);
+    /* Alpha is an independent input of a Color output. A connected Alpha replaces channel A
+     * without touching RGB; an open Alpha keeps the alpha carried by the Color input. */
+    const bNodeSocket *alpha_socket = node->inputs.last();
+    if (alpha_socket != nullptr && alpha_socket != node->inputs.first() &&
+        tex_socket_is_connected(alpha_socket))
+    {
+      const float alpha = tex_input_value(in[1], &params, cdata->thread);
+      target->trgba[3] = std::clamp(alpha, 0.0f, 1.0f);
+    }
+    target->tin = (value[0] + value[1] + value[2]) / 3.0f;
+  }
+  target->talpha = true;
 }
 
 static void unique_name(bNode *node)
@@ -111,6 +171,10 @@ check_index:
     if (tnode->type_legacy == TEX_NODE_OUTPUT && tnode != node) {
       if (tnode->custom1 == index) {
         index++;
+        tnode = node;
+        while (tnode->prev) {
+          tnode = tnode->prev;
+        }
         goto check_index;
       }
     }
@@ -122,6 +186,10 @@ check_index:
 static void init(bNodeTree * /*ntree*/, bNode *node)
 {
   TexNodeOutput *tno = MEM_new<TexNodeOutput>("TEX_output");
+  tno->resolution = 0;
+  tno->custom_width = 512;
+  tno->custom_height = 512;
+  tno->resolution_lock = 1;
   node->storage = tno;
 
   STRNCPY(tno->name, "Default");
@@ -129,23 +197,166 @@ static void init(bNodeTree * /*ntree*/, bNode *node)
   assign_index(node);
 }
 
+const bNode *ntreeTexDefaultOutput(const bNodeTree *ntree)
+{
+  if (ntree == nullptr) {
+    return nullptr;
+  }
+  const bNode *first = nullptr;
+  for (const bNode &node : ntree->nodes) {
+    if (node.type_legacy != TEX_NODE_OUTPUT) {
+      continue;
+    }
+    if (first == nullptr) {
+      first = &node;
+    }
+    if (node.custom1 == 1) {
+      return &node;
+    }
+  }
+  return first;
+}
+
+static int tex_node_output_preset_size(const int resolution)
+{
+  switch (resolution) {
+    case 128:
+    case 256:
+    case 1024:
+    case 2048:
+    case 4096:
+      return resolution;
+    default:
+      /* Zero is the legacy/default 512 preset. */
+      return 512;
+  }
+}
+
+void ntreeTexOutputResolution(const bNode *output, int &width, int &height)
+{
+  width = height = 512;
+  if (output == nullptr || output->type_legacy != TEX_NODE_OUTPUT ||
+      output->storage == nullptr)
+  {
+    return;
+  }
+  const TexNodeOutput *storage = static_cast<const TexNodeOutput *>(output->storage);
+  if (storage->resolution == -1) {
+    const int custom_width = storage->custom_width > 0 ? storage->custom_width : 512;
+    const int custom_height = storage->custom_height > 0 ? storage->custom_height : 512;
+    width = std::clamp(custom_width, 1, TEX_NODE_OUTPUT_RESOLUTION_MAX);
+    height = std::clamp(custom_height, 1, TEX_NODE_OUTPUT_RESOLUTION_MAX);
+  }
+  else {
+    width = height = tex_node_output_preset_size(storage->resolution);
+  }
+}
+
+void ntreeTexTreeResolution(const bNodeTree *ntree,
+                            const bNode *preferred_output,
+                            int &width,
+                            int &height)
+{
+  const bNode *output = preferred_output;
+  if (output == nullptr || output->type_legacy != TEX_NODE_OUTPUT) {
+    output = ntreeTexDefaultOutput(ntree);
+  }
+  ntreeTexOutputResolution(output, width, height);
+}
+
+void ntreeTexPreviewSize(const Tex *tex, int &width, int &height)
+{
+  width = height = 512;
+  const bNode *output = BKE_texture_selected_output_node(tex);
+  if (output == nullptr) {
+    return;
+  }
+  ntreeTexOutputResolution(output, width, height);
+}
+
 static void copy(bNodeTree *dest_ntree, bNode *dest_node, const bNode *src_node)
 {
   node_copy_standard_storage<TexNodeOutput>(dest_ntree, dest_node, src_node);
-  unique_name(dest_node);
-  assign_index(dest_node);
+  /* Whole-tree copies (including evaluated IDs) keep the original output mapping. */
+  if (dest_node->identifier != src_node->identifier) {
+    unique_name(dest_node);
+    assign_index(dest_node);
+  }
+}
+
+static void parameter_declare(nodes::NodeDeclarationBuilder &b)
+{
+  const bNode *node = b.node_or_null();
+  if (!node) {
+    return;
+  }
+  const bool bounded = node->custom3 < node->custom4;
+  const float min = bounded ? node->custom3 : -1.0e6f;
+  const float max = bounded ? node->custom4 : 1.0e6f;
+  switch (TextureChannel(node->custom2)) {
+    case TextureChannel::Float:
+      b.add_output<nodes::decl::Float>("Value"_ustr, "Parameter"_ustr).min(min).max(max);
+      break;
+    case TextureChannel::Vector:
+      b.add_output<nodes::decl::Vector>("Vector"_ustr, "Parameter"_ustr).min(min).max(max);
+      break;
+    case TextureChannel::Color:
+      b.add_output<nodes::decl::Color>("Color"_ustr, "Parameter"_ustr);
+      break;
+  }
+}
+
+static void parameter_value(float *out, TexParams *, bNode *node, bNodeStack **, short)
+{
+  const bNodeSocket *socket = node->outputs.first();
+  if (!socket || !socket->default_value) {
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    return;
+  }
+  if (socket->type == SOCK_FLOAT) {
+    *out = static_cast<const bNodeSocketValueFloat *>(socket->default_value)->value;
+  }
+  else if (socket->type == SOCK_VECTOR) {
+    copy_v3_v3(out, static_cast<const bNodeSocketValueVector *>(socket->default_value)->value);
+  }
+  else {
+    copy_v4_v4(out, static_cast<const bNodeSocketValueRGBA *>(socket->default_value)->value);
+  }
+}
+
+static void register_parameter()
+{
+  static bke::bNodeType type;
+  tex_node_type_base(&type, "TextureNodeParameter"_ustr);
+  type.ui_name = "Parameter";
+  type.ui_description = "Expose an input on each shader instance of this texture";
+  type.enum_name_legacy = "PARAMETER";
+  type.nclass = NODE_CLASS_INPUT;
+  type.declare = parameter_declare;
+  type.initfunc = [](bNodeTree *, bNode *node) {
+    node->custom2 = short(TextureChannel::Float);
+    node->custom4 = 1.0f;
+    STRNCPY(node->label, "Parameter");
+  };
+  type.exec_fn = [](void *data, int, bNode *node, bNodeExecData *execdata, bNodeStack **in,
+                    bNodeStack **out) {
+    tex_output(node, execdata, in, out[0], parameter_value, static_cast<TexCallData *>(data));
+  };
+  bke::node_register_type(type);
 }
 
 void register_node_type_tex_output()
 {
+  register_parameter();
   static bke::bNodeType ntype;
 
   tex_node_type_base(&ntype, "TextureNodeOutput"_ustr, TEX_NODE_OUTPUT);
   ntype.ui_name = "Output";
   ntype.enum_name_legacy = "OUTPUT";
   ntype.nclass = NODE_CLASS_OUTPUT;
-  bke::node_type_socket_templates(&ntype, inputs, nullptr);
   ntype.default_width = bke::NodeWidth::_160;
+  ntype.declare = output_declare;
   ntype.initfunc = init;
   bke::node_type_storage(ntype, "TexNodeOutput", node_free_standard_storage<TexNodeOutput>, copy);
   ntype.exec_fn = exec;

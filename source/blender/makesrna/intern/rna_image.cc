@@ -1139,6 +1139,7 @@ static void rna_def_image(BlenderRNA *brna)
       {IMA_TYPE_UV_TEST, "UV_TEST", 0, "UV Test", ""},
       {IMA_TYPE_R_RESULT, "RENDER_RESULT", 0, "Render Result", ""},
       {IMA_TYPE_COMPOSITE, "COMPOSITING", 0, "Compositing", ""},
+      {IMA_TYPE_TEXTURE_VIEWER, "TEXTURE_VIEWER", 0, "Texture Viewer", ""},
       {0, nullptr, 0, nullptr, nullptr},
   };
   static const EnumPropertyItem alpha_mode_items[] = {

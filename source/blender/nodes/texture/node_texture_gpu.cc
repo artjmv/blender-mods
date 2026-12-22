@@ -1,0 +1,10360 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup texnodes
+ *
+ * Native GPU evaluator for procedural Texture Node Trees.
+ *
+ * The node tree is lowered to a GLSL compute shader (one function per node output socket,
+ * taking the procedural coordinates as argument). Editable parameters (unlinked socket values)
+ * live in a storage buffer so parameter changes never require a shader recompile. The shader
+ * writes straight-alpha RGBA32F results to image outputs. One persistent secondary GPU context
+ * owns all compiled shaders and is serialized by a mutex, so evaluation is safe from both the
+ * main thread and background jobs.
+ */
+
+#include "node_texture_gpu.hh"
+#include "node_texture_gpu_integration.hh"
+#include "node_texture_gpu_periodic_magic.hh"
+#include "node_texture_gpu_periodic_marble_wood.hh"
+#include "node_texture_gpu_periodic_musgrave.hh"
+#include "node_texture_gpu_periodic_noise.hh"
+#include "node_texture_gpu_periodic_voronoi.hh"
+#include "node_texture_periodic_glsl.hh"
+#include "node_texture_blur_math.hh"
+#include "node_texture_bevel_math.hh"
+#include "node_texture_dilate_erode_math.hh"
+#include "node_texture_filter_math.hh"
+#include "node_texture_warp_math.hh"
+#include "node_texture_directional_warp_math.hh"
+#include "node_texture_multi_directional_warp_math.hh"
+#include "node_texture_slope_blur_math.hh"
+#include "node_texture_polygon_math.hh"
+#include "node_texture_shape_math.hh"
+#include "node_texture_shape_glsl.hh"
+#include "node_texture_tile_sampler_math.hh"
+#include "node_texture_scatter_math.hh"
+#include "node_texture_dirt_math.hh"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "DNA_customdata_types.h"
+#include "DNA_material_types.h"
+#include "DNA_node_types.h"
+#include "DNA_texture_types.h"
+
+#include "BLI_math_base.hh"
+#include "BLI_noise_c.hh"
+#include "BLI_string.hh"
+#include "BLI_threads.hh"
+#include "BLI_utildefines.hh"
+#include "BLI_vector.hh"
+
+#include "BKE_global.hh"
+#include "BKE_node.hh"
+#include "BKE_texture.h"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
+#include "BKE_node_tree_update.hh"
+#include "BKE_texture_transform.hh"
+
+#include "IMB_colormanagement.hh"
+#include "IMB_imbuf.hh"
+
+#include "BKE_image.hh"
+#include "BKE_colorband.hh"
+#include "BKE_colortools.hh"
+#include "DNA_color_types.h"
+
+#include "MEM_guardedalloc.h"
+
+#include "GPU_compute.hh"
+#include "GPU_init_exit.hh"
+#include "GPU_context.hh"
+#include "GPU_shader.hh"
+#include "GPU_state.hh"
+#include "GPU_storage_buffer.hh"
+#include "GPU_texture.hh"
+
+#include "gpu_shader_create_info.hh"
+
+#include "WM_api.hh"
+
+namespace blender {
+
+/* -------------------------------------------------------------------- */
+/** \name Granular periodic GPU capability check
+ * \{ */
+
+/** True when one of the periodic GPU node modules has a complete implementation for the
+ * active Tileable axes of \a tex. Used to keep the CPU fallback only for genuinely
+ * unsupported legacy variants instead of blocking all Tileable nodes. */
+static bool legacy_periodic_gpu_available(const Tex &tex)
+{
+  return tex_periodic_noise::tex_uses_periodic_node(tex) ||
+         tex_periodic_voronoi::tex_uses_periodic_node(tex) ||
+         tex_periodic_musgrave::tex_uses_periodic_node(tex) ||
+         tex_periodic_marble_wood::tex_uses_periodic_node(tex) ||
+         tex_periodic_magic::tex_uses_periodic_node(tex);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Parameter buffer layout
+ * \{ */
+
+/* Absolute float slots in the storage buffer. */
+constexpr int TEX_GPU_SLOT_WIDTH = 0;
+constexpr int TEX_GPU_SLOT_HEIGHT = 1;
+constexpr int TEX_GPU_SLOT_ORIGIN_X = 2;
+constexpr int TEX_GPU_SLOT_ORIGIN_Y = 3;
+constexpr int TEX_GPU_SLOT_FULL_W = 4;
+constexpr int TEX_GPU_SLOT_FULL_H = 5;
+constexpr int TEX_GPU_SLOT_FRAME = 6;
+constexpr int TEX_GPU_SLOT_Z = 7;
+constexpr int TEX_GPU_SLOT_XMIN = 8;
+constexpr int TEX_GPU_SLOT_XMAX = 9;
+constexpr int TEX_GPU_SLOT_YMIN = 10;
+constexpr int TEX_GPU_SLOT_YMAX = 11;
+constexpr int TEX_GPU_SLOT_LUM_R = 12;
+constexpr int TEX_GPU_SLOT_LUM_G = 13;
+constexpr int TEX_GPU_SLOT_LUM_B = 14;
+
+/* Classic noise lookup tables stored inside the parameter buffer. */
+constexpr int TEX_GPU_HASH_BASE = 16;
+constexpr int TEX_GPU_HASH_COUNT = 512;
+constexpr int TEX_GPU_VECT_BASE = TEX_GPU_HASH_BASE + TEX_GPU_HASH_COUNT; /* 528 */
+constexpr int TEX_GPU_VECT_COUNT = 768;
+constexpr int TEX_GPU_PNT_BASE = TEX_GPU_VECT_BASE + TEX_GPU_VECT_COUNT; /* 1296 */
+constexpr int TEX_GPU_PNT_COUNT = 768;
+constexpr int TEX_GPU_PERLIN_UB_BASE = TEX_GPU_PNT_BASE + TEX_GPU_PNT_COUNT; /* 2064 */
+constexpr int TEX_GPU_PERLIN_UB_COUNT = 514;
+constexpr int TEX_GPU_PERLIN_V3_BASE = TEX_GPU_PERLIN_UB_BASE + TEX_GPU_PERLIN_UB_COUNT; /* 2578 */
+constexpr int TEX_GPU_PERLIN_V3_COUNT = 514 * 3;
+/* First slot for compiled program parameters. */
+constexpr int TEX_GPU_PARAM_BASE = TEX_GPU_PERLIN_V3_BASE + TEX_GPU_PERLIN_V3_COUNT; /* 4120 */
+
+/* Maximum number of Image Texture nodes compiled into one GPU program. */
+constexpr int TEX_GPU_MAX_IMAGES = 8;
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Value types
+ * \{ */
+
+enum class VType : uint8_t { Float, Vector, Color };
+
+static bool vtype_from_socket(const eNodeSocketDatatype type, VType &r_type)
+{
+  switch (type) {
+    case SOCK_FLOAT:
+      r_type = VType::Float;
+      return true;
+    case SOCK_VECTOR:
+      r_type = VType::Vector;
+      return true;
+    case SOCK_RGBA:
+      r_type = VType::Color;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static const char *glsl_type_name(VType t)
+{
+  switch (t) {
+    case VType::Float:
+      return "float";
+    case VType::Vector:
+      return "vec3";
+    case VType::Color:
+      return "vec4";
+  }
+  return "float";
+}
+
+static int vtype_components(VType t)
+{
+  switch (t) {
+    case VType::Float:
+      return 1;
+    case VType::Vector:
+      return 3;
+    case VType::Color:
+      return 4;
+  }
+  return 1;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GLSL helper library
+ * \{ */
+
+static const char *kTexEvalGlslLib =
+    R"GLSL(
+/* --- Math helpers (BLI semantics) --- */
+float bl_lerp(float t, float a, float b) { return a + t * (b - a); }
+
+float bl_compatible_sign(float f)
+{
+  if (f > 0.0) { return 1.0; }
+  if (f < 0.0) { return -1.0; }
+  return 0.0;
+}
+
+float bl_wrapf(float value, float max_v, float min_v)
+{
+  float range = max_v - min_v;
+  return (range != 0.0) ? value - (range * floor((value - min_v) / range)) : min_v;
+}
+
+float bl_pingpongf(float value, float scale)
+{
+  if (scale == 0.0) { return 0.0; }
+  return abs(fract((value - scale) / (scale * 2.0)) * scale * 2.0 - scale);
+}
+
+float bl_smoothminf(float a, float b, float c)
+{
+  if (c != 0.0) {
+    float h = max(c - abs(a - b), 0.0) / c;
+    return min(a, b) - h * h * h * c * (1.0 / 6.0);
+  }
+  return min(a, b);
+}
+
+/* --- Color conversions (BLI_math_color semantics) --- */
+vec3 bl_hsv_to_rgb(float h, float s, float v)
+{
+  float nr = abs(h * 6.0 - 3.0) - 1.0;
+  float ng = 2.0 - abs(h * 6.0 - 2.0);
+  float nb = 2.0 - abs(h * 6.0 - 4.0);
+  nr = clamp(nr, 0.0, 1.0);
+  ng = clamp(ng, 0.0, 1.0);
+  nb = clamp(nb, 0.0, 1.0);
+  return vec3(((nr - 1.0) * s + 1.0) * v,
+              ((ng - 1.0) * s + 1.0) * v,
+              ((nb - 1.0) * s + 1.0) * v);
+}
+
+vec3 bl_hsl_to_rgb(float h, float s, float l)
+{
+  float nr = abs(h * 6.0 - 3.0) - 1.0;
+  float ng = 2.0 - abs(h * 6.0 - 2.0);
+  float nb = 2.0 - abs(h * 6.0 - 4.0);
+  nr = clamp(nr, 0.0, 1.0);
+  ng = clamp(ng, 0.0, 1.0);
+  nb = clamp(nb, 0.0, 1.0);
+  float chroma = (1.0 - abs(2.0 * l - 1.0)) * s;
+  return vec3((nr - 0.5) * chroma + l, (ng - 0.5) * chroma + l, (nb - 0.5) * chroma + l);
+}
+
+vec3 bl_rgb_to_hsv(float r, float g, float b)
+{
+  float k = 0.0;
+  if (g < b) {
+    float t = g;
+    g = b;
+    b = t;
+    k = -1.0;
+  }
+  float min_gb = b;
+  if (r < g) {
+    float t2 = r;
+    r = g;
+    g = t2;
+    k = -2.0 / 6.0 - k;
+    min_gb = min(g, b);
+  }
+  float chroma = r - min_gb;
+  return vec3(abs(k + (g - b) / (6.0 * chroma + 1e-20)),
+              chroma / (r + 1e-20),
+              r);
+}
+
+vec3 bl_rgb_to_hsl(float r, float g, float b)
+{
+  float cmax = max(r, max(g, b));
+  float cmin = min(r, min(g, b));
+  float l = min(1.0, (cmax + cmin) / 2.0);
+  float h = 0.0;
+  float s = 0.0;
+  if (cmax != cmin) {
+    float d = cmax - cmin;
+    s = (l > 0.5) ? d / (2.0 - cmax - cmin) : d / (cmax + cmin);
+    if (cmax == r) {
+      h = (g - b) / d + ((g < b) ? 6.0 : 0.0);
+    }
+    else if (cmax == g) {
+      h = (b - r) / d + 2.0;
+    }
+    else {
+      h = (r - g) / d + 4.0;
+    }
+  }
+  h /= 6.0;
+  return vec3(h, s, l);
+}
+
+float bl_dodge_ch(float cr, float colr, float fac)
+{
+  if (cr == 0.0) { return cr; }
+  float tmp = 1.0 - fac * colr;
+  if (tmp <= 0.0) { return 1.0; }
+  tmp = cr / tmp;
+  if (tmp > 1.0) { return 1.0; }
+  return tmp;
+}
+
+float bl_burn_ch(float cr, float colr, float fac, float facm)
+{
+  float tmp = facm + fac * colr;
+  if (tmp <= 0.0) { return 0.0; }
+  tmp = 1.0 - (1.0 - cr) / tmp;
+  if (tmp < 0.0) { return 0.0; }
+  if (tmp > 1.0) { return 1.0; }
+  return tmp;
+}
+
+vec4 bl_ramp_blend(int type, vec4 c, float fac, vec4 col)
+{
+  float facm = 1.0 - fac;
+  if (type == 0) {
+    return facm * c + fac * col;
+  }
+  if (type == 1) {
+    c.rgb += fac * col.rgb;
+  }
+  else if (type == 2) {
+    c.rgb *= (facm + fac * col.rgb);
+  }
+  else if (type == 3) {
+    c.rgb -= fac * col.rgb;
+  }
+  else if (type == 4) {
+    c.rgb = 1.0 - (facm + fac * (1.0 - col.rgb)) * (1.0 - c.rgb);
+  }
+  else if (type == 5) {
+    if (col.r != 0.0) { c.r = facm * c.r + fac * c.r / col.r; }
+    if (col.g != 0.0) { c.g = facm * c.g + fac * c.g / col.g; }
+    if (col.b != 0.0) { c.b = facm * c.b + fac * c.b / col.b; }
+  }
+  else if (type == 6) {
+    c.rgb = facm * c.rgb + fac * abs(c.rgb - col.rgb);
+  }
+  else if (type == 7) {
+    c.rgb = min(c.rgb, col.rgb) * fac + c.rgb * facm;
+  }
+  else if (type == 8) {
+    c.rgb = max(c.rgb, col.rgb) * fac + c.rgb * facm;
+  }
+  else if (type == 9) {
+    if (c.r < 0.5) { c.r *= (facm + 2.0 * fac * col.r); }
+    else { c.r = 1.0 - (facm + 2.0 * fac * (1.0 - col.r)) * (1.0 - c.r); }
+    if (c.g < 0.5) { c.g *= (facm + 2.0 * fac * col.g); }
+    else { c.g = 1.0 - (facm + 2.0 * fac * (1.0 - col.g)) * (1.0 - c.g); }
+    if (c.b < 0.5) { c.b *= (facm + 2.0 * fac * col.b); }
+    else { c.b = 1.0 - (facm + 2.0 * fac * (1.0 - col.b)) * (1.0 - c.b); }
+  }
+  else if (type == 10) {
+    c.r = bl_dodge_ch(c.r, col.r, fac);
+    c.g = bl_dodge_ch(c.g, col.g, fac);
+    c.b = bl_dodge_ch(c.b, col.b, fac);
+  }
+  else if (type == 11) {
+    c.r = bl_burn_ch(c.r, col.r, fac, facm);
+    c.g = bl_burn_ch(c.g, col.g, fac, facm);
+    c.b = bl_burn_ch(c.b, col.b, fac, facm);
+  }
+  else if (type == 12) {
+    vec3 colhsv = bl_rgb_to_hsv(col.r, col.g, col.b);
+    if (colhsv.y != 0.0) {
+      vec3 chsv = bl_rgb_to_hsv(c.r, c.g, c.b);
+      vec3 tm = bl_hsv_to_rgb(colhsv.x, chsv.y, chsv.z);
+      c.rgb = facm * c.rgb + fac * tm;
+    }
+  }
+  else if (type == 13) {
+    vec3 chsv = bl_rgb_to_hsv(c.r, c.g, c.b);
+    if (chsv.y != 0.0) {
+      vec3 colhsv = bl_rgb_to_hsv(col.r, col.g, col.b);
+      c.rgb = bl_hsv_to_rgb(chsv.x, facm * chsv.y + fac * colhsv.y, chsv.z);
+    }
+  }
+  else if (type == 14) {
+    vec3 chsv = bl_rgb_to_hsv(c.r, c.g, c.b);
+    vec3 colhsv = bl_rgb_to_hsv(col.r, col.g, col.b);
+    c.rgb = bl_hsv_to_rgb(chsv.x, chsv.y, facm * chsv.z + fac * colhsv.z);
+  }
+  else if (type == 15) {
+    vec3 colhsv = bl_rgb_to_hsv(col.r, col.g, col.b);
+    if (colhsv.y != 0.0) {
+      vec3 chsv = bl_rgb_to_hsv(c.r, c.g, c.b);
+      vec3 tm = bl_hsv_to_rgb(colhsv.x, colhsv.y, chsv.z);
+      c.rgb = facm * c.rgb + fac * tm;
+    }
+  }
+  else if (type == 16) {
+    vec3 scr = 1.0 - (1.0 - col.rgb) * (1.0 - c.rgb);
+    c.rgb = facm * c.rgb + fac * (((1.0 - c.rgb) * col.rgb * c.rgb) + (c.rgb * scr));
+  }
+  else if (type == 17) {
+    c.r = c.r + fac * ((col.r > 0.5) ? (2.0 * (col.r - 0.5)) : (2.0 * col.r - 1.0));
+    c.g = c.g + fac * ((col.g > 0.5) ? (2.0 * (col.g - 0.5)) : (2.0 * col.g - 1.0));
+    c.b = c.b + fac * ((col.b > 0.5) ? (2.0 * (col.b - 0.5)) : (2.0 * col.b - 1.0));
+  }
+  else if (type == 18) {
+    c.rgb = max(facm * c.rgb + fac * (c.rgb + col.rgb - 2.0 * c.rgb * col.rgb), vec3(0.0));
+  }
+  return c;
+}
+
+/* --- Classic noise (BLI_noise_c semantics) --- */
+#ifdef TEX_MATERIAL_MODE
+float bl_table_hash(int i) { return bl_hash_tbl[i]; }
+float bl_table_vect(int i) { return bl_vect_tbl[i % 768]; }
+float bl_table_pnt(int i) { return bl_pnt_tbl[i % 768]; }
+float bl_table_pub(int i) { return bl_pub_tbl[i]; }
+float bl_table_pv3(int i) { return bl_pv3_tbl[i % 1542]; }
+#else
+float bl_table_hash(int i) { return params[16 + (i & 511)]; }
+float bl_table_vect(int i) { return params[528 + (i % 768)]; }
+float bl_table_pnt(int i) { return params[1296 + (i % 768)]; }
+float bl_table_pub(int i) { return params[2064 + (i & 511)]; }
+float bl_table_pv3(int i) { return params[2578 + (i % 1542)]; }
+#endif
+
+float bl_hash(int i) { return bl_table_hash(i & 511); }
+
+vec3 bl_hash_vect(int i)
+{
+  int b = 3 * i;
+  return vec3(bl_table_vect(b), bl_table_vect(b + 1), bl_table_vect(b + 2));
+}
+
+vec3 bl_hash_pnt(int i)
+{
+  int b = 3 * i;
+  return vec3(bl_table_pnt(b), bl_table_pnt(b + 1), bl_table_pnt(b + 2));
+}
+
+vec3 bl_hash_pnt_at(int x, int y, int z)
+{
+  int h1 = int(bl_hash(z & 255));
+  int h2 = int(bl_hash((h1 + y) & 255));
+  int h3 = int(bl_hash((h2 + x) & 255));
+  return bl_hash_pnt(h3);
+}
+
+vec3 bl_luminance()
+{
+#ifdef TEX_MATERIAL_MODE
+  return vec3(BL_MAT_LUM_R, BL_MAT_LUM_G, BL_MAT_LUM_B);
+#else
+  return vec3(params[12], params[13], params[14]);
+#endif
+}
+
+float bl_frame()
+{
+#ifdef TEX_MATERIAL_MODE
+  return 1.0;
+#else
+  return params[6];
+#endif
+}
+
+float bl_noise_blender(vec3 p)
+{
+  vec3 fl = floor(p);
+  vec3 o = p - fl;
+  ivec3 i = ivec3(int(fl.x), int(fl.y), int(fl.z));
+  vec3 j = o - vec3(1.0);
+
+  float cn1 = o.x * o.x;
+  float cn2 = o.y * o.y;
+  float cn3 = o.z * o.z;
+  float cn4 = j.x * j.x;
+  float cn5 = j.y * j.y;
+  float cn6 = j.z * j.z;
+
+  cn1 = 1.0 - 3.0 * cn1 + 2.0 * cn1 * o.x;
+  cn2 = 1.0 - 3.0 * cn2 + 2.0 * cn2 * o.y;
+  cn3 = 1.0 - 3.0 * cn3 + 2.0 * cn3 * o.z;
+  cn4 = 1.0 - 3.0 * cn4 - 2.0 * cn4 * j.x;
+  cn5 = 1.0 - 3.0 * cn5 - 2.0 * cn5 * j.y;
+  cn6 = 1.0 - 3.0 * cn6 - 2.0 * cn6 * j.z;
+
+  int ix = i.x & 255;
+  int iy = i.y & 255;
+  int iz = i.z & 255;
+  int ix1 = (i.x + 1) & 255;
+  int iy1 = (i.y + 1) & 255;
+
+  int h_ix = int(bl_hash(ix));
+  int b00 = int(bl_hash(h_ix + iy));
+  int b10 = int(bl_hash(int(bl_hash(ix1)) + iy));
+  int b01 = int(bl_hash(h_ix + iy1));
+  int b11 = int(bl_hash(int(bl_hash(ix1)) + iy1));
+
+  int b20 = iz;
+  int b21 = (i.z + 1) & 255;
+
+  float n = 0.5;
+  vec3 h;
+  h = bl_hash_vect(int(bl_hash(b20 + b00)));
+  n += (cn1 * cn2 * cn3) * (h.x * o.x + h.y * o.y + h.z * o.z);
+  h = bl_hash_vect(int(bl_hash(b21 + b00)));
+  n += (cn1 * cn2 * cn6) * (h.x * o.x + h.y * o.y + h.z * j.z);
+  h = bl_hash_vect(int(bl_hash(b20 + b01)));
+  n += (cn1 * cn5 * cn3) * (h.x * o.x + h.y * j.y + h.z * o.z);
+  h = bl_hash_vect(int(bl_hash(b21 + b01)));
+  n += (cn1 * cn5 * cn6) * (h.x * o.x + h.y * j.y + h.z * j.z);
+  h = bl_hash_vect(int(bl_hash(b20 + b10)));
+  n += (cn4 * cn2 * cn3) * (h.x * j.x + h.y * o.y + h.z * o.z);
+  h = bl_hash_vect(int(bl_hash(b21 + b10)));
+  n += (cn4 * cn2 * cn6) * (h.x * j.x + h.y * o.y + h.z * j.z);
+  h = bl_hash_vect(int(bl_hash(b20 + b11)));
+  n += (cn4 * cn5 * cn3) * (h.x * j.x + h.y * j.y + h.z * o.z);
+  h = bl_hash_vect(int(bl_hash(b21 + b11)));
+  n += (cn4 * cn5 * cn6) * (h.x * j.x + h.y * j.y + h.z * j.z);
+
+  if (n < 0.0) { n = 0.0; }
+  else if (n > 1.0) { n = 1.0; }
+  return n;
+}
+
+float bl_np_fade(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+
+float bl_np_grad(int hash_val, float x, float y, float z)
+{
+  int h = hash_val & 15;
+  float u = (h < 8) ? x : y;
+  float v = (h < 4) ? y : ((h == 12 || h == 14) ? x : z);
+  return (((h & 1) == 0) ? u : -u) + (((h & 2) == 0) ? v : -v);
+}
+
+float bl_new_perlin(vec3 p)
+{
+  vec3 q = floor(p);
+  float x = p.x - q.x;
+  float y = p.y - q.y;
+  float z = p.z - q.z;
+  float u = bl_np_fade(x);
+  float v = bl_np_fade(y);
+  float w = bl_np_fade(z);
+  int X = int(q.x) & 255;
+  int Y = int(q.y) & 255;
+  int Z = int(q.z) & 255;
+
+  int A = int(bl_hash(X)) + Y;
+  int AA = int(bl_hash(A)) + Z;
+  int AB = int(bl_hash(A + 1)) + Z;
+  int B = int(bl_hash(X + 1)) + Y;
+  int BA = int(bl_hash(B)) + Z;
+  int BB = int(bl_hash(B + 1)) + Z;
+
+  return bl_lerp(w, bl_lerp(v, bl_lerp(u, bl_np_grad(int(bl_hash(AA)), x, y, z),
+                                          bl_np_grad(int(bl_hash(BA)), x - 1.0, y, z)),
+                                  bl_lerp(u, bl_np_grad(int(bl_hash(AB)), x, y - 1.0, z),
+                                          bl_np_grad(int(bl_hash(BB)), x - 1.0, y - 1.0, z))),
+                       bl_lerp(v, bl_lerp(u, bl_np_grad(int(bl_hash(AA + 1)), x, y, z - 1.0),
+                                          bl_np_grad(int(bl_hash(BA + 1)), x - 1.0, y, z - 1.0)),
+                                  bl_lerp(u, bl_np_grad(int(bl_hash(AB + 1)), x, y - 1.0, z - 1.0),
+                                          bl_np_grad(int(bl_hash(BB + 1)), x - 1.0, y - 1.0, z - 1.0))));
+}
+
+/* Original Perlin ("std perlin") using the classic permutation/vector tables. */
+float bl_org_perlin(vec3 p)
+{
+  float tx = p.x + 10000.0;
+  float ty = p.y + 10000.0;
+  float tz = p.z + 10000.0;
+  int bx0 = int(tx) & 255;
+  int by0 = int(ty) & 255;
+  int bz0 = int(tz) & 255;
+  int bx1 = (bx0 + 1) & 255;
+  int by1 = (by0 + 1) & 255;
+  int bz1 = (bz0 + 1) & 255;
+  float rx0 = tx - floor(tx);
+  float ry0 = ty - floor(ty);
+  float rz0 = tz - floor(tz);
+  float rx1 = rx0 - 1.0;
+  float ry1 = ry0 - 1.0;
+  float rz1 = rz0 - 1.0;
+
+  int i = int(bl_table_pub(bx0));
+  int j = int(bl_table_pub(bx1));
+  int b00 = int(bl_table_pub((i + by0) & 511));
+  int b10 = int(bl_table_pub((j + by0) & 511));
+  int b01 = int(bl_table_pub((i + by1) & 511));
+  int b11 = int(bl_table_pub((j + by1) & 511));
+
+  float sx = rx0 * rx0 * (3.0 - 2.0 * rx0);
+  float sy = ry0 * ry0 * (3.0 - 2.0 * ry0);
+  float sz = rz0 * rz0 * (3.0 - 2.0 * rz0);
+
+  vec3 q;
+)GLSL"
+    R"GLSL(  float u, v, a, b, c, d;
+  q = vec3(bl_table_pv3(3 * b00), bl_table_pv3(3 * b00 + 1), bl_table_pv3(3 * b00 + 2));
+  u = dot(vec3(rx0, ry0, rz0), q);
+  q = vec3(bl_table_pv3(3 * b10), bl_table_pv3(3 * b10 + 1), bl_table_pv3(3 * b10 + 2));
+  v = dot(vec3(rx1, ry0, rz0), q);
+  a = bl_lerp(sx, u, v);
+
+  q = vec3(bl_table_pv3(3 * b01), bl_table_pv3(3 * b01 + 1), bl_table_pv3(3 * b01 + 2));
+  u = dot(vec3(rx0, ry1, rz0), q);
+  q = vec3(bl_table_pv3(3 * b11), bl_table_pv3(3 * b11 + 1), bl_table_pv3(3 * b11 + 2));
+  v = dot(vec3(rx1, ry1, rz0), q);
+  b = bl_lerp(sx, u, v);
+  c = bl_lerp(sy, a, b);
+
+  q = vec3(bl_table_pv3(3 * b00), bl_table_pv3(3 * b00 + 1), bl_table_pv3(3 * b00 + 2));
+  u = dot(vec3(rx0, ry0, rz1), q);
+  q = vec3(bl_table_pv3(3 * b10), bl_table_pv3(3 * b10 + 1), bl_table_pv3(3 * b10 + 2));
+  v = dot(vec3(rx1, ry0, rz1), q);
+  a = bl_lerp(sx, u, v);
+
+  q = vec3(bl_table_pv3(3 * b01), bl_table_pv3(3 * b01 + 1), bl_table_pv3(3 * b01 + 2));
+  u = dot(vec3(rx0, ry1, rz1), q);
+  q = vec3(bl_table_pv3(3 * b11), bl_table_pv3(3 * b11 + 1), bl_table_pv3(3 * b11 + 2));
+  v = dot(vec3(rx1, ry1, rz1), q);
+  b = bl_lerp(sx, u, v);
+  d = bl_lerp(sy, a, b);
+
+  return 1.5 * bl_lerp(sz, c, d);
+}
+
+float bl_cell_noise_u(vec3 p)
+{
+  float x = (p.x + 0.000001) * 1.00001;
+  float y = (p.y + 0.000001) * 1.00001;
+  float z = (p.z + 0.000001) * 1.00001;
+  int xi = int(floor(x));
+  int yi = int(floor(y));
+  int zi = int(floor(z));
+  uint n = uint(xi) + uint(yi) * 1301u + uint(zi) * 314159u;
+  n ^= (n << 13u);
+  n = n * (n * n * 15731u + 789221u) + 1376312589u;
+  return float(n) / 4294967296.0;
+}
+
+vec3 bl_cell_v3(vec3 p)
+{
+  float x = (p.x + 0.000001) * 1.00001;
+  float y = (p.y + 0.000001) * 1.00001;
+  float z = (p.z + 0.000001) * 1.00001;
+  int xi = int(floor(x));
+  int yi = int(floor(y));
+  int zi = int(floor(z));
+  return bl_hash_pnt_at(xi, yi, zi);
+}
+
+float bl_vdist(float x, float y, float z, float e, int dtype)
+{
+  if (dtype == 1) { return x * x + y * y + z * z; }
+  if (dtype == 2) { return abs(x) + abs(y) + abs(z); }
+  if (dtype == 3) { return max(abs(x), max(abs(y), abs(z))); }
+  if (dtype == 4) { float d = sqrt(abs(x)) + sqrt(abs(y)) + sqrt(abs(z)); return d * d; }
+  if (dtype == 5) { float x2 = x * x, y2 = y * y, z2 = z * z; return sqrt(sqrt(x2 * x2 + y2 * y2 + z2 * z2)); }
+  if (dtype == 6) { return pow(pow(abs(x), e) + pow(abs(y), e) + pow(abs(z), e), 1.0 / e); }
+  return sqrt(x * x + y * y + z * z);
+}
+
+struct BLVoronoi {
+  vec4 da;
+  vec3 p0;
+  vec3 p1;
+  vec3 p2;
+  vec3 p3;
+};
+
+BLVoronoi bl_voronoi(float x, float y, float z, float me, int dtype)
+{
+  BLVoronoi res;
+  float da0 = 1e10, da1 = 1e10, da2 = 1e10, da3 = 1e10;
+  vec3 p0 = vec3(0.0), p1 = vec3(0.0), p2 = vec3(0.0), p3 = vec3(0.0);
+  int xi = int(floor(x));
+  int yi = int(floor(y));
+  int zi = int(floor(z));
+  for (int xx = xi - 1; xx <= xi + 1; xx++) {
+    for (int yy = yi - 1; yy <= yi + 1; yy++) {
+      for (int zz = zi - 1; zz <= zi + 1; zz++) {
+        vec3 p = bl_hash_pnt_at(xx, yy, zz);
+        float xd = x - (p.x + float(xx));
+        float yd = y - (p.y + float(yy));
+        float zd = z - (p.z + float(zz));
+        float d = bl_vdist(xd, yd, zd, me, dtype);
+        vec3 pp = p + vec3(float(xx), float(yy), float(zz));
+        if (d < da0) { da3 = da2; da2 = da1; da1 = da0; da0 = d; p3 = p2; p2 = p1; p1 = p0; p0 = pp; }
+        else if (d < da1) { da3 = da2; da2 = da1; da1 = d; p3 = p2; p2 = p1; p1 = pp; }
+        else if (d < da2) { da3 = da2; da2 = d; p3 = p2; p2 = pp; }
+        else if (d < da3) { da3 = d; p3 = pp; }
+      }
+    }
+  }
+  res.da = vec4(da0, da1, da2, da3);
+  res.p0 = p0;
+  res.p1 = p1;
+  res.p2 = p2;
+  res.p3 = p3;
+  return res;
+}
+
+float bl_voronoi_unsigned(vec3 p, int basis)
+{
+  BLVoronoi v = bl_voronoi(p.x, p.y, p.z, 1.0, 0);
+  if (basis == 3) { return v.da.x; }
+  if (basis == 4) { return v.da.y; }
+  if (basis == 5) { return v.da.z; }
+  if (basis == 6) { return v.da.w; }
+  if (basis == 7) { return v.da.y - v.da.x; }
+  float t = 10.0 * (v.da.y - v.da.x);
+  return min(t, 1.0);
+}
+
+float bl_noise_basis_unsigned(vec3 p, int basis)
+{
+  if (basis == 0) { return bl_noise_blender(p); }
+  if (basis == 1) { return 0.5 + 0.5 * bl_org_perlin(p); }
+  if (basis == 2) { return 0.5 + 0.5 * bl_new_perlin(p); }
+  if (basis >= 3 && basis <= 8) { return bl_voronoi_unsigned(p, basis); }
+  return bl_cell_noise_u(p);
+}
+
+float bl_noise_basis_signed(vec3 p, int basis)
+{
+  if (basis == 0) { return 2.0 * bl_noise_blender(p) - 1.0; }
+  if (basis == 1) { return bl_org_perlin(p); }
+  if (basis == 2) { return bl_new_perlin(p); }
+  if (basis >= 3 && basis <= 8) {
+    BLVoronoi v = bl_voronoi(p.x, p.y, p.z, 1.0, 0);
+    if (basis == 3) { return 2.0 * v.da.x - 1.0; }
+    if (basis == 4) { return 2.0 * v.da.y - 1.0; }
+    if (basis == 5) { return 2.0 * v.da.z - 1.0; }
+    if (basis == 6) { return 2.0 * v.da.w - 1.0; }
+    if (basis == 7) { return 2.0 * (v.da.y - v.da.x) - 1.0; }
+    float t = 10.0 * (v.da.y - v.da.x);
+    if (t > 1.0) { return 1.0; }
+    return 2.0 * t - 1.0;
+  }
+  return 2.0 * bl_cell_noise_u(p) - 1.0;
+}
+
+float bl_generic_noise(float noisesize, vec3 p, bool hard, int basis)
+{
+  if (basis == 0) { p += vec3(1.0); }
+  if (noisesize != 0.0) { p *= (1.0 / noisesize); }
+  float n = bl_noise_basis_unsigned(p, basis);
+  if (hard) { return abs(2.0 * n - 1.0); }
+  return n;
+}
+
+float bl_generic_turbulence(float noisesize, vec3 p, int oct, bool hard, int basis)
+{
+  if (basis == 0) { p += vec3(1.0); }
+  if (noisesize != 0.0) { p *= (1.0 / noisesize); }
+  float sum = 0.0;
+  float amp = 1.0;
+  float fscale = 1.0;
+  for (int i = 0; i <= oct; i++) {
+    float t = bl_noise_basis_unsigned(p * fscale, basis);
+    if (hard) { t = abs(2.0 * t - 1.0); }
+    sum += t * amp;
+    amp *= 0.5;
+    fscale *= 2.0;
+  }
+  int oc = min(oct, 29);
+  sum *= float(1 << oc) / float((1 << (oc + 1)) - 1);
+  return sum;
+}
+
+float bl_mg_fbm(vec3 p, float H, float lacunarity, float octaves, int basis)
+{
+  float value = 0.0;
+  float pwr = 1.0;
+  float pwHL = pow(lacunarity, -H);
+  int n = int(octaves);
+  for (int i = 0; i < n; i++) {
+    value += bl_noise_basis_signed(p, basis) * pwr;
+    pwr *= pwHL;
+    p *= lacunarity;
+  }
+  float rmd = octaves - floor(octaves);
+  if (rmd != 0.0) { value += rmd * bl_noise_basis_signed(p, basis) * pwr; }
+  return value;
+}
+
+float bl_mg_multi_fractal(vec3 p, float H, float lacunarity, float octaves, int basis)
+{
+  float value = 1.0;
+  float pwr = 1.0;
+  float pwHL = pow(lacunarity, -H);
+  int n = int(octaves);
+  for (int i = 0; i < n; i++) {
+    value *= (pwr * bl_noise_basis_signed(p, basis) + 1.0);
+    pwr *= pwHL;
+    p *= lacunarity;
+  }
+  float rmd = octaves - floor(octaves);
+  if (rmd != 0.0) { value *= (rmd * bl_noise_basis_signed(p, basis) * pwr + 1.0); }
+  return value;
+}
+
+float bl_mg_hetero_terrain(vec3 p, float H, float lacunarity, float octaves, float offset, int basis)
+{
+  float value = offset + bl_noise_basis_signed(p, basis);
+  p *= lacunarity;
+  float pwHL = pow(lacunarity, -H);
+  float pwr = pwHL;
+  int n = int(octaves);
+  for (int i = 1; i < n; i++) {
+    float increment = (bl_noise_basis_signed(p, basis) + offset) * pwr * value;
+    value += increment;
+    pwr *= pwHL;
+    p *= lacunarity;
+  }
+  float rmd = octaves - floor(octaves);
+  if (rmd != 0.0) {
+    float increment = (bl_noise_basis_signed(p, basis) + offset) * pwr * value;
+    value += rmd * increment;
+  }
+  return value;
+}
+
+float bl_mg_hybrid_multi_fractal(vec3 p, float H, float lacunarity, float octaves, float offset, float gain, int basis)
+{
+  float result = bl_noise_basis_signed(p, basis) + offset;
+  float weight = gain * result;
+  p *= lacunarity;
+  float pwHL = pow(lacunarity, -H);
+  float pwr = pwHL;
+  int n = int(octaves);
+  for (int i = 1; (weight > 0.001) && (i < n); i++) {
+    weight = min(weight, 1.0);
+    float signal = (bl_noise_basis_signed(p, basis) + offset) * pwr;
+    pwr *= pwHL;
+    result += weight * signal;
+    weight *= gain * signal;
+    p *= lacunarity;
+  }
+  float rmd = octaves - floor(octaves);
+  if (rmd != 0.0) { result += rmd * ((bl_noise_basis_signed(p, basis) + offset) * pwr); }
+  return result;
+}
+
+float bl_mg_ridged_multi_fractal(vec3 p, float H, float lacunarity, float octaves, float offset, float gain, int basis)
+{
+  float signal = pow(offset - abs(bl_noise_basis_signed(p, basis)), 2.0);
+  float result = signal;
+  float pwHL = pow(lacunarity, -H);
+  float pwr = pwHL;
+  int n = int(octaves);
+  for (int i = 1; i < n; i++) {
+    p *= lacunarity;
+    float weight = signal * gain;
+    if (weight > 1.0) { weight = 1.0; }
+    else if (weight < 0.0) { weight = 0.0; }
+    signal = offset - abs(bl_noise_basis_signed(p, basis));
+    signal *= signal;
+    signal *= weight;
+    result += signal * pwr;
+    pwr *= pwHL;
+  }
+  return result;
+}
+
+float bl_mg_variable_lacunarity(vec3 p, float distortion, int nbas1, int nbas2)
+{
+  vec3 rv = vec3(bl_noise_basis_signed(p + vec3(13.5), nbas1) * distortion,
+                 bl_noise_basis_signed(p, nbas1) * distortion,
+                 bl_noise_basis_signed(p - vec3(13.5), nbas1) * distortion);
+  return bl_noise_basis_signed(p + rv, nbas2);
+}
+
+/* Classic texture node helpers. */
+float bl_bricont(float tin, float contrast, float bright, bool no_clamp)
+{
+  tin = (tin - 0.5) * contrast + bright - 0.5;
+  if (!no_clamp) { tin = clamp(tin, 0.0, 1.0); }
+  return tin;
+}
+
+vec3 bl_bricont_rgb(vec3 c, vec3 fac, float contrast, float bright, float saturation, bool no_clamp)
+{
+  c = fac * ((c - vec3(0.5)) * contrast + bright - 0.5);
+  if (!no_clamp) { c = max(c, vec3(0.0)); }
+  if (saturation != 1.0) {
+    vec3 hsv = bl_rgb_to_hsv(c.r, c.g, c.b);
+    hsv.y *= saturation;
+    c = bl_hsv_to_rgb(hsv.x, hsv.y, hsv.z);
+    if (saturation > 1.0 && !no_clamp) { c = max(c, vec3(0.0)); }
+  }
+  return c;
+}
+
+float bl_wave_sin(float a) { return 0.5 + 0.5 * sin(a); }
+float bl_wave_saw(float a)
+{
+  float b = 6.28318530717958647692;
+  int n = int(a / b);
+  a -= float(n) * b;
+  if (a < 0.0) { a += b; }
+  return a / b;
+}
+float bl_wave_tri(float a)
+{
+  float b = 6.28318530717958647692;
+  return 1.0 - 2.0 * abs(floor((a * (1.0 / b)) + 0.5) - (a * (1.0 / b)));
+}
+float bl_wave(int wf, float a)
+{
+  if (wf == 1) { return bl_wave_saw(a); }
+  if (wf == 2) { return bl_wave_tri(a); }
+  return bl_wave_sin(a);
+}
+
+float bl_tex_wood_int(vec3 co, float noisesize, float turbul, float wf_f, float wt_f, bool hard, int basis, int depth)
+{
+  int wf = int(wf_f);
+  int wt = int(wt_f);
+  if (wf < 0 || wf > 2) { wf = 0; }
+  if (wt == 0) { return bl_wave(wf, (co.x + co.y + co.z) * 10.0); }
+  if (wt == 1) { return bl_wave(wf, length(co) * 20.0); }
+  if (wt == 2) {
+    float wi = turbul * bl_generic_noise(noisesize, co, hard, basis);
+    return bl_wave(wf, (co.x + co.y + co.z) * 10.0 + wi);
+  }
+  float wi = turbul * bl_generic_noise(noisesize, co, hard, basis);
+  return bl_wave(wf, length(co) * 20.0 + wi);
+}
+
+float bl_tex_marble_int(vec3 co, float noisesize, float turbul, float wf_f, float mt_f, bool hard, int basis, int depth)
+{
+  int wf = int(wf_f);
+  int mt = int(mt_f);
+  if (wf < 0 || wf > 2) { wf = 0; }
+  float mi = 5.0 * (co.x + co.y + co.z) + turbul * bl_generic_turbulence(noisesize, co, depth, hard, basis);
+  mi = bl_wave(wf, mi);
+  if (mt == 1) { mi = sqrt(mi); }
+  else if (mt == 2) { mi = sqrt(sqrt(mi)); }
+  return mi;
+}
+
+vec3 bl_tex_magic_rgb(vec3 co, int depth, float turbul)
+{
+  float x, y, z;
+  float turb = turbul / 5.0;
+  x = sin((co.x + co.y + co.z) * 5.0);
+  y = cos((-co.x + co.y - co.z) * 5.0);
+  z = -cos((-co.x - co.y + co.z) * 5.0);
+  int n = depth;
+  if (n > 0) {
+    x *= turb; y *= turb; z *= turb;
+    y = -cos(x - y + z); y *= turb;
+    if (n > 1) { x = cos(x - y - z); x *= turb; }
+    if (n > 2) { z = sin(-x - y - z); z *= turb; }
+    if (n > 3) { x = -cos(-x + y - z); x *= turb; }
+    if (n > 4) { y = -sin(-x + y + z); y *= turb; }
+    if (n > 5) { y = -cos(-x + y + z); y *= turb; }
+    if (n > 6) { x = cos(x + y + z); x *= turb; }
+    if (n > 7) { z = sin(x + y - z); z *= turb; }
+)GLSL"
+    R"GLSL(    if (n > 8) { x = -cos(-x - y + z); x *= turb; }
+    if (n > 9) { y = -sin(x - y + z); y *= turb; }
+  }
+  if (turb != 0.0) {
+    turb *= 2.0;
+    x /= turb; y /= turb; z /= turb;
+  }
+  return vec3(0.5 - x, 0.5 - y, 0.5 - z);
+}
+
+float bl_tex_stucci(vec3 co, float noisesize, float turbul, int stype, bool hard, int basis)
+{
+  float b2 = bl_generic_noise(noisesize, co, hard, basis);
+  float ofs = turbul / 200.0;
+  if (stype != 0) { ofs *= (b2 * b2); }
+  float tin = bl_generic_noise(noisesize, co + vec3(0.0, 0.0, ofs), hard, basis);
+  if (stype == 2) { tin = 1.0 - tin; }
+  return max(tin, 0.0);
+}
+
+float bl_tex_blend(vec3 co, int stype, bool flip)
+{
+  float x = flip ? co.y : co.x;
+  float y = flip ? co.x : co.y;
+  if (stype == 0) { return (1.0 + x) / 2.0; }
+  if (stype == 1) {
+    float tin = (1.0 + x) / 2.0;
+    if (tin < 0.0) { return 0.0; }
+    return tin * tin;
+  }
+  if (stype == 2) {
+    float tin = (1.0 + x) / 2.0;
+    if (tin <= 0.0) { return 0.0; }
+    if (tin >= 1.0) { return 1.0; }
+    float t = tin * tin;
+    return 3.0 * t - 2.0 * t * tin;
+  }
+  if (stype == 3) { return (2.0 + x + y) / 4.0; }
+  if (stype == 6) { return atan(y, x) / 6.28318530717958647692 + 0.5; }
+  float tin = 1.0 - sqrt(x * x + y * y + co.z * co.z);
+  tin = max(tin, 0.0);
+  if (stype == 5) { tin *= tin; }
+  return tin;
+}
+
+/* Voronoi texture node helper; returns tin and writes rgb/is_color. */
+float bl_tex_voronoi_tin(vec3 co, vec4 w, float ns_outscale, float me, int distm, int coltype,
+                         out vec3 out_rgb)
+{
+  vec4 aw = abs(w);
+  float sc = aw.x + aw.y + aw.z + aw.w;
+  if (sc != 0.0) { sc = ns_outscale / sc; }
+  BLVoronoi v = bl_voronoi(co.x, co.y, co.z, me, distm);
+  float tin = sc * abs(dot(w, v.da));
+  out_rgb = vec3(0.0);
+  if (coltype >= 1 && coltype <= 3) {
+    vec3 rgb;
+    rgb = aw.x * bl_cell_v3(v.p0);
+    rgb += aw.y * bl_cell_v3(v.p1);
+    rgb += aw.z * bl_cell_v3(v.p2);
+    rgb += aw.w * bl_cell_v3(v.p3);
+    if (coltype == 2 || coltype == 3) {
+      float t1 = (v.da.y - v.da.x) * 10.0;
+      t1 = min(t1, 1.0);
+      if (coltype == 3) { t1 *= tin; }
+      else { t1 *= sc; }
+      rgb *= t1;
+    }
+    else {
+      rgb *= sc;
+    }
+    out_rgb = rgb;
+  }
+  return tin;
+}
+
+float bl_tex_noise_stochastic(vec3 co, int depth, int seed)
+{
+  uint n = uint(int(floor(co.x * 1024.0))) * 73856093u ^
+           uint(int(floor(co.y * 1024.0))) * 19349663u ^
+           uint(int(floor(co.z * 1024.0))) * 83492791u ^ uint(seed);
+  n ^= n << 13u;
+  n = n * (n * n * 15731u + 789221u) + 1376312589u;
+  int val = int((n >> 29u) & 3u);
+  int shift = 29;
+  float div = 3.0;
+  int loop = depth;
+  while (loop > 0) {
+    loop--;
+    shift -= 2;
+    if (shift < 0) { shift = 0; }
+    val *= int((n >> uint(shift)) & 3u);
+    div *= 3.0;
+  }
+  return float(val) / div;
+}
+
+/* --- Image Texture sampling (mirrors node_texture_image.cc CPU sampler) --- */
+vec4 bl_img_texel(sampler2D ima, ivec2 size, int x, int y, int ext)
+{
+  if (ext == 0) {
+    /* GLSL integer `%` is undefined for negative operands (some backends implement an unsigned
+     * remainder). Use float mod, which is periodic into [0, size). */
+    x = int(mod(float(x), float(size.x)));
+    y = int(mod(float(y), float(size.y)));
+  }
+  else if (ext == 1) {
+    x = clamp(x, 0, size.x - 1);
+    y = clamp(y, 0, size.y - 1);
+  }
+  else if (ext == 3) {
+    int mx = abs(x + (x < 0 ? 1 : 0)) % (2 * size.x);
+    int my = abs(y + (y < 0 ? 1 : 0)) % (2 * size.y);
+    x = (mx >= size.x) ? (2 * size.x - mx - 1) : mx;
+    y = (my >= size.y) ? (2 * size.y - my - 1) : my;
+  }
+  if (x < 0 || y < 0 || x >= size.x || y >= size.y) { return vec4(0.0); }
+  return texelFetch(ima, ivec2(x, y), 0);
+}
+
+vec4 bl_img_sample(sampler2D ima, vec2 uv, int interp, int ext)
+{
+  ivec2 size = textureSize(ima, 0);
+  int w = size.x;
+  int h = size.y;
+  if (w <= 0 || h <= 0) { return vec4(0.0); }
+  if (interp == 1) {
+    int ix = int(floor(uv.x * float(w)));
+    int iy = int(floor(uv.y * float(h)));
+    return bl_img_texel(ima, size, ix, iy, ext);
+  }
+  if (interp == 2 || interp == 3) {
+    float sx = uv.x * float(w) - 0.5;
+    float sy = uv.y * float(h) - 0.5;
+    float fx = floor(sx);
+    float fy = floor(sy);
+    int ix = int(fx);
+    int iy = int(fy);
+    float tx = sx - fx;
+    float ty = sy - fy;
+    float wu[4];
+    float wv[4];
+    wu[0] = (((-1.0 / 6.0) * tx + 0.5) * tx - 0.5) * tx + (1.0 / 6.0);
+    wu[1] = ((0.5 * tx - 1.0) * tx) * tx + (2.0 / 3.0);
+    wu[2] = ((-0.5 * tx + 0.5) * tx + 0.5) * tx + (1.0 / 6.0);
+    wu[3] = (1.0 / 6.0) * tx * tx * tx;
+    wv[0] = (((-1.0 / 6.0) * ty + 0.5) * ty - 0.5) * ty + (1.0 / 6.0);
+    wv[1] = ((0.5 * ty - 1.0) * ty) * ty + (2.0 / 3.0);
+    wv[2] = ((-0.5 * ty + 0.5) * ty + 0.5) * ty + (1.0 / 6.0);
+    wv[3] = (1.0 / 6.0) * ty * ty * ty;
+    vec4 acc = vec4(0.0);
+    for (int y = 0; y < 4; y++) {
+      for (int x = 0; x < 4; x++) {
+        acc += bl_img_texel(ima, size, ix - 1 + x, iy - 1 + y, ext) * (wu[x] * wv[y]);
+      }
+    }
+    return acc;
+  }
+  float sx = uv.x * float(w) - 0.5;
+  float sy = uv.y * float(h) - 0.5;
+  float fx = floor(sx);
+  float fy = floor(sy);
+  int ix = int(fx);
+  int iy = int(fy);
+  float tx = sx - fx;
+  float ty = sy - fy;
+  vec4 c00 = bl_img_texel(ima, size, ix, iy, ext);
+  vec4 c10 = bl_img_texel(ima, size, ix + 1, iy, ext);
+  vec4 c01 = bl_img_texel(ima, size, ix, iy + 1, ext);
+  vec4 c11 = bl_img_texel(ima, size, ix + 1, iy + 1, ext);
+  return c00 * (1.0 - tx) * (1.0 - ty) + c10 * tx * (1.0 - ty) + c01 * (1.0 - tx) * ty +
+         c11 * tx * ty;
+}
+
+/* --- Distribution helpers. Mirror node_texture_distribution_math.hh. --- */
+float tg_wrap_int(float v, float m)
+{
+  return v - m * floor(v / m);
+}
+
+/* Exact float32 hash: every operand is integer valued and below 2^24. */
+float tg_rand(float cx, float cy, float seed, float channel)
+{
+  float a = tg_wrap_int(cx * 131.0 + cy * 271.0 + seed * 337.0 + channel * 419.0 + 17.0, 1021.0);
+  a = tg_wrap_int(a * a + 13.0 * a + 7.0, 1021.0);
+  float b = tg_wrap_int(cx * 97.0 + cy * 173.0 + seed * 211.0 + channel * 331.0 + 5.0, 1021.0);
+  b = tg_wrap_int(b * b + 29.0 * b + 11.0, 1021.0);
+  return tg_wrap_int(a * 8237.0 + b * 4919.0 + 4099.0, 8191.0) / 8191.0;
+}
+
+)GLSL";
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Graph compiler
+ * \{ */
+
+struct CInput {
+  bool is_const = true;
+  bool is_param = false;
+  VType type = VType::Float; /* Source value type (const type or linked socket type). */
+  int slot = 0;              /* Local parameter slot for constants. */
+  int src_node = -1;         /* Compiled node index for linked inputs. */
+  int src_out = 0;           /* Output index for linked inputs. */
+  int param_index = 0;       /* Material parameter index. */
+  bool is_pass_input = false; /* Value sampled from a materialized intermediate image. */
+  int pass_input_index = 0;   /* Index into ProgramBuilder::pass_inputs. */
+};
+
+/** One materialized intermediate read by the current pass shader. */
+struct GPassInput {
+  int plan_image = -1;
+  int halo = 0;
+  int read = 0;
+  int interpolation = 0;
+  int ext_x = 0;
+  int ext_y = 0;
+  VType source_type = VType::Color;
+};
+
+/** Request node containing a value produced by the current pass. */
+struct PassOutputSpec {
+  int plan_image = -1;
+  int local_node = -1;
+  int out_socket = 0;
+  int halo = 0;
+  VType source_type = VType::Color;
+  bool is_target = false;
+  VType target_channel = VType::Color;
+};
+
+static bool gpu_node_is_modern_procedural(const bNode *node)
+{
+  return node->type_legacy >= TEX_NODE_MODERN_FIRST && node->type_legacy < TEX_NODE_MODERN_MAX;
+}
+
+struct CNode {
+  const bNode *node = nullptr;
+  Vector<CInput> inputs;
+  Vector<VType> outputs;
+  /* Index into ProgramBuilder::images for TEX_NODE_IMAGE nodes, else -1. */
+  int image_index = -1;
+  /* Nested Texture node target metadata. */
+  CInput nested_input;
+  int nested_channel = 0;
+  bool nested_valid = false;
+};
+
+/** One Image Texture node lowered into the GPU program. */
+struct GImageSource {
+  struct Image *ima = nullptr;
+  ImageUser iuser = {};
+  ImageUser *source_iuser = nullptr;
+  int interpolation = 0;
+  int extension = 0;
+};
+
+struct GParamSource {
+  int identifier = 0;
+  int consumer_input = 0;
+  short socket_type = 0;
+  VType type = VType::Float;
+};
+
+struct GGroupCtx {
+  const bNode *group_node = nullptr;
+  const bNodeTree *tree = nullptr;
+  Vector<CInput> inputs;
+};
+
+struct CTarget {
+  CInput color;
+  CInput alpha;
+  bool has_alpha = false;
+  /* Channel type of the target input socket (Output channel / Color for Viewer & Image Output). */
+  VType channel_type = VType::Color;
+};
+
+class ProgramBuilder {
+ public:
+  ProgramBuilder(bNodeTree &ntree,
+                 const bool material_mode = false,
+                 const bNode *consumer = nullptr,
+                 const Tex *root_tex = nullptr)
+      : ntree_(ntree),
+        material_mode_(material_mode),
+        consumer_(consumer),
+        root_tex_(root_tex)
+  {
+  }
+
+  bNodeTree &ntree_;
+  bool material_mode_ = false;
+  const bNode *consumer_ = nullptr;
+  const Tex *root_tex_ = nullptr;
+  Vector<CNode> nodes;
+  Vector<CTarget> targets;
+  Vector<GImageSource> images;
+  Vector<GParamSource> param_sources;
+  int param_count = 0;
+  Vector<float> params;
+  bool ok = true;
+  int fallback = TEX_EVAL_FALLBACK_NONE;
+  std::string error;
+  int target_node_count = 0;
+
+  /* Optional single-pass compilation context (GPU05 multipass dispatch). */
+  const tex_gpu_graph::Plan *pass_plan_ = nullptr;
+  int pass_index_ = -1;
+  const std::vector<const bNode *> *pass_plan_nodes_ = nullptr;
+  std::map<const bNode *, int> pass_node_request_;
+  std::unordered_set<const bNode *> pass_members_;
+  Vector<GPassInput> pass_inputs;
+  int pass_contract_width_ = 1;
+  int pass_contract_height_ = 1;
+
+  void setup_pass_compile(const tex_gpu_graph::Plan &plan,
+                          const int pass_index,
+                          const std::vector<const bNode *> &plan_nodes)
+  {
+    pass_plan_ = &plan;
+    pass_index_ = pass_index;
+    pass_plan_nodes_ = &plan_nodes;
+    pass_node_request_.clear();
+    pass_members_.clear();
+    for (size_t i = 0; i < plan_nodes.size(); i++) {
+      pass_node_request_[plan_nodes[i]] = int(i);
+    }
+    for (const int node_i : plan.passes[pass_index].nodes) {
+      if (node_i >= 0 && node_i < int(plan_nodes.size())) {
+        pass_members_.insert(plan_nodes[node_i]);
+      }
+    }
+    pass_inputs.clear();
+  }
+
+  int local_node_index_for_plan_request(const int request_index) const
+  {
+    if (pass_plan_nodes_ == nullptr || request_index < 0 ||
+        request_index >= int(pass_plan_nodes_->size()))
+    {
+      return -1;
+    }
+    const bNode *target = (*pass_plan_nodes_)[request_index];
+    for (int i = 0; i < nodes.size(); i++) {
+      if (nodes[i].node == target) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  void set_pass_contract_size(const int width, const int height)
+  {
+    pass_contract_width_ = width;
+    pass_contract_height_ = height;
+  }
+
+  bool build_pass(const tex_gpu_graph::Plan &plan,
+                  const int pass_index,
+                  const std::vector<const bNode *> &plan_nodes)
+  {
+    setup_pass_compile(plan, pass_index, plan_nodes);
+    if (!ok) {
+      return false;
+    }
+    if (pass_index < 0 || pass_index >= int(plan.passes.size())) {
+      fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Invalid pass index");
+      return false;
+    }
+    if (plan_nodes.empty()) {
+      fail(TEX_EVAL_FALLBACK_EMPTY, "Empty node tree");
+      return false;
+    }
+    BKE_ntree_update_after_single_tree_change(*G.main, ntree_);
+    ntree_.ensure_topology_cache();
+    for (const int node_i : plan.passes[pass_index].nodes) {
+      if (node_i < 0 || node_i >= int(plan_nodes.size())) {
+        fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Pass references an unknown node");
+        return false;
+      }
+      const bNode *node = plan_nodes[node_i];
+      if (node == nullptr) {
+        fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Pass node is missing");
+        return false;
+      }
+      compile_node(node, 0, false);
+      if (!ok) {
+        return false;
+      }
+    }
+    return ok;
+  }
+
+  bool build(Span<TexEvalTarget> target_specs)
+  {
+    if (target_specs.is_empty()) {
+      fail(TEX_EVAL_FALLBACK_EMPTY, "No evaluation targets");
+      return false;
+    }
+    if (target_specs.size() > TEX_GPU_MAX_TARGETS) {
+      fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Too many evaluation targets for one dispatch");
+      return false;
+    }
+    if (ntree_.nodes.is_empty()) {
+      fail(TEX_EVAL_FALLBACK_EMPTY, "Empty node tree");
+      return false;
+    }
+    BKE_ntree_update_after_single_tree_change(*G.main, ntree_);
+    ntree_.ensure_topology_cache();
+
+    for (const TexEvalTarget &spec : target_specs) {
+      if (!ok) {
+        break;
+      }
+      if (spec.node == nullptr) {
+        fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Missing target node");
+        break;
+      }
+      const bNodeSocket *color_sock = input_socket_at(*spec.node, spec.color_input_index);
+      if (color_sock == nullptr) {
+        fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Missing target color socket");
+        break;
+      }
+      CTarget ct;
+      if (!vtype_from_socket(color_sock->type, ct.channel_type)) {
+        ct.channel_type = VType::Color;
+      }
+      if (spec.color_input_index == 0 && spec.node->type_legacy == TEX_NODE_OUTPUT) {
+        const TextureChannel channel = TextureChannel(spec.node->custom2);
+        if (channel == TextureChannel::Float) {
+          ct.channel_type = VType::Float;
+        }
+        else if (channel == TextureChannel::Vector) {
+          ct.channel_type = VType::Vector;
+        }
+        else {
+          ct.channel_type = VType::Color;
+        }
+      }
+      ct.color = resolve_input(*spec.node, color_sock, 0, true);
+      if (!ok) {
+        break;
+      }
+      if (spec.alpha_input_index >= 0) {
+        const bNodeSocket *alpha_sock = input_socket_at(*spec.node, spec.alpha_input_index);
+        if (alpha_sock == nullptr) {
+          fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Missing target alpha socket");
+          break;
+        }
+        ct.alpha = resolve_input(*spec.node, alpha_sock, 0, true);
+        ct.has_alpha = true;
+      }
+      targets.append(ct);
+    }
+    target_node_count = int(nodes.size());
+    return ok;
+  }
+
+ private:
+  std::map<std::pair<const bNode *, int>, int> node_index_;
+  std::vector<int> states_; /* 1: compiling, 2: done. */
+  Vector<const Tex *> nested_stack_;
+  Vector<GGroupCtx> group_stack_;
+  int context_id_ = 0;
+  int next_context_id_ = 1;
+
+  void fail(int reason, const std::string &msg)
+  {
+    if (ok) {
+      ok = false;
+      fallback = reason;
+      error = msg;
+    }
+  }
+
+
+
+  static const bNodeSocket *input_socket_at(const bNode &node, const int index)
+  {
+    int i = 0;
+    for (const bNodeSocket &sock : node.inputs) {
+      if (i == index) {
+        return &sock;
+      }
+      i++;
+    }
+    return nullptr;
+  }
+
+  static int output_index_of(const bNode &node, const bNodeSocket *sock)
+  {
+    int i = 0;
+    for (const bNodeSocket &s : node.outputs) {
+      if (&s == sock) {
+        return i;
+      }
+      i++;
+    }
+    return -1;
+  }
+
+  int alloc_const(const bNodeSocket *sock, VType type)
+  {
+    const int base = param_count;
+    const int n = vtype_components(type);
+    param_count += n;
+    params.resize(param_count);
+    float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (type == VType::Color) {
+      vals[3] = 1.0f;
+    }
+    if (sock->default_value != nullptr) {
+      if (type == VType::Float && sock->type == SOCK_FLOAT) {
+        vals[0] = static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value;
+      }
+      else if (type == VType::Vector && sock->type == SOCK_VECTOR) {
+        const bNodeSocketValueVector *v = static_cast<const bNodeSocketValueVector *>(
+            sock->default_value);
+        vals[0] = v->value[0];
+        vals[1] = v->value[1];
+        vals[2] = v->value[2];
+      }
+      else if (type == VType::Color && sock->type == SOCK_RGBA) {
+        const bNodeSocketValueRGBA *v = static_cast<const bNodeSocketValueRGBA *>(
+            sock->default_value);
+        vals[0] = v->value[0];
+        vals[1] = v->value[1];
+        vals[2] = v->value[2];
+        vals[3] = v->value[3];
+      }
+      else if (sock->type == SOCK_FLOAT) {
+        const float f = static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value;
+        vals[0] = vals[1] = vals[2] = f;
+      }
+      else if (sock->type == SOCK_VECTOR) {
+        const float *v = static_cast<const bNodeSocketValueVector *>(sock->default_value)->value;
+        vals[0] = v[0];
+        vals[1] = v[1];
+        vals[2] = v[2];
+      }
+      else if (sock->type == SOCK_RGBA) {
+        const float *v = static_cast<const bNodeSocketValueRGBA *>(sock->default_value)->value;
+        vals[0] = v[0];
+        vals[1] = v[1];
+        vals[2] = v[2];
+        vals[3] = v[3];
+      }
+    }
+    for (int i = 0; i < n; i++) {
+      params[base + i] = vals[i];
+    }
+    return base;
+  }
+
+  CInput make_const(const bNodeSocket *sock, VType type)
+  {
+    CInput in;
+    in.is_const = true;
+    in.type = type;
+    in.slot = alloc_const(sock, type);
+    return in;
+  }
+
+  static bool resolve_passthrough_source(const bNode *node,
+                                         const bNodeSocket *sock,
+                                         const bNode **r_node,
+                                         const bNodeSocket **r_sock)
+  {
+    const bNode *n = node;
+    const bNodeSocket *s = sock;
+    for (int depth = 0; depth < 512; depth++) {
+      if (n == nullptr || s == nullptr) {
+        return false;
+      }
+      if (!n->is_reroute() && !n->is_muted()) {
+        *r_node = n;
+        *r_sock = s;
+        return true;
+      }
+      const bNodeSocket *internal = nullptr;
+      if (n->is_muted()) {
+        internal = s->runtime ? s->runtime->internal_link_input : nullptr;
+      }
+      if (internal == nullptr) {
+        internal = static_cast<const bNodeSocket *>(n->inputs.first());
+      }
+      if (internal == nullptr || internal->link == nullptr || internal->link->fromnode == nullptr ||
+          internal->link->fromsock == nullptr)
+      {
+        return false;
+      }
+      n = internal->link->fromnode;
+      s = internal->link->fromsock;
+    }
+    return false;
+  }
+
+  int register_pass_input(const bNode &consumer,
+                          const bNode *resolved_node,
+                          const bNodeSocket *resolved_sock)
+  {
+    auto req_it = pass_node_request_.find(resolved_node);
+    if (req_it == pass_node_request_.end() || pass_plan_nodes_ == nullptr) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Pass input source is outside the planned graph");
+      return -1;
+    }
+    const int req_idx = req_it->second;
+    int out_index = 0;
+    int out_socket = -1;
+    for (const bNodeSocket &os : resolved_node->outputs) {
+      if (&os == resolved_sock) {
+        out_socket = out_index;
+        break;
+      }
+      out_index++;
+    }
+    if (out_socket < 0) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Pass input source socket not found");
+      return -1;
+    }
+    int plan_image = -1;
+    for (const tex_gpu_graph::ImageHandle &handle : pass_plan_->images) {
+      if (handle.node == req_idx && handle.socket == out_socket &&
+          handle.producer_pass != pass_index_)
+      {
+        plan_image = handle.id;
+        break;
+      }
+    }
+    if (plan_image < 0) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Pass input has no materialized image");
+      return -1;
+    }
+    tex_gpu_graph::InputRead read = tex_gpu_graph::InputRead::Aligned;
+    tex_gpu_graph::Interpolation interp = tex_gpu_graph::Interpolation::Nearest;
+    const tex_gpu_graph::Pass &this_pass = pass_plan_->passes[pass_index_];
+    const tex_gpu_graph::OpClass pass_kind = this_pass.kind;
+    if (pass_kind == tex_gpu_graph::OpClass::Neighborhood) {
+      read = tex_gpu_graph::InputRead::Halo;
+      interp = tex_gpu_graph::Interpolation::Bilinear;
+    }
+    else if (pass_kind == tex_gpu_graph::OpClass::Global) {
+      read = tex_gpu_graph::InputRead::Whole;
+      interp = tex_gpu_graph::Interpolation::Nearest;
+    }
+    else {
+      const tex_gpu_graph::OpClassInfo info = tex_gpu_graph::classify_node(consumer.type_legacy);
+      int out_halo = 0;
+      for (const int out_image : this_pass.outputs) {
+        out_halo = std::max(out_halo, pass_plan_->images[out_image].contract.halo);
+      }
+      if (info.remaps_input_coords) {
+        read = tex_gpu_graph::InputRead::Remapped;
+        interp = tex_gpu_graph::Interpolation::Bilinear;
+      }
+      else if (out_halo > 0) {
+        /* Pointwise pass writing a halo ring reads the same nominal grid offset by the halo;
+         * expose the source halo ring so Clip reads see the extrapolated producer values. */
+        read = tex_gpu_graph::InputRead::Halo;
+        interp = tex_gpu_graph::Interpolation::Nearest;
+      }
+    }
+    const tex_gpu_graph::Extension ext = pass_plan_->tileable ?
+                                              tex_gpu_graph::Extension::Repeat :
+                                              tex_gpu_graph::Extension::Clip;
+    VType source_type = VType::Color;
+    if (!vtype_from_socket(resolved_sock->type, source_type)) {
+      source_type = VType::Color;
+    }
+    for (int i = 0; i < pass_inputs.size(); i++) {
+      const GPassInput &pi = pass_inputs[i];
+      if (pi.plan_image == plan_image && pi.read == int(read) &&
+          pi.interpolation == int(interp) && pi.ext_x == int(ext) && pi.ext_y == int(ext))
+      {
+        return i;
+      }
+    }
+    GPassInput pi;
+    pi.plan_image = plan_image;
+    const tex_gpu_graph::ImageContract &contract = pass_plan_->images[plan_image].contract;
+    pi.halo = contract.halo > 0 ? contract.halo : 0;
+    pi.read = int(read);
+    pi.interpolation = int(interp);
+    pi.ext_x = int(ext);
+    pi.ext_y = int(ext);
+    pi.source_type = source_type;
+    pass_inputs.append(pi);
+    return int(pass_inputs.size()) - 1;
+  }
+
+  CInput resolve_input(const bNode &owner,
+                       const bNodeSocket *sock,
+                       const int recursion,
+                       const bool allow_params)
+  {
+    CInput in;
+    if (recursion > 512) {
+      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
+      return in;
+    }
+    const bNodeLink *link = sock->link;
+    if (link != nullptr && !(link->flag & NODE_LINK_MUTED) && link->fromnode != nullptr &&
+        link->fromsock != nullptr)
+    {
+      if (!(link->flag & NODE_LINK_VALID)) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Invalid node link");
+        return in;
+      }
+      if (pass_plan_ != nullptr) {
+        const bNode *src_node = link->fromnode;
+        const bNodeSocket *src_sock = link->fromsock;
+        const bNode *resolved_node = nullptr;
+        const bNodeSocket *resolved_sock = nullptr;
+        if (resolve_passthrough_source(src_node, src_sock, &resolved_node, &resolved_sock) &&
+            !pass_members_.count(resolved_node))
+        {
+          const int ext_index = register_pass_input(owner, resolved_node, resolved_sock);
+          if (!ok || ext_index < 0) {
+            return in;
+          }
+          VType st;
+          if (!vtype_from_socket(resolved_sock->type, st)) {
+            st = VType::Color;
+          }
+          in.is_const = false;
+          in.is_pass_input = true;
+          in.pass_input_index = ext_index;
+          in.type = st;
+          return in;
+        }
+      }
+      return resolve_output(*link->fromnode, link->fromsock, recursion + 1, allow_params);
+    }
+    VType t;
+    if (!vtype_from_socket(sock->type, t)) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported constant socket type");
+      return in;
+    }
+    return make_const(sock, t);
+  }
+
+  bool find_consumer_parameter(const int identifier,
+                               int &r_consumer_input,
+                               short &r_socket_type) const
+  {
+    if (consumer_ == nullptr) {
+      return false;
+    }
+    int i = 0;
+    for (const bNodeSocket &sock : consumer_->inputs) {
+      if (i > 0 && atoi(sock.identifier) == identifier) {
+        r_consumer_input = i;
+        r_socket_type = short(sock.type);
+        return true;
+      }
+      i++;
+    }
+    return false;
+  }
+
+  CInput resolve_output(const bNode &src,
+                        const bNodeSocket *outsock,
+                        const int recursion,
+                        const bool allow_params)
+  {
+    CInput in;
+    if (recursion > 512) {
+      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
+      return in;
+    }
+    if (src.is_muted() || src.is_reroute()) {
+      const bNodeSocket *internal = outsock->runtime ? outsock->runtime->internal_link_input :
+                                                       nullptr;
+      if (internal == nullptr && src.is_reroute()) {
+        internal = static_cast<const bNodeSocket *>(src.inputs.first());
+      }
+      if (internal != nullptr) {
+        return resolve_input(src, internal, recursion + 1, allow_params);
+      }
+      VType t;
+      if (!vtype_from_socket(outsock->type, t)) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported muted output socket type");
+        return in;
+      }
+      return make_const(outsock, t);
+    }
+
+    VType t;
+    if (!vtype_from_socket(outsock->type, t)) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported output socket type");
+      return in;
+    }
+    if (STREQ(src.idname, "TextureNodeParameter")) {
+      if (material_mode_ && allow_params) {
+        int consumer_index = 0;
+        short socket_type = 0;
+        if (!find_consumer_parameter(src.identifier, consumer_index, socket_type)) {
+          char msg[256];
+          SNPRINTF(msg,
+                   "Parameter '%s' is not exposed on the shader node",
+                   src.label[0] ? src.label : src.name);
+          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, msg);
+          return in;
+        }
+        if (!vtype_from_socket(static_cast<eNodeSocketDatatype>(socket_type), t)) {
+          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported parameter socket type");
+          return in;
+        }
+        int pindex = -1;
+        for (int i = 0; i < param_sources.size(); i++) {
+          if (param_sources[i].identifier == src.identifier &&
+              param_sources[i].consumer_input == consumer_index)
+          {
+            pindex = i;
+            break;
+          }
+        }
+        if (pindex < 0) {
+          GParamSource ps;
+          ps.identifier = src.identifier;
+          ps.consumer_input = consumer_index;
+          ps.socket_type = socket_type;
+          ps.type = t;
+          pindex = int(param_sources.size());
+          param_sources.append(ps);
+        }
+        in.is_const = false;
+        in.is_param = true;
+        in.type = t;
+        in.param_index = pindex;
+        return in;
+      }
+      return make_const(outsock, t);
+    }
+    if (src.is_group_input()) {
+      if (!group_stack_.is_empty()) {
+        const GGroupCtx &ctx = group_stack_.last();
+        const int out_index = output_index_of(src, outsock);
+        if (out_index >= 0 && out_index < ctx.inputs.size()) {
+          return ctx.inputs[out_index];
+        }
+      }
+      return make_const(outsock, t);
+    }
+    if (src.is_group()) {
+      const bNodeTree *ngroup = id_cast<const bNodeTree *>(src.id);
+      if (ngroup == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group node has no node tree");
+        return in;
+      }
+      for (const GGroupCtx &ctx : group_stack_) {
+        if (ctx.tree == ngroup) {
+          fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency (group)");
+          return in;
+        }
+      }
+      BKE_ntree_update_after_single_tree_change(*G.main, const_cast<bNodeTree &>(*ngroup));
+      const_cast<bNodeTree *>(ngroup)->ensure_topology_cache();
+      GGroupCtx ctx;
+      ctx.group_node = &src;
+      ctx.tree = ngroup;
+      for (const bNodeSocket &sock : src.inputs) {
+        ctx.inputs.append(resolve_input(src, &sock, recursion + 1, allow_params));
+        if (!ok) {
+          return in;
+        }
+      }
+      const bNode *gout = ngroup->group_output_node();
+      if (gout == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group has no output node");
+        return in;
+      }
+      const int out_index = output_index_of(src, outsock);
+      const bNodeSocket *gout_sock = input_socket_at(*gout, out_index);
+      if (gout_sock == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group output socket not found");
+        return in;
+      }
+      const int prev_context = context_id_;
+      context_id_ = next_context_id_++;
+      group_stack_.append(ctx);
+      in = resolve_input(*gout, gout_sock, recursion + 1, false);
+      group_stack_.pop_last();
+      context_id_ = prev_context;
+      return in;
+    }
+    const int idx = compile_node(&src, recursion + 1, allow_params);
+    if (!ok) {
+      return in;
+    }
+    const int out_index = output_index_of(src, outsock);
+    if (out_index < 0) {
+      fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Output socket not found in node");
+      return in;
+    }
+    in.is_const = false;
+    in.type = t;
+    in.src_node = idx;
+    in.src_out = out_index;
+    return in;
+  }
+
+  const char *node_ui_label(const bNode *node) const
+  {
+    if (node == nullptr) {
+      return "Node";
+    }
+    if (node->type_legacy >= TEX_NODE_PROC && node->type_legacy < TEX_NODE_PROC_MAX) {
+      const Tex *tex = static_cast<const Tex *>(node->storage);
+      if (tex != nullptr) {
+        switch (tex->type) {
+          case TEX_CLOUDS:
+            return "Clouds";
+          case TEX_WOOD:
+            return "Wood";
+          case TEX_MARBLE:
+            return "Marble";
+          case TEX_MAGIC:
+            return "Magic";
+          case TEX_BLEND:
+            return "Blend";
+          case TEX_STUCCI:
+            return "Stucci";
+          case TEX_NOISE:
+            return "Noise";
+          case TEX_MUSGRAVE:
+            return "Musgrave";
+          case TEX_VORONOI:
+            return "Voronoi";
+          case TEX_DISTNOISE:
+            return "Distorted Noise";
+          default:
+            break;
+        }
+      }
+    }
+    return node->idname ? node->idname : "Node";
+  }
+
+  bool node_supported(const bNode *node)
+  {
+    /* TextureNodeParameter is resolved directly by resolve_input(): as a constant in
+     * compute/preview graphs and as a shader input parameter in material mode. */
+    if (node->idname != nullptr && STREQ(node->idname, "TextureNodeParameter")) {
+      return true;
+    }
+    if (node->is_group()) {
+      return false;
+    }
+    /* Modern procedural nodes are lowered to the Shader Editor GPU functions for materials.
+     * The compute/preview backend stays on the CPU shared multi-function path for now. */
+    if (gpu_node_is_modern_procedural(node)) {
+      return material_mode_;
+    }
+    if (node->type_legacy == TEX_NODE_BLUR || node->type_legacy == TEX_NODE_BILATERAL_BLUR ||
+        node->type_legacy == TEX_NODE_DILATE_ERODE || node->type_legacy == TEX_NODE_FILTER ||
+        node->type_legacy == TEX_NODE_WARP || node->type_legacy == TEX_NODE_DIRECTIONAL_WARP ||
+        node->type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP ||
+        node->type_legacy == TEX_NODE_SLOPE_BLUR ||
+        node->type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
+        node->type_legacy == TEX_NODE_BEVEL ||
+        node->type_legacy == TEX_NODE_EDGE_DETECT ||
+        node->type_legacy == TEX_NODE_DIRT ||
+        node->type_legacy == TEX_NODE_EDGE_WEAR ||
+        node->type_legacy == TEX_NODE_FLOOD_FILL ||
+        node->type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
+        node->type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT ||
+        node->type_legacy == TEX_NODE_AUTO_LEVELS ||
+        node->type_legacy == TEX_NODE_SCATTER)
+    {
+      /* Blur (COM01), Bilateral Blur (COM02), Dilate/Erode (COM03), Filter (COM04), Warp
+       * (WRP01), Directional Warp (WRP02), Multi Directional Warp (WRP03), Slope Blur (WRP04),
+       * Scatter (GEN06) and Distance Transform (DST01) are pixel-grid image
+       * operations.
+       * Material code generation evaluates per shading point without a pixel grid, so they
+       * are only supported by the compute pass backend. Materials get the explicit
+       * magenta/diagnostic fallback of `node_shader_tex_procedural.cc` until GPU06 materializes
+       * the texture. */
+      return !material_mode_;
+    }
+    switch (node->type_legacy) {
+      case TEX_NODE_COORD:
+      case TEX_NODE_CHECKER:
+      case TEX_NODE_MATH:
+      case TEX_NODE_MIX_RGB:
+      case TEX_NODE_COMBINE_COLOR:
+      case TEX_NODE_SEPARATE_COLOR:
+      case TEX_NODE_RGBTOBW:
+      case TEX_NODE_HUE_SAT:
+      case TEX_NODE_INVERT:
+      case TEX_NODE_SCALE:
+      case TEX_NODE_ROTATE:
+      case TEX_NODE_TRANSLATE:
+      case TEX_NODE_AT:
+      case TEX_NODE_DISTANCE:
+      case TEX_NODE_COMBINE_XYZ:
+      case TEX_NODE_SEPARATE_XYZ:
+      case TEX_NODE_GAMMA:
+      case TEX_NODE_LEVELS:
+      case TEX_NODE_HISTOGRAM_SCAN:
+      case TEX_NODE_HISTOGRAM_RANGE:
+      case TEX_NODE_CLAMP:
+      case TEX_NODE_MAP_RANGE:
+      case TEX_NODE_MAPPING:
+      case TEX_NODE_SHAPE:
+      case TEX_NODE_RANDOM_TRANSFORM:
+      case TEX_NODE_PATTERN:
+      case TEX_NODE_POLYGON:
+      case TEX_NODE_BRIGHTCONTRAST:
+      case TEX_NODE_NORMAL_INTENSITY:
+      case TEX_NODE_NORMAL_COMBINE:
+      case TEX_NODE_HEIGHT_BLEND:
+      case TEX_NODE_VALTONOR:
+      case TEX_NODE_VALTORGB:
+      case TEX_NODE_CURVE_RGB:
+      case TEX_NODE_CURVE_FLOAT:
+      case TEX_NODE_CURVE_VECTOR:
+      case TEX_NODE_VECTOR_ROTATE:
+      case TEX_NODE_NORMAL_BLEND:
+      case TEX_NODE_CURVE_TIME:
+      case TEX_NODE_BRICKS:
+      case TEX_NODE_IMAGE:
+      case TEX_NODE_TEXTURE:
+      case TEX_NODE_GPU_TEST:
+        return true;
+      default:
+        break;
+    }
+    if (node->type_legacy >= TEX_NODE_PROC && node->type_legacy < TEX_NODE_PROC_MAX) {
+      const Tex *tex = static_cast<const Tex *>(node->storage);
+      if (tex == nullptr) {
+        return false;
+      }
+      switch (tex->type) {
+        case TEX_CLOUDS:
+        case TEX_WOOD:
+        case TEX_MARBLE:
+        case TEX_MAGIC:
+        case TEX_BLEND:
+        case TEX_STUCCI:
+        case TEX_NOISE:
+        case TEX_MUSGRAVE:
+        case TEX_VORONOI:
+        case TEX_DISTNOISE:
+          return true;
+        default:
+          return false;
+      }
+    }
+    return false;
+  }
+
+  int compile_node(const bNode *node, const int recursion, const bool allow_params)
+  {
+    const std::pair<const bNode *, int> key{node, context_id_ * 2 + (allow_params ? 1 : 0)};
+    auto it = node_index_.find(key);
+    if (it != node_index_.end()) {
+      const int idx = it->second;
+      if (idx < int(states_.size()) && states_[idx] == 1) {
+        fail(TEX_EVAL_FALLBACK_CYCLES, "Dependency cycle detected in node tree");
+      }
+      return idx;
+    }
+
+    if (nodes.size() >= 2048) {
+      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too large");
+      return 0;
+    }
+    const int idx = int(nodes.size());
+    nodes.append(CNode{});
+    nodes[idx].node = node;
+    states_.push_back(1);
+    node_index_.emplace(key, idx);
+
+    if (!node_supported(node)) {
+      char msg[256];
+      if (node->is_group()) {
+        SNPRINTF(msg, "Group nodes are not supported by this backend (%s)", node->idname);
+      }
+      else {
+        SNPRINTF(msg, "%s is not supported by this backend", node_ui_label(node));
+      }
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, msg);
+      return idx;
+    }
+    /* Legacy Tileable textures are lowered to the periodic GPU node modules. The
+     * CPU fallback is a granular safety net that only triggers when a legacy type/variant has
+     * no periodic GPU implementation. */
+    if (node->type_legacy >= TEX_NODE_PROC && node->type_legacy < TEX_NODE_PROC_MAX) {
+      const Tex &tex = *static_cast<const Tex *>(node->storage);
+      const int axes_off = TEX_TILE_X_OFF | TEX_TILE_Y_OFF;
+      if ((tex.tile_flags & TEX_TILE_ON) && (tex.tile_flags & axes_off) != axes_off &&
+          ELEM(tex.type, TEX_CLOUDS, TEX_DISTNOISE, TEX_VORONOI, TEX_MUSGRAVE,
+               TEX_MARBLE, TEX_WOOD, TEX_STUCCI, TEX_MAGIC))
+      {
+        if (!legacy_periodic_gpu_available(tex)) {
+          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Legacy Tileable requires CPU evaluation");
+          return idx;
+        }
+      }
+    }
+    if (recursion > 512) {
+      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
+      return idx;
+    }
+    if (node->type_legacy == TEX_NODE_IMAGE) {
+      if (images.size() >= TEX_GPU_MAX_IMAGES) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Too many Image Texture nodes for the GPU");
+        return idx;
+      }
+      Image *ima = id_cast<Image *>(node->id);
+      ImageUser *iuser = static_cast<ImageUser *>(node->storage);
+      if (ima == nullptr || iuser == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Missing image");
+        return idx;
+      }
+      GImageSource src;
+      src.ima = ima;
+      src.iuser = *iuser;
+      src.source_iuser = iuser;
+      const int interp = node->custom1;
+      const int ext = node->custom2;
+      src.interpolation = (interp >= SHD_INTERP_LINEAR && interp <= SHD_INTERP_SMART) ?
+                              interp :
+                              SHD_INTERP_LINEAR;
+      src.extension = (ext >= SHD_IMAGE_EXTENSION_REPEAT && ext <= SHD_IMAGE_EXTENSION_MIRROR) ?
+                          ext :
+                          SHD_IMAGE_EXTENSION_REPEAT;
+      nodes[idx].image_index = int(images.size());
+      images.append(src);
+    }
+    if (node->type_legacy == TEX_NODE_MAP_RANGE && !node->storage) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Map Range: missing settings");
+      return idx;
+    }
+    if (ELEM(node->type_legacy, TEX_NODE_CURVE_RGB, TEX_NODE_CURVE_TIME,
+             TEX_NODE_CURVE_FLOAT, TEX_NODE_CURVE_VECTOR)) {
+      if (node->storage == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Missing curve mapping");
+        return idx;
+      }
+    }
+    if (node->type_legacy == TEX_NODE_VALTORGB) {
+      if (node->storage == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Missing color ramp");
+        return idx;
+      }
+    }
+    if (node->type_legacy >= TEX_NODE_PROC && node->type_legacy < TEX_NODE_PROC_MAX) {
+      if (node->storage == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Missing texture parameters");
+        return idx;
+      }
+    }
+    if (node->type_legacy == TEX_NODE_TEXTURE) {
+      const Tex *nested = id_cast<const Tex *>(node->id);
+      if (nested == nullptr || node->custom2) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Missing texture");
+        return idx;
+      }
+      if (!nested->use_nodes || nested->nodetree == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Nested texture has no node tree");
+        return idx;
+      }
+      for (const Tex *active : nested_stack_) {
+        if (active == nested) {
+          fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency");
+          return idx;
+        }
+      }
+      if (root_tex_ == nested) {
+        fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency");
+        return idx;
+      }
+      nested_stack_.append(nested);
+      bNodeTree *nnt = nested->nodetree;
+      BKE_ntree_update_after_single_tree_change(*G.main, *nnt);
+      nnt->ensure_topology_cache();
+      /* Resolve the selected nested Output node. */
+      const bNode *out_node = BKE_texture_selected_output_node(nested);
+      if (out_node == nullptr || out_node->inputs.first() == nullptr) {
+        nested_stack_.pop_last();
+        fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Nested texture has no output");
+        return idx;
+      }
+      const TextureChannel ch = TextureChannel(out_node->custom2);
+      nodes[idx].nested_channel = int(ch);
+      nodes[idx].nested_input = resolve_input(
+          *out_node, out_node->inputs.first(), recursion + 1, false);
+      nested_stack_.pop_last();
+      if (!ok) {
+        return idx;
+      }
+      nodes[idx].nested_valid = true;
+    }
+
+    /* Resolve inputs first so children are emitted before parents. */
+    for (const bNodeSocket &sock : node->inputs) {
+      if (ELEM(node->type_legacy, TEX_NODE_MAP_RANGE, TEX_NODE_MAPPING, TEX_NODE_TRANSLATE,
+               TEX_NODE_VECTOR_ROTATE, TEX_NODE_DILATE_ERODE, TEX_NODE_SCATTER) &&
+          (sock.flag & SOCK_UNAVAIL))
+      {
+        /* Keep socket indices stable without traversing links from a previous mode. */
+        nodes[idx].inputs.append(CInput{});
+        continue;
+      }
+      CInput in = resolve_input(*node, &sock, recursion + 1, allow_params);
+      if (!ok) {
+        return idx;
+      }
+      nodes[idx].inputs.append(in);
+    }
+
+    for (const bNodeSocket &sock : node->outputs) {
+      VType t;
+      if (!vtype_from_socket(sock.type, t)) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported output socket type");
+        return idx;
+      }
+      nodes[idx].outputs.append(t);
+    }
+
+    states_[idx] = 2;
+    return idx;
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GLSL code generation
+ * \{ */
+
+static std::string glsl_float(const float value)
+{
+  char buf[64];
+  SNPRINTF(buf, "%.9g", double(value));
+  std::string s(buf);
+  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+      s.find('E') == std::string::npos)
+  {
+    s += ".0";
+  }
+  return s;
+}
+
+static std::string glsl_bool(const bool value)
+{
+  return value ? "true" : "false";
+}
+
+class CodeGenerator {
+ public:
+  CodeGenerator(const ProgramBuilder &prog, std::string prefix = "")
+      : prog_(prog), prefix_(std::move(prefix))
+  {
+  }
+
+  bool material_mode() const
+  {
+    return prog_.material_mode_;
+  }
+
+  bool program_uses_shape() const
+  {
+    for (const CNode &cn : prog_.nodes) {
+      if (cn.node != nullptr && cn.node->type_legacy == TEX_NODE_SHAPE) {
+        return true;
+      }
+      if (cn.node != nullptr && cn.node->type_legacy == TEX_NODE_PATTERN &&
+          std::clamp(int(cn.node->custom1), 0, int(TEX_PATTERN_MAX) - 1) ==
+              int(TEX_PATTERN_MOTIF))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::string generate_compute()
+  {
+    reset_periodic_usage();
+    /* Emit node functions first so the periodic GLSL modules are only appended when the
+     * tree actually contains a Tileable node using them. */
+    std::string node_src;
+    emit_forward_decls(node_src);
+    for (int i = 0; i < prog_.nodes.size(); i++) {
+      emit_node(i, node_src);
+    }
+
+    std::string out;
+    out += kTexEvalGlslLib;
+    if (program_uses_shape()) {
+      out += texture_shape::glsl_library();
+    }
+    if (used_periodic_math_) {
+      out += TEX_LEGACY_PERIODIC_GLSL;
+    }
+    if (used_periodic_noise_) {
+      out += tex_periodic_noise::glsl_library();
+    }
+    if (used_periodic_voronoi_) {
+      out += tex_periodic_voronoi::glsl_library();
+    }
+    if (used_periodic_musgrave_) {
+      out += tex_periodic_musgrave::glsl_library();
+    }
+    if (used_periodic_marble_wood_) {
+      out += tex_periodic_marble_wood::glsl_library();
+    }
+    if (used_periodic_magic_) {
+      out += tex_periodic_magic::glsl_library();
+    }
+    out += generate_lut_decls();
+    out += "\n/* --- Node functions --- */\n";
+    out += node_src;
+
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  if (gid.x >= int(params[0] + 0.5) || gid.y >= int(params[1] + 0.5)) { return; }\n";
+    out += "  float u = (float(gid.x + int(params[2] + 0.5)) + 0.5) / params[4];\n";
+    out += "  float v = (float(gid.y + int(params[3] + 0.5)) + 0.5) / params[5];\n";
+    out += "  vec3 co = vec3(params[8] + u * (params[9] - params[8]), params[10] + v * "
+           "(params[11] - params[10]), params[7]);\n";
+    for (int t = 0; t < prog_.targets.size(); t++) {
+      const CTarget &tg = prog_.targets[t];
+      std::string decls;
+      std::string expr;
+      emit_target_expr(tg, "co", decls, expr);
+      const std::string color_var = "tcolor_t" + std::to_string(t) + "_" +
+                                    std::to_string(tmp_counter_++);
+      decls += "  vec4 " + color_var + " = " + convert_expr(expr, tg.channel_type, VType::Color) +
+               ";\n";
+      out += decls;
+      if (tg.has_alpha) {
+        std::string alpha_decls;
+        const std::string alpha_var = read_input(
+            tg.alpha, VType::Float, "co", "t" + std::to_string(t) + "_a", alpha_decls);
+        out += alpha_decls;
+        out += "  " + color_var + ".a = " + alpha_var + ";\n";
+      }
+      out += "  imageStore(img_output" + std::to_string(t) + ", gid, " + color_var + ");\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  std::string generate_pass_compute(const std::vector<PassOutputSpec> &outputs)
+  {
+    reset_periodic_usage();
+    std::string node_src;
+    emit_forward_decls(node_src);
+    for (int i = 0; i < prog_.nodes.size(); i++) {
+      emit_node(i, node_src);
+    }
+    std::string out;
+    out += kTexEvalGlslLib;
+    if (program_uses_shape()) {
+      out += texture_shape::glsl_library();
+    }
+    if (used_periodic_math_) {
+      out += TEX_LEGACY_PERIODIC_GLSL;
+    }
+    if (used_periodic_noise_) {
+      out += tex_periodic_noise::glsl_library();
+    }
+    if (used_periodic_voronoi_) {
+      out += tex_periodic_voronoi::glsl_library();
+    }
+    if (used_periodic_musgrave_) {
+      out += tex_periodic_musgrave::glsl_library();
+    }
+    if (used_periodic_marble_wood_) {
+      out += tex_periodic_marble_wood::glsl_library();
+    }
+    if (used_periodic_magic_) {
+      out += tex_periodic_magic::glsl_library();
+    }
+    if (!prog_.pass_inputs.is_empty() || dirt_helper_emitted_) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += generate_lut_decls();
+    out += "\n/* --- Node functions --- */\n";
+    out += node_src;
+
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      const int halo = std::max(spec.halo, 0);
+      const int pad = halo * 2;
+      out += "  if (gid.x < int(params[0] + 0.5) + " + std::to_string(pad) +
+             " && gid.y < int(params[1] + 0.5) + " + std::to_string(pad) + ") {\n";
+      out += "    ivec2 nominal = gid - ivec2(" + std::to_string(halo) + ");\n";
+      out += "    float u = (float(nominal.x) + 0.5) / params[0];\n";
+      out += "    float v = (float(nominal.y) + 0.5) / params[1];\n";
+      out += "    vec3 co = vec3(params[8] + u * (params[9] - params[8]), params[10] + v * "
+             "(params[11] - params[10]), params[7]);\n";
+      const std::string call = fn_name(spec.local_node, spec.out_socket) + "(co" +
+                               call_suffix() + ")";
+      std::string decls;
+      const std::string raw_var = "traw_p" + std::to_string(k) + "_" +
+                                  std::to_string(tmp_counter_++);
+      decls += "    " + std::string(glsl_type_name(spec.source_type)) + " " + raw_var + " = " +
+               call + ";\n";
+      std::string channel_expr = raw_var;
+      std::string channel_var = raw_var;
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          channel_var = "tchan_p" + std::to_string(k) + "_" + std::to_string(tmp_counter_++);
+          if (spec.source_type == VType::Color && spec.target_channel == VType::Float) {
+            decls += "    float " + channel_var + " = dot((" + raw_var +
+                     ").rgb, vec3(1.0 / 3.0));\n";
+          }
+          else {
+            decls += "    " + std::string(glsl_type_name(spec.target_channel)) + " " +
+                     channel_var + " = " +
+                     convert_expr(raw_var, spec.source_type, spec.target_channel) + ";\n";
+          }
+          channel_expr = channel_var;
+        }
+        const VType chan_type = spec.target_channel;
+        const std::string out_var = "tcolor_p" + std::to_string(k) + "_" +
+                                    std::to_string(tmp_counter_++);
+        decls += "    vec4 " + out_var + " = " + convert_expr(channel_expr, chan_type, VType::Color) +
+                 ";\n";
+        out += decls;
+        out += "    imageStore(img_output" + std::to_string(k) + ", gid, " + out_var + ");\n";
+      }
+      else {
+        const std::string out_var = "tcolor_p" + std::to_string(k) + "_" +
+                                    std::to_string(tmp_counter_++);
+        decls += "    vec4 " + out_var + " = " +
+                 convert_expr(channel_expr, spec.source_type, VType::Color) + ";\n";
+        out += decls;
+        out += "    imageStore(img_output" + std::to_string(k) + ", gid, " + out_var + ");\n";
+      }
+      out += "  }\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  /** Helper sampling a scalar input at an arbitrary in-domain pixel coordinate, used by the
+   * Distance Transform stage 1. Mirrors the pass-input border rules of read_input(). */
+  std::string emit_distance_transform_scalar_helper(const CInput &in,
+                                                    const std::string &name) const
+  {
+    std::string body = "float " + name + "(ivec2 px)\n{\n";
+    if (in.is_pass_input) {
+      const GPassInput &pi = prog_.pass_inputs[in.pass_input_index];
+      const std::string sampler = "img_pass" + std::to_string(in.pass_input_index);
+      const std::string sample = "bl_ts_sample_pixel_center(" + sampler +
+                                 ", vec2(px), ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
+                                 std::to_string(pi.halo) + ", " + std::to_string(pi.read) +
+                                 ", 0, " + std::to_string(pi.ext_x) + ", " +
+                                 std::to_string(pi.ext_y) + ")";
+      std::string decoded;
+      if (in.type == VType::Color) {
+        decoded = "(" + sample + ")";
+      }
+      else if (in.type == VType::Float) {
+        decoded = "(" + sample + ").x";
+      }
+      else {
+        decoded = "(" + sample + ").xyz";
+      }
+      body += "  return " + convert_expr(decoded, in.type, VType::Float) + ";\n";
+    }
+    else if (in.is_const) {
+      body += "  return " + convert_expr(const_expr(in), in.type, VType::Float) + ";\n";
+    }
+    else {
+      body += "  return 0.0;\n";
+    }
+    body += "}\n\n";
+    return body;
+  }
+
+  /** Auto Levels (MSK04): vec4 helper sampling the node Color input at pixel `px` using the
+   * materialized pass input contract (whole image, nearest) or a constant value. */
+  std::string emit_auto_levels_input_helper(const CInput &in, const std::string &name) const
+  {
+    std::string body = "vec4 " + name + "(ivec2 px)\n{\n";
+    if (in.is_pass_input) {
+      const GPassInput &pi = prog_.pass_inputs[in.pass_input_index];
+      const std::string sampler = "img_pass" + std::to_string(in.pass_input_index);
+      const std::string sample = "bl_ts_sample_pixel_center(" + sampler +
+                                 ", vec2(px), ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
+                                 std::to_string(pi.halo) + ", " + std::to_string(pi.read) + ", " +
+                                 std::to_string(pi.interpolation) + ", " +
+                                 std::to_string(pi.ext_x) + ", " + std::to_string(pi.ext_y) + ")";
+      std::string decoded;
+      if (in.type == VType::Color) {
+        decoded = "(" + sample + ")";
+      }
+      else if (in.type == VType::Float) {
+        decoded = "(" + sample + ").x";
+      }
+      else {
+        decoded = "((" + sample + ").xyz - vec3(0.5)) * 2.0";
+      }
+      body += "  return " + convert_expr(decoded, in.type, VType::Color) + ";\n";
+    }
+    else if (in.is_const) {
+      body += "  return " + convert_expr(const_expr(in), in.type, VType::Color) + ";\n";
+    }
+    else {
+      body += "  return vec4(0.0, 0.0, 0.0, 1.0);\n";
+    }
+    body += "}\n\n";
+    return body;
+  }
+
+  /** Auto Levels (MSK04) reduce stage 1: every invocation reduces one 8x8 pixel block and
+   * writes its block minimum RGB to img_output0 and maximum RGB to img_output1. In Luminance
+   * mode both store the scalar luminance range in all three channels. */
+  std::string generate_auto_levels_reduce(const bool luminance)
+  {
+    const CNode &cn = prog_.nodes[0];
+    const CInput in0 = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_auto_levels_input_helper(in0, "al_input_at");
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  ivec2 blocks = ivec2((dims.x + 7) / 8, (dims.y + 7) / 8);\n";
+    out += "  if (gid.x >= blocks.x || gid.y >= blocks.y) { return; }\n";
+    out += "  vec3 mn = vec3(1e30);\n";
+    out += "  vec3 mx = vec3(-1e30);\n";
+    out += "  for (int ly = 0; ly < 8; ly++) {\n";
+    out += "    int py = gid.y * 8 + ly;\n";
+    out += "    if (py >= dims.y) { break; }\n";
+    out += "    for (int lx = 0; lx < 8; lx++) {\n";
+    out += "      int px = gid.x * 8 + lx;\n";
+    out += "      if (px >= dims.x) { break; }\n";
+    out += "      vec4 v = al_input_at(ivec2(px, py));\n";
+    if (luminance) {
+      out += "      float l = dot(v.rgb, vec3(params[12], "
+             "params[13], params[14]));\n";
+      out += "      mn = min(mn, vec3(l));\n";
+      out += "      mx = max(mx, vec3(l));\n";
+    }
+    else {
+      out += "      mn = min(mn, v.rgb);\n";
+      out += "      mx = max(mx, v.rgb);\n";
+    }
+    out += "    }\n";
+    out += "  }\n";
+    out += "  imageStore(img_output0, gid, vec4(mn, 0.0));\n";
+    out += "  imageStore(img_output1, gid, vec4(mx, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  /** Auto Levels (MSK04) reduce stage 2: one thread combines all block extrema from the two
+   * scratch textures (img_pass0 minimum, img_pass1 maximum) into 1x1 global textures. */
+  std::string generate_auto_levels_finalize()
+  {
+    std::string out;
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  if (gid.x != 0 || gid.y != 0) { return; }\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  ivec2 blocks = ivec2((dims.x + 7) / 8, (dims.y + 7) / 8);\n";
+    out += "  vec3 mn = vec3(1e30);\n";
+    out += "  vec3 mx = vec3(-1e30);\n";
+    out += "  for (int by = 0; by < blocks.y; by++) {\n";
+    out += "    for (int bx = 0; bx < blocks.x; bx++) {\n";
+    out += "      ivec2 bp = ivec2(bx, by);\n";
+    out += "      mn = min(mn, texelFetch(img_pass0, bp, 0).rgb);\n";
+    out += "      mx = max(mx, texelFetch(img_pass1, bp, 0).rgb);\n";
+    out += "    }\n";
+    out += "  }\n";
+    out += "  imageStore(img_output0, ivec2(0), vec4(mn, 0.0));\n";
+    out += "  imageStore(img_output1, ivec2(0), vec4(mx, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  /** Auto Levels (MSK04) apply stage: samples the input pixel plus the two global extrema
+   * textures (pass inputs after the original inputs) and writes every pass output. */
+  std::string generate_auto_levels_apply(const std::vector<PassOutputSpec> &outputs,
+                                         const bool luminance,
+                                         const bool clamp_output)
+  {
+    const CNode &cn = prog_.nodes[0];
+    const CInput in0 = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
+    const int min_slot = int(prog_.pass_inputs.size());
+    const int max_slot = min_slot + 1;
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_auto_levels_input_helper(in0, "al_input_at");
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  vec4 src = al_input_at(gid);\n";
+    out += "  vec4 al_out = src;\n";
+    out += "  vec3 mn = texelFetch(img_pass" + std::to_string(min_slot) +
+           ", ivec2(0), 0).rgb;\n";
+    out += "  vec3 mx = texelFetch(img_pass" + std::to_string(max_slot) +
+           ", ivec2(0), 0).rgb;\n";
+    if (luminance) {
+      out += "  float span = mx.x - mn.x;\n";
+      out += "  if (span > " + glsl_float(1e-6f) + " && span < " + glsl_float(1e30f) + ") {\n";
+      out += "    al_out.rgb = (src.rgb - vec3(mn.x)) / span;\n";
+      if (clamp_output) {
+        out += "    al_out.rgb = clamp(al_out.rgb, 0.0, 1.0);\n";
+      }
+      out += "  }\n";
+    }
+    else {
+      out += "  vec3 span = mx - mn;\n";
+      out += "  for (int c = 0; c < 3; c++) {\n";
+      out += "    if (span[c] > " + glsl_float(1e-6f) + " && span[c] < " + glsl_float(1e30f) +
+             ") {\n";
+      out += "      al_out[c] = (src[c] - mn[c]) / span[c];\n";
+      if (clamp_output) {
+        out += "      al_out[c] = clamp(al_out[c], 0.0, 1.0);\n";
+      }
+      out += "    }\n";
+      out += "  }\n";
+    }
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      std::string expr = "al_out";
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          expr = convert_expr(expr, spec.source_type, spec.target_channel);
+        }
+        expr = convert_expr(expr, spec.target_channel, VType::Color);
+      }
+      else {
+        expr = convert_expr(expr, spec.source_type, VType::Color);
+      }
+      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  /** Distance Transform (DST01) stage 1: exact horizontal squared distance to the nearest
+   * foreground seed per pixel, stored in img_output0. */
+  std::string generate_distance_transform_stage1()
+  {
+    const CNode &cn = prog_.nodes[0];
+    const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    const CInput mask_in = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
+    const CInput thr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
+    out += emit_distance_transform_scalar_helper(mask_in, "dt_mask_at");
+    out += emit_distance_transform_scalar_helper(thr_in, "dt_threshold_at");
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  int W = dims.x;\n";
+    out += "  float thr = dt_threshold_at(gid);\n";
+    out += "  float g = -1.0;\n";
+    out += "  if (dt_mask_at(gid) > thr) { g = 0.0; }\n";
+    if (tileable) {
+      out += "  else {\n";
+      out += "    int maxd = W / 2;\n";
+      out += "    for (int d = 1; d <= maxd; d++) {\n";
+      out += "      int xl = gid.x - d; if (xl < 0) { xl += W; }\n";
+      out += "      int xr = gid.x + d; if (xr >= W) { xr -= W; }\n";
+      out += "      if (dt_mask_at(ivec2(xl, gid.y)) > thr || dt_mask_at(ivec2(xr, gid.y)) > thr) "
+             "{ g = float(d * d); break; }\n";
+      out += "    }\n";
+      out += "  }\n";
+    }
+    else {
+      out += "  else {\n";
+      out += "    for (int d = 1; d < W; d++) {\n";
+      out += "      bool found = false;\n";
+      out += "      if (gid.x - d >= 0 && dt_mask_at(ivec2(gid.x - d, gid.y)) > thr) { found = "
+             "true; }\n";
+      out += "      if (!found && gid.x + d < W && dt_mask_at(ivec2(gid.x + d, gid.y)) > thr) { "
+             "found = true; }\n";
+      out += "      if (found) { g = float(d * d); break; }\n";
+      out += "      if (gid.x - d < 0 && gid.x + d >= W) { break; }\n";
+      out += "    }\n";
+      out += "  }\n";
+    }
+    out += "  imageStore(img_output0, gid, vec4(g, 0.0, 0.0, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  /** Distance Transform (DST01) stage 2: combine the horizontal squared distances of all rows
+   * (read from the scratch texture bound to img_pass0) into the exact Euclidean distance and
+   * write every pass output. */
+  std::string generate_distance_transform_stage2(const std::vector<PassOutputSpec> &outputs)
+  {
+    const CNode &cn = prog_.nodes[0];
+    const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    const int units = cn.node->custom1 & 0x3;
+    std::string out;
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  int W = dims.x;\n";
+    out += "  int H = dims.y;\n";
+    out += "  int x = gid.x;\n";
+    out += "  int y = gid.y;\n";
+    out += "  float best = 1e30;\n";
+    if (tileable) {
+      out += "  int maxd = H / 2;\n";
+      out += "  for (int d = 0; d <= maxd; d++) {\n";
+      out += "    float dd = float(d * d);\n";
+      out += "    if (dd >= best) { break; }\n";
+      out += "    int r0 = y - d; if (r0 < 0) { r0 += H; }\n";
+      out += "    float g0 = texelFetch(img_pass0, ivec2(x, r0), 0).x;\n";
+      out += "    if (g0 >= 0.0) { best = min(best, g0 + dd); }\n";
+      out += "    if (d > 0) {\n";
+      out += "      int r1 = y + d; if (r1 >= H) { r1 -= H; }\n";
+      out += "      if (r1 != r0) {\n";
+      out += "        float g1 = texelFetch(img_pass0, ivec2(x, r1), 0).x;\n";
+      out += "        if (g1 >= 0.0) { best = min(best, g1 + dd); }\n";
+      out += "      }\n";
+      out += "    }\n";
+      out += "  }\n";
+    }
+    else {
+      out += "  for (int d = 0; d < H; d++) {\n";
+      out += "    float dd = float(d * d);\n";
+      out += "    if (dd >= best) { break; }\n";
+      out += "    if (y - d >= 0) {\n";
+      out += "      float g0 = texelFetch(img_pass0, ivec2(x, y - d), 0).x;\n";
+      out += "      if (g0 >= 0.0) { best = min(best, g0 + dd); }\n";
+      out += "    }\n";
+      out += "    if (d > 0 && y + d < H) {\n";
+      out += "      float g1 = texelFetch(img_pass0, ivec2(x, y + d), 0).x;\n";
+      out += "      if (g1 >= 0.0) { best = min(best, g1 + dd); }\n";
+      out += "    }\n";
+      out += "    if (y - d < 0 && y + d >= H) { break; }\n";
+      out += "  }\n";
+    }
+    out += "  float fw = float(max(W, 1));\n";
+    out += "  float fh = float(max(H, 1));\n";
+    if (tileable) {
+      out += "  float limit = 0.5 * sqrt(fw * fw + fh * fh);\n";
+    }
+    else {
+      out += "  float dx = float(max(W - 1, 0));\n";
+      out += "  float dy = float(max(H - 1, 0));\n";
+      out += "  float limit = sqrt(dx * dx + dy * dy);\n";
+    }
+    out += "  float dist = (best < 1e29) ? sqrt(best) : limit;\n";
+    if (units == 1) {
+      out += "  dist = (limit > 1e-6) ? (dist / limit) : 0.0;\n";
+    }
+    out += "  float dt_dist = dist;\n";
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      std::string expr = "dt_dist";
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          expr = convert_expr(expr, spec.source_type, spec.target_channel);
+        }
+        expr = convert_expr(expr, spec.target_channel, VType::Color);
+      }
+      else {
+        expr = convert_expr(expr, spec.source_type, VType::Color);
+      }
+      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  static std::string bevel_constants(const bNode &node)
+  {
+    using namespace texture_bevel;
+    const Direction direction = resolved_direction(node.custom2, node.custom3);
+    std::string out = "const float bv_dist=" + glsl_float(std::abs(node.custom3)) + ";\n";
+    out += direction == Direction::Both ? "const bool bv_both=true;\n" : "const bool bv_both=false;\n";
+    out += direction == Direction::Outside ? "const bool bv_out=true;\n" : "const bool bv_out=false;\n";
+    return out;
+  }
+
+  /* Scratch stores horizontal UV distance squared to the opposite class in Both mode,
+   * or to the selected seed class in single-sided modes, followed by
+   * foreground membership and two cubic Bezier control heights. */
+  std::string generate_bevel_stage1()
+  {
+    const CNode &cn = prog_.nodes[0];
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_distance_transform_scalar_helper(cn.inputs[0], "bv_mask");
+    out += emit_distance_transform_scalar_helper(cn.inputs[1], "bv_threshold");
+    if ((cn.node->custom2 & TEX_BEVEL_CURVE) && cn.inputs.size() >= 4) {
+      out += emit_distance_transform_scalar_helper(cn.inputs[2], "bv_a");
+      out += emit_distance_transform_scalar_helper(cn.inputs[3], "bv_b");
+      out += "vec2 bv_curve(ivec2 p){return clamp(vec2(bv_a(p),bv_b(p)),0.0,1.0);}\n";
+    }
+    else {
+      out += "vec2 bv_curve(ivec2 p){return vec2(0.0);}\n";
+    }
+    out += bevel_constants(*cn.node);
+    out += (cn.node->custom2 & TEX_TILE_ON) ? "const bool bv_tile=true;\n" :
+                                              "const bool bv_tile=false;\n";
+    out += R"GLSL(
+bool bv_fg(ivec2 p){return bv_mask(p)>bv_threshold(p);}
+void main(){
+  ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+  ivec2 n=ivec2(int(params[0]+0.5),int(params[1]+0.5));
+  if(any(greaterThanEqual(p,n))) return;
+  bool fg=bv_fg(p);
+  bool seed=bv_both ? !fg : bv_out;
+  float dx=fg==seed?0.0:abs(bv_dist);
+  for(int i=1;i<n.x;i++){
+    float u=float(i)/float(n.x);
+    if(u>=dx) break;
+    int l=p.x-i,r=p.x+i;
+    if(bv_tile){l=(l+n.x)%n.x;r=r%n.x;}
+    if((l>=0 && bv_fg(ivec2(l,p.y))==seed)||(r<n.x && bv_fg(ivec2(r,p.y))==seed)){
+      dx=u;
+      break;
+    }
+  }
+  imageStore(img_output0,p,vec4(dx*dx,fg?1.0:0.0,bv_curve(p)));
+}
+)GLSL";
+    return out;
+  }
+
+  std::string generate_bevel_stage2(const std::vector<PassOutputSpec> &outputs)
+  {
+    const bNode &node = *prog_.nodes[0].node;
+    std::string out = bevel_constants(node);
+    out += "const float bv_smooth=" + glsl_float(node.custom4) + ";\n";
+    out += (node.custom2 & TEX_TILE_ON) ?
+               "ivec2 resolve_bv(ivec2 p,ivec2 n){return (p+n)%n;}\n" :
+               "ivec2 resolve_bv(ivec2 p,ivec2 n){return clamp(p,ivec2(0),n-1);}\n";
+    out += (node.custom2 & TEX_BEVEL_ANGULAR) ?
+               "float metric_bv(float x,float y){return max(x,y);}\n" :
+               "float metric_bv(float x,float y){return x+y;}\n";
+    out += R"GLSL(
+float bv_height(ivec2 p,ivec2 n,vec2 curve){
+  p=resolve_bv(p,n);
+  vec2 row=texelFetch(img_pass0,p,0).xy;
+  if(bv_dist==0.0 || (!bv_both && (row.y>0.5)==bv_out)) return row.y;
+  float best=row.x;
+  for(int i=1;i<n.y;i++){
+    float v=float(i)/float(n.y);
+    if(v*v>=best) break;
+    vec2 upper=texelFetch(img_pass0,resolve_bv(p+ivec2(0,i),n),0).xy;
+    vec2 lower=texelFetch(img_pass0,resolve_bv(p-ivec2(0,i),n),0).xy;
+    // A row already in the opposite class has zero horizontal offset.
+    float a=bv_both && upper.y!=row.y ? 0.0 : upper.x;
+    float b=bv_both && lower.y!=row.y ? 0.0 : lower.x;
+    best=min(best,metric_bv(min(a,b),v*v));
+  }
+  float t=min(1.0,sqrt(best)/abs(bv_dist));
+  if(bv_both) t=0.5+(row.y-0.5)*t;
+  else if(bv_out) t=1.0-t;
+  float u=1.0-t;
+)GLSL";
+    if (node.custom2 & TEX_BEVEL_CURVE)
+      out += "return t*t*t+3.0*t*u*dot(vec2(u,t),curve);}\n";
+    else if (node.custom1 == TEX_BEVEL_PROFILE_ROUND)
+      out += "return sqrt(max(0.0,1.0-u*u));}\n";
+    else if (node.custom1 == TEX_BEVEL_PROFILE_SMOOTH)
+      out += "return t*t*(3.0-2.0*t);}\n";
+    else
+      out += "return t;}\n";
+    out += R"GLSL(
+void main(){
+  ivec2 gid=ivec2(gl_GlobalInvocationID.xy);
+  ivec2 n=ivec2(int(params[0]+0.5),int(params[1]+0.5));
+  if(any(greaterThanEqual(gid,n))) return;
+  vec2 curve=texelFetch(img_pass0,gid,0).zw;
+  float bv_value=bv_height(gid,n,curve);
+  float radius=abs(bv_dist)*bv_smooth;
+)GLSL";
+    if (node.custom2 & TEX_BEVEL_NON_UNIFORM)
+      out += "radius*=4.0*bv_value*(1.0-bv_value);\n";
+    out += R"GLSL(
+  ivec2 step_px=ivec2(radius*vec2(n)+0.5);
+  if(any(notEqual(step_px,ivec2(0)))){
+    float sum=0.0;
+    for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
+      float val=(i==0 && j==0)?bv_value:bv_height(gid+ivec2(i,j)*step_px,n,curve);
+      sum+=val*(i==0?2.0:1.0)*(j==0?2.0:1.0);
+    }
+    bv_value=sum/16.0;
+  }
+)GLSL";
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      std::string expr = "bv_value";
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          expr = convert_expr(expr, spec.source_type, spec.target_channel);
+        }
+        expr = convert_expr(expr, spec.target_channel, VType::Color);
+      }
+      else {
+        expr = convert_expr(expr, spec.source_type, VType::Color);
+      }
+      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  /** Edge Detect (DST03): scalar helper for the Mask input using the node's own border rule
+   * (Repeat when Tileable, Extend otherwise), matching the CPU reference tap wrapping. */
+  std::string emit_edge_detect_mask_helper(const CInput &in, const int tileable) const
+  {
+    const std::string ext = tileable ? "2" : "1";
+    std::string body = "float ed_mask_at(ivec2 px)\n{\n";
+    if (in.is_pass_input) {
+      const GPassInput &pi = prog_.pass_inputs[in.pass_input_index];
+      const std::string sampler = "img_pass" + std::to_string(in.pass_input_index);
+      const std::string sample = "bl_ts_sample_pixel_center(" + sampler +
+                                 ", vec2(px), ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
+                                 std::to_string(pi.halo) + ", " + std::to_string(pi.read) +
+                                 ", 0, " + ext + ", " + ext + ")";
+      std::string decoded;
+      if (in.type == VType::Color) {
+        decoded = "(" + sample + ")";
+      }
+      else if (in.type == VType::Float) {
+        decoded = "(" + sample + ").x";
+      }
+      else {
+        decoded = "(" + sample + ").xyz";
+      }
+      body += "  return " + convert_expr(decoded, in.type, VType::Float) + ";\n";
+    }
+    else if (in.is_const) {
+      body += "  return " + convert_expr(const_expr(in), in.type, VType::Float) + ";\n";
+    }
+    else {
+      body += "  return 0.0;\n";
+    }
+    body += "}\n\n";
+    return body;
+  }
+
+  std::string generate_edge_detect_stage1()
+  {
+    const CNode &cn = prog_.nodes[0];
+    const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    const CInput mask_in = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
+    const CInput thr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
+    const CInput width_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
+    const CInput round_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
+    out += emit_edge_detect_mask_helper(mask_in, tileable);
+    out += emit_distance_transform_scalar_helper(thr_in, "ed_threshold_at");
+    out += emit_distance_transform_scalar_helper(width_in, "ed_width_at");
+    out += emit_distance_transform_scalar_helper(round_in, "ed_roundness_at");
+    out += R"GLSL(
+void main()
+{
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 dims = ivec2(params[0] + 0.5, params[1] + 0.5);
+  if (any(greaterThanEqual(gid, dims))) { return; }
+  float unit_scale = float(min(dims.x, dims.y)) / 512.0;
+  int r = int(clamp(ed_roundness_at(gid), 0.0, 32.0) * unit_scale + 0.5);
+  float half_gap = clamp(ed_width_at(gid), 0.0, 32.0) * unit_scale * 0.5;
+  float reach = float(r) + half_gap;
+  int radius = int(ceil(reach));
+  float ref_value = ed_mask_at(gid);
+  float tol = ed_threshold_at(gid);
+  float coverage = 0.0;
+  for (int j = -radius; j <= radius && coverage < 1.0 && half_gap > 0.0; ++j) {
+    int span = int(sqrt(float(radius * radius - j * j)));
+    for (int i = -span; i <= span; ++i) {
+      if (abs(ed_mask_at(gid + ivec2(i,j)) - ref_value) > tol) {
+        coverage = max(coverage, reach + 1.0 - sqrt(float(i*i + j*j)));
+        if (coverage >= 1.0) { break; }
+      }
+    }
+  }
+  imageStore(img_output0, gid, vec4(min(coverage, min(1.0, half_gap)), ref_value, float(r), tol));
+}
+)GLSL";
+    return out;
+  }
+
+  std::string generate_edge_detect_stage2(const std::vector<PassOutputSpec> &outputs)
+  {
+    const bool tile = (prog_.nodes[0].node->custom2 & TEX_TILE_ON) != 0;
+    std::string out = R"GLSL(
+void main()
+{
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 dims = ivec2(params[0] + 0.5, params[1] + 0.5);
+  if (any(greaterThanEqual(gid, dims))) { return; }
+  vec4 own = texelFetch(img_pass0, gid, 0);
+  int r = int(own.z);
+  float edge_strength = own.x;
+  for (int j = -r; j <= r && edge_strength > 0.0; ++j) {
+    int span = int(sqrt(float(r * r - j * j)));
+    for (int i = -span; i <= span; ++i) {
+      ivec2 q = gid + ivec2(i,j);
+)GLSL";
+    out += tile ? "      q = (q + dims) % dims;\n" :
+                  "      q = clamp(q, ivec2(0), dims - 1);\n";
+    out += R"GLSL(
+      vec4 neighbor = texelFetch(img_pass0, q, 0);
+      if (abs(neighbor.y - own.y) <= own.w) {
+        edge_strength = min(edge_strength, neighbor.x);
+        if (edge_strength <= 0.0) { break; }
+      }
+    }
+  }
+)GLSL";
+    out += (prog_.nodes[0].node->custom1 & 1) ?
+               "  float ed_value = 1.0 - edge_strength;\n" :
+               "  float ed_value = edge_strength;\n";
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      std::string expr = "ed_value";
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          expr = convert_expr(expr, spec.source_type, spec.target_channel);
+        }
+        expr = convert_expr(expr, spec.target_channel, VType::Color);
+      }
+      else {
+        expr = convert_expr(expr, spec.source_type, VType::Color);
+      }
+      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  /** Flood Fill (REG01): scalar helper for pass inputs / constants sampled at pixel `px`. */
+  std::string emit_flood_fill_scalar_helper(const CInput &in,
+                                            const std::string &name,
+                                            const int sampler_offset = 0) const
+  {
+    std::string body = "float " + name + "(ivec2 px)\n{\n";
+    if (in.is_pass_input) {
+      const GPassInput &pi = prog_.pass_inputs[in.pass_input_index];
+      const std::string sampler =
+          "img_pass" + std::to_string(sampler_offset + in.pass_input_index);
+      const std::string sample = "bl_ts_sample_pixel_center(" + sampler +
+                                 ", vec2(px), ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
+                                 std::to_string(pi.halo) + ", " + std::to_string(pi.read) +
+                                 ", 0, " + std::to_string(pi.ext_x) + ", " +
+                                 std::to_string(pi.ext_y) + ")";
+      std::string decoded;
+      if (in.type == VType::Color) {
+        decoded = "(" + sample + ")";
+      }
+      else if (in.type == VType::Float) {
+        decoded = "(" + sample + ").x";
+      }
+      else {
+        decoded = "(" + sample + ").xyz";
+      }
+      body += "  return " + convert_expr(decoded, in.type, VType::Float) + ";\n";
+    }
+    else if (in.is_const) {
+      body += "  return " + convert_expr(const_expr(in), in.type, VType::Float) + ";\n";
+    }
+    else {
+      body += "  return 0.0;\n";
+    }
+    body += "}\n\n";
+    return body;
+  }
+
+  /** Flood Fill (REG01) stage 0: foreground pixels get `linear index + 1`, background 0. */
+  std::string generate_flood_fill_init()
+  {
+    const CNode &cn = prog_.nodes[0];
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    const CInput mask_in = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
+    const CInput thr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
+    out += emit_flood_fill_scalar_helper(mask_in, "ff_mask_at");
+    out += emit_flood_fill_scalar_helper(thr_in, "ff_threshold_at");
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  float thr = ff_threshold_at(gid);\n";
+    out += "  float label = 0.0;\n";
+    out += "  if (ff_mask_at(gid) > thr) { label = float(gid.y * dims.x + gid.x + 1); }\n";
+    out += "  imageStore(img_output0, gid, vec4(label, 0.0, 0.0, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  /** Flood Fill (REG01) stage A: local min-label propagation over the chosen connectivity. */
+  std::string generate_flood_fill_hook()
+  {
+    const CNode &cn = prog_.nodes[0];
+    const int eight = (cn.node->custom1 & 0x1) ? 1 : 0;
+    const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    static const int kOffsets4[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+    static const int kOffsets8[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    std::string out;
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  int W = dims.x;\n";
+    out += "  int H = dims.y;\n";
+    out += "  float own = texelFetch(img_pass0, gid, 0).x;\n";
+    out += "  float m = own;\n";
+    out += "  if (own > 0.0) {\n";
+    int off_idx = 0;
+    auto emit_offset = [&](const int dx, const int dy) {
+      const std::string sfx = std::to_string(off_idx++);
+      out += "    {\n";
+      out += "      int nx" + sfx + " = gid.x + (" + std::to_string(dx) + ");\n";
+      out += "      int ny" + sfx + " = gid.y + (" + std::to_string(dy) + ");\n";
+      if (tileable) {
+        out += "      if (nx" + sfx + " < 0) { nx" + sfx + " += W; } else if (nx" + sfx +
+               " >= W) { nx" + sfx + " -= W; }\n";
+        out += "      if (ny" + sfx + " < 0) { ny" + sfx + " += H; } else if (ny" + sfx +
+               " >= H) { ny" + sfx + " -= H; }\n";
+      }
+      out += "      if (nx" + sfx + " >= 0 && nx" + sfx + " < W && ny" + sfx + " >= 0 && ny" + sfx +
+             " < H) {\n";
+      out += "        float v" + sfx + " = texelFetch(img_pass0, ivec2(nx" + sfx + ", ny" + sfx +
+             "), 0).x;\n";
+      out += "        if (v" + sfx + " > 0.0 && v" + sfx + " < m) { m = v" + sfx + "; }\n";
+      out += "      }\n";
+      out += "    }\n";
+    };
+    for (int i = 0; i < 4; i++) {
+      emit_offset(kOffsets4[i][0], kOffsets4[i][1]);
+    }
+    if (eight) {
+      for (int i = 0; i < 4; i++) {
+        emit_offset(kOffsets8[i][0], kOffsets8[i][1]);
+      }
+    }
+    out += "  }\n";
+    out += "  imageStore(img_output0, gid, vec4(m, 0.0, 0.0, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  /** Flood Fill (REG01) stage B: pointer jumping `L'[v] = L[M[v]]` and a per-pixel
+   * "changed" flag written into img_output1 for the convergence check. */
+  std::string generate_flood_fill_jump()
+  {
+    std::string out;
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  int W = dims.x;\n";
+    out += "  int H = dims.y;\n";
+    out += "  float old_l = texelFetch(img_pass1, gid, 0).x;\n";
+    out += "  float new_l = old_l;\n";
+    out += "  if (old_l > 0.0) {\n";
+    out += "    float m = texelFetch(img_pass0, gid, 0).x;\n";
+    out += "    if (m > 0.0) {\n";
+    out += "      int id = int(m + 0.5) - 1;\n";
+    out += "      if (id < 0) { id = 0; }\n";
+    out += "      int px = id % W;\n";
+    out += "      int py = id / W;\n";
+    out += "      if (py >= H) { py = H - 1; px = W - 1; }\n";
+    out += "      new_l = texelFetch(img_pass0, ivec2(px, py), 0).x;\n";
+    out += "    }\n";
+    out += "  }\n";
+    out += "  imageStore(img_output0, gid, vec4(new_l, 0.0, 0.0, 0.0));\n";
+    out += "  imageStore(img_output1, gid, vec4(new_l != old_l ? 1.0 : 0.0, 0.0, 0.0, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  /** Flood Fill (REG01) final stage: copy the converged label texture into every pass output
+   * (target channel conversion included). */
+  std::string generate_flood_fill_output(const std::vector<PassOutputSpec> &outputs)
+  {
+    std::string out;
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  float ff_label = texelFetch(img_pass0, gid, 0).x;\n";
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      std::string expr = "ff_label";
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          expr = convert_expr(expr, spec.source_type, spec.target_channel);
+        }
+        expr = convert_expr(expr, spec.target_channel, VType::Color);
+      }
+      else {
+        expr = convert_expr(expr, spec.source_type, VType::Color);
+      }
+      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  /** Flood Fill to Random Color (REG02): color helper for pass inputs / constants sampled at
+   * pixel `px`. */
+  std::string emit_flood_fill_color_helper(const CInput &in,
+                                           const std::string &name,
+                                           const int sampler_offset) const
+  {
+    std::string body = "vec4 " + name + "(ivec2 px)\n{\n";
+    if (in.is_pass_input) {
+      const GPassInput &pi = prog_.pass_inputs[in.pass_input_index];
+      const std::string sampler =
+          "img_pass" + std::to_string(sampler_offset + in.pass_input_index);
+      const std::string sample = "bl_ts_sample_pixel_center(" + sampler +
+                                 ", vec2(px), ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
+                                 std::to_string(pi.halo) + ", " + std::to_string(pi.read) +
+                                 ", 0, " + std::to_string(pi.ext_x) + ", " +
+                                 std::to_string(pi.ext_y) + ")";
+      body += "  return " + convert_expr(sample, in.type, VType::Color) + ";\n";
+    }
+    else if (in.is_const) {
+      body += "  return " + convert_expr(const_expr(in), in.type, VType::Color) + ";\n";
+    }
+    else {
+      body += "  return vec4(0.0, 0.0, 0.0, 1.0);\n";
+    }
+    body += "}\n\n";
+    return body;
+  }
+
+  /** Flood Fill to Random Color (REG02) final stage: map each converged label to a
+   * deterministic color (label+seed hash, identical arithmetic to the CPU helper) and keep the
+   * Background input for label 0. */
+  std::string generate_flood_fill_random_color_output(
+      const std::vector<PassOutputSpec> &outputs)
+  {
+    const CNode &cn = prog_.nodes[0];
+    const CInput seed_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
+    const CInput bg_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_flood_fill_scalar_helper(seed_in, "frc_seed_at", 1);
+    out += emit_flood_fill_color_helper(bg_in, "frc_background_at", 1);
+    out += "float frc_mod(float v)\n{\n  return v - 2048.0 * floor(v / 2048.0);\n}\n\n";
+    out += "float frc_mix(float v)\n{\n  return frc_mod(v * v + 3.0 * v + 7.0);\n}\n\n";
+    out += "float frc_channel(float lo, float hi, float hs, float offset, "
+           "float ca, float cb)\n{\n"
+           "  float h = frc_mod(lo * ca + offset);\n"
+           "  h = frc_mod(h + hi * cb);\n"
+           "  h = frc_mod(h + hs * 2137.0 + 17.0);\n"
+           "  h = frc_mod(h * 2053.0 + 101.0);\n"
+           "  h = frc_mod(h * 1031.0 + 389.0);\n"
+           "  h = frc_mod(h * 2069.0 + 733.0);\n"
+           "  return h / 2048.0;\n}\n\n";
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  float ff_label = texelFetch(img_pass0, gid, 0).x;\n";
+    out += "  vec4 ff_color = frc_background_at(gid);\n";
+    out += "  if (ff_label > 0.0) {\n";
+    out += "    float seed_raw = frc_seed_at(gid);\n";
+    out += "    float seed_i = ((seed_raw == seed_raw) && (abs(seed_raw) <= 1000000.0)) ? "
+           "floor(seed_raw) : 0.0;\n";
+    out += "    float lo = frc_mod(ff_label);\n";
+    out += "    float hi = frc_mod(floor(ff_label / 2048.0));\n";
+    out += "    float hs = frc_mod(seed_i);\n";
+    out += "    float cr = frc_channel(lo, hi, hs, 101.0, 1733.0, 4051.0);\n";
+    out += "    float cg = frc_channel(lo, hi, hs, 2029.0, 1734.0, 4053.0);\n";
+    out += "    float cb = frc_channel(lo, hi, hs, 3001.0, 1735.0, 4055.0);\n";
+    out += "    ff_color = vec4(cr, cg, cb, 1.0);\n";
+    out += "  }\n";
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      std::string expr = "ff_color";
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          expr = convert_expr(expr, spec.source_type, spec.target_channel);
+        }
+        expr = convert_expr(expr, spec.target_channel, VType::Color);
+      }
+      else {
+        expr = convert_expr(expr, spec.source_type, VType::Color);
+      }
+      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  /** Flood Fill to Gradient (REG03): shared arithmetic for the two extra compute stages. */
+  std::string emit_flood_fill_gradient_helpers()
+  {
+    std::string out;
+    out += "float ffg_mod(float v) { return v - 2048.0 * floor(v / 2048.0); }\n\n";
+    out += "float ffg_wrap_angle(float a)\n{\n"
+           "  if (!(a == a) || isinf(a)) { a = 0.0; }\n"
+           "  return a - 6.28318530717958647692 * floor(a / 6.28318530717958647692);\n}\n\n";
+    out += "float ffg_variation(float label, float seed)\n{\n"
+           "  float seed_i = ((seed == seed) && !isinf(seed) && abs(seed) <= 1000000.0) ? "
+           "floor(seed) : 0.0;\n"
+           "  if (seed_i == 0.0) { return 0.0; }\n"
+           "  float lo = ffg_mod(label);\n"
+           "  float hi = ffg_mod(floor(label / 2048.0));\n"
+           "  float hs = ffg_mod(seed_i);\n"
+           "  float h = ffg_mod(lo * 1733.0 + 101.0);\n"
+           "  h = ffg_mod(h + hi * 4051.0);\n"
+           "  h = ffg_mod(h + hs * 2137.0 + 17.0);\n"
+           "  h = ffg_mod(h * 2053.0 + 101.0);\n"
+           "  h = ffg_mod(h * 1031.0 + 389.0);\n"
+           "  h = ffg_mod(h * 2069.0 + 733.0);\n"
+           "  return ((h - 1024.0) / 1024.0) * 3.14159265358979323846;\n}\n\n";
+    out += "float ffg_effective_angle(float base, float label, float seed)\n{\n"
+           "  return ffg_wrap_angle(ffg_wrap_angle(base) + ffg_variation(label, seed));\n}\n\n";
+    out += "int ffg_local_delta(int index, int root, int extent, bool tileable)\n{\n"
+           "  int d = index - root;\n"
+           "  if (!tileable || extent <= 1) { return d; }\n"
+           "  if (d < 0) { d += extent; }\n"
+           "  if (2 * d > extent) { d -= extent; }\n"
+           "  return d;\n}\n\n";
+    out += "uint ffg_float_order(float v)\n{\n"
+           "  uint u = floatBitsToUint(v);\n"
+           "  return ((u & 0x80000000u) != 0u) ? ~u : (u ^ 0x80000000u);\n}\n\n";
+    out += "float ffg_order_float(uint k)\n{\n"
+           "  uint u = ((k & 0x80000000u) != 0u) ? (k ^ 0x80000000u) : ~k;\n"
+           "  return uintBitsToFloat(u);\n}\n\n";
+    return out;
+  }
+
+  /** Flood Fill to Gradient (REG03) stage 1: compute the local root-relative direction
+   * projection of every foreground pixel and reduce per-label min/max into the extents SSBO
+   * using monotonic float-to-uint ordering keys. */
+  std::string generate_flood_fill_gradient_extents()
+  {
+    const CNode &cn = prog_.nodes[0];
+    const bNode *node = cn.node;
+    const bool tileable = node != nullptr && (node->custom2 & TEX_TILE_ON) != 0;
+    const CInput angle_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
+    const CInput seed_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_flood_fill_scalar_helper(angle_in, "ffg_angle_at", 1);
+    out += emit_flood_fill_scalar_helper(seed_in, "ffg_seed_at", 1);
+    out += emit_flood_fill_gradient_helpers();
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  int W = dims.x;\n";
+    out += "  int H = dims.y;\n";
+    out += "  float label = texelFetch(img_pass0, gid, 0).x;\n";
+    out += "  if (!(label > 0.0)) { return; }\n";
+    out += "  int id = int(label + 0.5) - 1;\n";
+    out += "  if (id < 0 || id >= W * H) { return; }\n";
+    out += "  int rx = id % W;\n";
+    out += "  int ry = id / W;\n";
+    out += "  ivec2 root_px = ivec2(rx, ry);\n";
+    out += "  float theta = ffg_effective_angle(ffg_angle_at(root_px), label, "
+           "ffg_seed_at(root_px));\n";
+    out += "  int dx = ffg_local_delta(gid.x, rx, W, " + std::string(tileable ? "true" : "false") + ");\n";
+    out += "  int dy = ffg_local_delta(gid.y, ry, H, " + std::string(tileable ? "true" : "false") + ");\n";
+    out += "  float p = float(dx) * cos(theta) + float(dy) * sin(theta);\n";
+    out += "  uint key = ffg_float_order(p);\n";
+    out += "  atomicMin(ff_extents[2 * id], key);\n";
+    out += "  atomicMax(ff_extents[2 * id + 1], key);\n";
+    out += "}\n";
+    return out;
+  }
+
+  /** Flood Fill to Gradient (REG03) final stage: map converged labels to the normalized
+   * per-region gradient using the extents SSBO, local periodic coordinates, Angle, Invert and
+   * Seed variation (identical float arithmetic to the CPU helper). Background stays 0. */
+  std::string generate_flood_fill_gradient_output(const std::vector<PassOutputSpec> &outputs)
+  {
+    const CNode &cn = prog_.nodes[0];
+    const bNode *node = cn.node;
+    const bool tileable = node != nullptr && (node->custom2 & TEX_TILE_ON) != 0;
+    const bool invert = node != nullptr && (node->custom1 & 0x2) != 0;
+    const CInput angle_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
+    const CInput seed_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_flood_fill_scalar_helper(angle_in, "ffg_angle_at", 1);
+    out += emit_flood_fill_scalar_helper(seed_in, "ffg_seed_at", 1);
+    out += emit_flood_fill_gradient_helpers();
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  int W = dims.x;\n";
+    out += "  int H = dims.y;\n";
+    out += "  float label = texelFetch(img_pass0, gid, 0).x;\n";
+    out += "  float g = 0.0;\n";
+    out += "  if (label > 0.0) {\n";
+    out += "    int id = int(label + 0.5) - 1;\n";
+    out += "    if (id >= 0 && id < W * H) {\n";
+    out += "      int rx = id % W;\n";
+    out += "      int ry = id / W;\n";
+    out += "      ivec2 root_px = ivec2(rx, ry);\n";
+    out += "      float theta = ffg_effective_angle(ffg_angle_at(root_px), label, "
+           "ffg_seed_at(root_px));\n";
+    out += "      int dx = ffg_local_delta(gid.x, rx, W, " + std::string(tileable ? "true" : "false") + ");\n";
+    out += "      int dy = ffg_local_delta(gid.y, ry, H, " + std::string(tileable ? "true" : "false") + ");\n";
+    out += "      float p = float(dx) * cos(theta) + float(dy) * sin(theta);\n";
+    out += "      float p_min = ffg_order_float(ff_extents[2 * id]);\n";
+    out += "      float p_max = ffg_order_float(ff_extents[2 * id + 1]);\n";
+    out += "      g = 0.5;\n";
+    out += "      if (p_max > p_min) { g = clamp((p - p_min) / (p_max - p_min), 0.0, 1.0); }\n";
+    if (invert) {
+      out += "      g = 1.0 - g;\n";
+    }
+    out += "    }\n";
+    out += "  }\n";
+    out += "  float ff_gradient = g;\n";
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      std::string expr = "ff_gradient";
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          expr = convert_expr(expr, spec.source_type, spec.target_channel);
+        }
+        expr = convert_expr(expr, spec.target_channel, VType::Color);
+      }
+      else {
+        expr = convert_expr(expr, spec.source_type, VType::Color);
+      }
+      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+  std::string generate_material_body(const std::string &entry_name)
+  {
+    reset_periodic_usage();
+    std::string out;
+    out += generate_lut_decls();
+    out += generate_param_struct();
+    if (program_uses_shape()) {
+      out += texture_shape::glsl_library();
+    }
+    out += "\n/* --- Node functions --- */\n";
+    emit_forward_decls(out);
+    for (int i = 0; i < prog_.nodes.size(); i++) {
+      emit_node(i, out);
+    }
+    /* Entry function. */
+    std::string sig = "void " + entry_name + "(vec3 co";
+    for (int i = 0; i < prog_.param_sources.size(); i++) {
+      sig += ", " + std::string(glsl_type_name(prog_.param_sources[i].type)) + " p" +
+             std::to_string(i);
+    }
+    for (int i = 0; i < prog_.images.size(); i++) {
+      sig += ", sampler2D tex_img" + std::to_string(i);
+    }
+    const VType out_type = prog_.targets.is_empty() ? VType::Color : prog_.targets[0].channel_type;
+    sig += ", out " + std::string(glsl_type_name(out_type)) + " res)\n{\n";
+    out += sig;
+    out += "  " + struct_name() + " P;\n";
+    if (prog_.param_sources.is_empty()) {
+      out += "  P._unused = 0.0;\n";
+    }
+    else {
+      for (int i = 0; i < prog_.param_sources.size(); i++) {
+        out += "  P.p" + std::to_string(i) + " = p" + std::to_string(i) + ";\n";
+      }
+    }
+    if (!prog_.targets.is_empty()) {
+      const CTarget &tg = prog_.targets[0];
+      std::string decls;
+      std::string expr;
+      emit_target_expr(tg, "co", decls, expr);
+      out += decls;
+      out += "  res = " + expr + ";\n";
+    }
+    else {
+      out += "  res = " + convert_expr("0.0", VType::Float, out_type) + ";\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
+ private:
+  const ProgramBuilder &prog_;
+  std::string prefix_;
+  mutable int tmp_counter_ = 0;
+  mutable bool used_periodic_math_ = false;
+  mutable bool used_periodic_noise_ = false;
+  mutable bool used_periodic_voronoi_ = false;
+  mutable bool used_periodic_musgrave_ = false;
+  mutable bool used_periodic_marble_wood_ = false;
+  mutable bool used_periodic_magic_ = false;
+  mutable bool blur_helper_emitted_ = false;
+  mutable bool dilate_erode_helper_emitted_ = false;
+  mutable bool dirt_helper_emitted_ = false;
+
+  void reset_periodic_usage()
+  {
+    used_periodic_math_ = false;
+    used_periodic_noise_ = false;
+    used_periodic_voronoi_ = false;
+    used_periodic_musgrave_ = false;
+    used_periodic_marble_wood_ = false;
+    used_periodic_magic_ = false;
+    blur_helper_emitted_ = false;
+    dilate_erode_helper_emitted_ = false;
+    dirt_helper_emitted_ = false;
+  }
+
+  std::string fn_name(int node_idx, int out_idx) const
+  {
+    return prefix_ + (prefix_.empty() ? "" : "_") + "n" + std::to_string(node_idx) + "_o" +
+           std::to_string(out_idx);
+  }
+
+  std::string struct_name() const
+  {
+    return prefix_ + (prefix_.empty() ? "" : "_") + "Params";
+  }
+
+  std::string lut_prefix() const
+  {
+    return prefix_ + (prefix_.empty() ? "" : "_");
+  }
+
+  std::string sampler_param_name(int index) const
+  {
+    return "tex_img" + std::to_string(index);
+  }
+
+  std::string sampler_expr(int index) const
+  {
+    if (material_mode()) {
+      return sampler_param_name(index);
+    }
+    return "img_src" + std::to_string(index);
+  }
+
+  std::string call_suffix() const
+  {
+    if (!material_mode()) {
+      return "";
+    }
+    std::string s = ", P";
+    for (int i = 0; i < prog_.images.size(); i++) {
+      s += ", " + sampler_param_name(i);
+    }
+    return s;
+  }
+
+  std::string fn_signature_args() const
+  {
+    if (!material_mode()) {
+      return "vec3 co";
+    }
+    std::string s = "vec3 co, " + struct_name() + " P";
+    for (int i = 0; i < prog_.images.size(); i++) {
+      s += ", sampler2D " + sampler_param_name(i);
+    }
+    return s;
+  }
+
+  std::string generate_param_struct() const
+  {
+    std::string out = "struct " + struct_name() + " {\n";
+    if (prog_.param_sources.is_empty()) {
+      out += "  float _unused;\n";
+    }
+    else {
+      for (int i = 0; i < prog_.param_sources.size(); i++) {
+        out += "  " + std::string(glsl_type_name(prog_.param_sources[i].type)) + " p" +
+               std::to_string(i) + ";\n";
+      }
+    }
+    out += "};\n";
+    return out;
+  }
+
+  std::string generate_lut_decls() const
+  {
+    std::string out;
+    const std::string lp = lut_prefix();
+    for (int i = 0; i < prog_.nodes.size(); i++) {
+      const CNode &cn = prog_.nodes[i];
+      const bNode *node = cn.node;
+      if (node->type_legacy == TEX_NODE_VALTORGB && node->storage != nullptr) {
+        const ColorBand *coba = static_cast<const ColorBand *>(node->storage);
+        out += "vec4 " + lp + "ramp_" + std::to_string(i) + "(float f)\n{\n";
+        if (coba->tot <= 0) {
+          out += "  return vec4(0.0, 0.0, 0.0, 1.0);\n}\n";
+        }
+        else {
+          constexpr int N = 256;
+          std::string arr = "  const vec4 t[" + std::to_string(N + 1) + "] = vec4[" +
+                            std::to_string(N + 1) + "](";
+          for (int k = 0; k <= N; k++) {
+            float col[4] = {0, 0, 0, 0};
+            BKE_colorband_evaluate(coba, float(k) / float(N), col);
+            if (k) {
+              arr += ", ";
+            }
+            arr += "vec4(" + glsl_float(col[0]) + ", " + glsl_float(col[1]) + ", " +
+                   glsl_float(col[2]) + ", " + glsl_float(col[3]) + ")";
+          }
+          arr += ");\n";
+          out += arr;
+          out += "  if (f <= 0.0) { return t[0]; }\n";
+          out += "  if (f >= 1.0) { return t[" + std::to_string(N) + "]; }\n";
+          out += "  float x = f * " + glsl_float(float(N)) + ";\n";
+          out += "  int i = int(floor(x));\n";
+          out += "  if (i >= " + std::to_string(N) + ") { return t[" + std::to_string(N) + "]; }\n";
+          out += "  return mix(t[i], t[i + 1], x - float(i));\n}\n";
+        }
+      }
+      else if (ELEM(node->type_legacy, TEX_NODE_CURVE_RGB, TEX_NODE_CURVE_FLOAT,
+                    TEX_NODE_CURVE_VECTOR) && node->storage != nullptr) {
+        CurveMapping *mapping = static_cast<CurveMapping *>(node->storage);
+        BKE_curvemapping_init(mapping);
+        const int channels = node->type_legacy == TEX_NODE_CURVE_FLOAT ? 1 :
+                             node->type_legacy == TEX_NODE_CURVE_VECTOR ? 3 : 4;
+        for (int c = 0; c < channels; c++) {
+          const CurveMap &cm = mapping->cm[c];
+          const int N = CM_TABLE;
+          std::string fname = lp + "curve_" + std::to_string(i) + "_" + std::to_string(c);
+          out += "float " + fname + "(float v)\n{\n";
+          if (cm.table == nullptr) {
+            out += "  return v;\n}\n";
+            continue;
+          }
+          std::string arr = "  const float t[" + std::to_string(N + 1) + "] = float[" +
+                            std::to_string(N + 1) + "](";
+          for (int k = 0; k <= N; k++) {
+            if (k) {
+              arr += ", ";
+            }
+            arr += glsl_float(cm.table[k].y);
+          }
+          arr += ");\n";
+          out += arr;
+          out += "  float fi = (v - " + glsl_float(cm.mintable) + ") * " + glsl_float(cm.range) +
+                 ";\n";
+          if (channels != 4 && (mapping->flag & CUMA_EXTEND_EXTRAPOLATE)) {
+            /* Match the endpoint tangents used by curvemap_calc_extend. */
+            auto tangent = [&](const int end, const float *dir, const float vertical) {
+              const std::string slope = dir[0] == 0.0f ?
+                  glsl_float(vertical * dir[1]) :
+                  glsl_float(dir[1]) + " * (v - " + glsl_float(cm.table[end].x) +
+                      ") / " + glsl_float(dir[0]);
+              return "t[" + std::to_string(end) + "] + " + slope;
+            };
+            out += "  if (fi < 0.0) { return " + tangent(0, cm.ext_in, 10000.0f) + "; }\n";
+            out += "  if (fi > " + glsl_float(float(N)) + ") { return " +
+                   tangent(N, cm.ext_out, -10000.0f) + "; }\n";
+          }
+          out += "  if (fi <= 0.0) { return t[0]; }\n";
+          out += "  if (fi >= " + glsl_float(float(N)) + ") { return t[" + std::to_string(N) +
+                 "]; }\n";
+          out += "  int i = int(floor(fi));\n";
+          out += "  if (i >= " + std::to_string(N) + ") { return t[" + std::to_string(N) + "]; }\n";
+          out += "  return mix(t[i], t[i + 1], fi - float(i));\n}\n";
+        }
+      }
+      else if (node->type_legacy == TEX_NODE_CURVE_TIME && node->storage != nullptr) {
+        CurveMapping *mapping = static_cast<CurveMapping *>(node->storage);
+        BKE_curvemapping_init(mapping);
+        const CurveMap &cm = mapping->cm[0];
+        const int N = CM_TABLE;
+        std::string fname = lp + "curve_" + std::to_string(i) + "_0";
+        out += "float " + fname + "(float v)\n{\n";
+        if (cm.table == nullptr) {
+          out += "  return v;\n}\n";
+          continue;
+        }
+        std::string arr = "  const float t[" + std::to_string(N + 1) + "] = float[" +
+                          std::to_string(N + 1) + "](";
+        for (int k = 0; k <= N; k++) {
+          if (k) {
+            arr += ", ";
+          }
+          arr += glsl_float(cm.table[k].y);
+        }
+        arr += ");\n";
+        out += arr;
+        out += "  float fi = (v - " + glsl_float(cm.mintable) + ") * " + glsl_float(cm.range) +
+               ";\n";
+        out += "  if (fi <= 0.0) { return t[0]; }\n";
+        out += "  if (fi >= " + glsl_float(float(N)) + ") { return t[" + std::to_string(N) +
+               "]; }\n";
+        out += "  int i = int(floor(fi));\n";
+        out += "  if (i >= " + std::to_string(N) + ") { return t[" + std::to_string(N) + "]; }\n";
+        out += "  return mix(t[i], t[i + 1], fi - float(i));\n}\n";
+      }
+    }
+    return out;
+  }
+
+  void emit_forward_decls(std::string &out) const
+  {
+    for (int i = 0; i < prog_.nodes.size(); i++) {
+      const CNode &cn = prog_.nodes[i];
+      for (int o = 0; o < cn.outputs.size(); o++) {
+        out += std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(i, o) + "(" +
+               fn_signature_args() + ");\n";
+      }
+    }
+    out += "\n";
+  }
+
+  static std::string convert_expr(const std::string &e, VType from, VType to)
+  {
+    if (from == to) {
+      return e;
+    }
+    if (from == VType::Float && to == VType::Vector) {
+      return "vec3(" + e + ")";
+    }
+    if (from == VType::Float && to == VType::Color) {
+      return "vec4(" + e + ", " + e + ", " + e + ", 1.0)";
+    }
+    if (from == VType::Vector && to == VType::Float) {
+      return "(" + e + ").x";
+    }
+    if (from == VType::Color && to == VType::Float) {
+      return "(" + e + ").x";
+    }
+    if (from == VType::Color && to == VType::Vector) {
+      return "(" + e + ").xyz";
+    }
+    if (from == VType::Vector && to == VType::Color) {
+      return "vec4((" + e + ").x * 0.5 + 0.5, (" + e + ").y * 0.5 + 0.5, (" + e + ").z * 0.5 + "
+             "0.5, 1.0)";
+    }
+    return e;
+  }
+
+  std::string const_expr(const CInput &in) const
+  {
+    if (material_mode()) {
+      const int b = in.slot;
+      if (in.type == VType::Float) {
+        return glsl_float(prog_.params[b]);
+      }
+      if (in.type == VType::Vector) {
+        return "vec3(" + glsl_float(prog_.params[b]) + ", " + glsl_float(prog_.params[b + 1]) +
+               ", " + glsl_float(prog_.params[b + 2]) + ")";
+      }
+      return "vec4(" + glsl_float(prog_.params[b]) + ", " + glsl_float(prog_.params[b + 1]) +
+             ", " + glsl_float(prog_.params[b + 2]) + ", " + glsl_float(prog_.params[b + 3]) +
+             ")";
+    }
+    const int b = TEX_GPU_PARAM_BASE + in.slot;
+    const std::string bs = std::to_string(b);
+    if (in.type == VType::Float) {
+      return "params[" + bs + "]";
+    }
+    if (in.type == VType::Vector) {
+      return "vec3(params[" + bs + "], params[" + std::to_string(b + 1) + "], params[" +
+             std::to_string(b + 2) + "])";
+    }
+    return "vec4(params[" + bs + "], params[" + std::to_string(b + 1) + "], params[" +
+           std::to_string(b + 2) + "], params[" + std::to_string(b + 3) + "])";
+  }
+
+  /* Declare a variable holding the input value converted to \a desired, evaluated at \a co. */
+  std::string read_input(const CInput &in,
+                         VType desired,
+                         const std::string &co,
+                         const std::string &name,
+                         std::string &decls) const
+  {
+    const std::string var = "tval_" + name;
+    if (in.is_pass_input) {
+      const GPassInput &pi = prog_.pass_inputs[in.pass_input_index];
+      const std::string sampler = "img_pass" + std::to_string(in.pass_input_index);
+      const std::string sample =
+          "bl_ts_sample_coordinate(" + sampler + ", " + co + ".xy, " +
+          "vec2(params[8], params[10]), vec2(params[9], params[11]), " +
+          "ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " + std::to_string(pi.halo) +
+          ", " + std::to_string(pi.read) + ", " + std::to_string(pi.interpolation) + ", " +
+          std::to_string(pi.ext_x) + ", " + std::to_string(pi.ext_y) + ")";
+      std::string decoded;
+      if (in.type == VType::Color) {
+        decoded = "(" + sample + ")";
+      }
+      else if (in.type == VType::Float) {
+        decoded = "(" + sample + ").x";
+      }
+      else {
+        decoded = "((" + sample + ").xyz - vec3(0.5)) * 2.0";
+      }
+      const std::string converted = (in.type == desired) ? decoded :
+                                                             convert_expr(decoded, in.type, desired);
+      decls += "  " + std::string(glsl_type_name(desired)) + " " + var + " = " + converted +
+               ";\n";
+      return var;
+    }
+    if (in.is_const) {
+      const std::string expr = convert_expr(const_expr(in), in.type, desired);
+      decls += "  " + std::string(glsl_type_name(desired)) + " " + var + " = " + expr + ";\n";
+      return var;
+    }
+    if (in.is_param) {
+      const std::string raw = "P.p" + std::to_string(in.param_index);
+      const std::string expr = convert_expr(raw, in.type, desired);
+      decls += "  " + std::string(glsl_type_name(desired)) + " " + var + " = " + expr + ";\n";
+      return var;
+    }
+    const std::string call = fn_name(in.src_node, in.src_out) + "(" + co + call_suffix() + ")";
+    if (in.type == desired) {
+      decls += "  " + std::string(glsl_type_name(desired)) + " " + var + " = " + call + ";\n";
+      return var;
+    }
+    const std::string raw = "traw_" + name + "_" + std::to_string(tmp_counter_++);
+    decls += "  " + std::string(glsl_type_name(in.type)) + " " + raw + " = " + call + ";\n";
+    decls += "  " + std::string(glsl_type_name(desired)) + " " + var + " = " +
+             convert_expr(raw, in.type, desired) + ";\n";
+    return var;
+  }
+
+  void emit_inputs(const CNode &cn,
+                   const std::string &co,
+                   std::string &decls,
+                   std::vector<std::string> &vars,
+                   const int skip_index = -1) const
+  {
+    int k = 0;
+    for (const bNodeSocket &sock : cn.node->inputs) {
+      if (k == skip_index ||
+          (ELEM(cn.node->type_legacy, TEX_NODE_MAP_RANGE, TEX_NODE_MAPPING, TEX_NODE_TRANSLATE,
+                TEX_NODE_VECTOR_ROTATE, TEX_NODE_DILATE_ERODE, TEX_NODE_SCATTER) &&
+           (sock.flag & SOCK_UNAVAIL)))
+      {
+        vars.push_back(std::string());
+      }
+      else {
+        VType t;
+        if (!vtype_from_socket(sock.type, t)) {
+          t = VType::Float;
+        }
+        vars.push_back(read_input(cn.inputs[k], t, co, "i" + std::to_string(k), decls));
+      }
+      k++;
+    }
+  }
+
+  void emit_target_expr(const CTarget &tg,
+                        const std::string &co,
+                        std::string &decls,
+                        std::string &expr) const
+  {
+    const std::string name = "t";
+    /* Read raw value of the source type, then apply output-channel semantics. */
+    expr = read_input(tg.color, tg.color.type, co, name + "_c", decls);
+    if (tg.color.type != tg.channel_type) {
+      std::string converted;
+      if (tg.color.type == VType::Color && tg.channel_type == VType::Float) {
+        converted = "dot((" + expr + ").rgb, vec3(1.0 / 3.0))";
+      }
+      else {
+        converted = convert_expr(expr, tg.color.type, tg.channel_type);
+      }
+      const std::string var = "tconv_" + name + "_" + std::to_string(tmp_counter_++);
+      decls += "  " + std::string(glsl_type_name(tg.channel_type)) + " " + var + " = " +
+               converted + ";\n";
+      expr = var;
+    }
+  }
+
+  static std::string json_str(const std::string &s)
+  {
+    return s;
+  }
+
+  std::string proc_common_int(const bNode *node,
+                              const std::string &tin_expr,
+                              const std::string &vars0,
+                              const std::string &vars1) const
+  {
+    const Tex *tex = static_cast<const Tex *>(node->storage);
+    const bool no_clamp = (tex->flag & TEX_NO_CLAMP) != 0;
+    std::string body;
+    body += "  float tin = " + tin_expr + ";\n";
+    body += "  tin = bl_bricont(tin, " + glsl_float(tex->contrast) + ", " + glsl_float(tex->bright) +
+            ", " + glsl_bool(no_clamp) + ");\n";
+    body += "  return bl_ramp_blend(0, " + vars0 + ", tin, " + vars1 + ");\n";
+    return body;
+  }
+
+  std::string proc_common_rgb(const bNode *node,
+                              const std::string &rgb_expr,
+                              const bool apply_fac = true) const
+  {
+    const Tex *tex = static_cast<const Tex *>(node->storage);
+    const bool no_clamp = (tex->flag & TEX_NO_CLAMP) != 0;
+    std::string body;
+    body += "  vec3 rgb = " + rgb_expr + ";\n";
+    if (apply_fac) {
+      body += "  rgb = bl_bricont_rgb(rgb, vec3(" + glsl_float(tex->rfac) + ", " +
+              glsl_float(tex->gfac) + ", " + glsl_float(tex->bfac) + "), " +
+              glsl_float(tex->contrast) + ", " + glsl_float(tex->bright) + ", " +
+              glsl_float(tex->saturation) + ", " + glsl_bool(no_clamp) + ");\n";
+    }
+    body += "  return vec4(rgb, 1.0);\n";
+    return body;
+  }
+
+  void emit_gpu_test_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.size() == 0) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+    std::string body;
+    if (cn.inputs.is_empty() || !cn.inputs[0].is_pass_input) {
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "vec4(0.0)" :
+                                     read_input(cn.inputs[0], VType::Color, "co", "test", decls);
+      body += decls;
+      body += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+    }
+    else {
+      const CInput &cin = cn.inputs[0];
+      const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+      const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+      body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+      body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+              "vec2(params[9], params[11]), dims);\n";
+      body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+      body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+      body += "  vec4 sum = vec4(0.0);\n";
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          body += "  sum += bl_ts_sample_pixel_center(" + sampler + ", vec2(center + ivec2(" +
+                  std::to_string(dx) + ", " + std::to_string(dy) + ")), nominal, " +
+                  std::to_string(pi.halo) + ", " + std::to_string(pi.read) +
+                  ", 0, " + std::to_string(pi.ext_x) + ", " +
+                  std::to_string(pi.ext_y) + ");\n";
+        }
+      }
+      body += "  vec4 avg = sum / 9.0;\n";
+      body += "  return " + convert_expr("avg", VType::Color, cn.outputs[0]) + ";\n";
+    }
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  /* GLSL port of `math::filter_kernel_value` (BLI_math_filter.hh), the kernel set shared with
+   * the compositor Blur. Type ids follow `eTex_BlurFilter`: 0 Box, 1 Tent, 2 Quad, 3 Cubic,
+   * 4 Catrom, 5 Gauss, 6 Mitch. Emitted once per generated shader. */
+  static const char *blur_weight_glsl()
+  {
+    return R"GLSL(
+float bl_ts_blur_quad(float x)
+{
+  x = abs(x);
+  if (x < 0.5) { return 0.75 - (x * x); }
+  if (x < 1.5) { return 0.5 * (x - 1.5) * (x - 1.5); }
+  return 0.0;
+}
+float bl_ts_blur_cubic(float x)
+{
+  x = abs(x);
+  float x2 = x * x;
+  if (x < 1.0) { return 0.5 * x * x2 - x2 + 2.0 / 3.0; }
+  if (x < 2.0) { float y = 2.0 - x; return y * y * y / 6.0; }
+  return 0.0;
+}
+float bl_ts_blur_catrom(float x)
+{
+  x = abs(x);
+  float x2 = x * x;
+  if (x < 1.0) { return 1.5 * x2 * x - 2.5 * x2 + 1.0; }
+  if (x < 2.0) { return -0.5 * x2 * x + 2.5 * x2 - 4.0 * x + 2.0; }
+  return 0.0;
+}
+float bl_ts_blur_mitch(float x)
+{
+  x = abs(x);
+  float b = 1.0 / 3.0;
+  float c = 1.0 / 3.0;
+  float p0 = (6.0 - 2.0 * b) / 6.0;
+  float p2 = (-18.0 + 12.0 * b + 6.0 * c) / 6.0;
+  float p3 = (12.0 - 9.0 * b - 6.0 * c) / 6.0;
+  float q0 = (8.0 * b + 24.0 * c) / 6.0;
+  float q1 = (-12.0 * b - 48.0 * c) / 6.0;
+  float q2 = (6.0 * b + 30.0 * c) / 6.0;
+  float q3 = (-b - 6.0 * c) / 6.0;
+  if (x < 1.0) { return p0 + x * x * (p2 + x * p3); }
+  if (x < 2.0) { return q0 + x * (q1 + x * (q2 + x * q3)); }
+  return 0.0;
+}
+float bl_ts_blur_weight(int type, float x)
+{
+  const float scale = 1.6;
+  x = abs(x);
+  if (type == 0) { return x > 1.0 ? 0.0 : 1.0; }
+  if (type == 1) { return x > 1.0 ? 0.0 : 1.0 - x; }
+  if (type == 2) { return bl_ts_blur_quad(x * scale); }
+  if (type == 3) { return bl_ts_blur_cubic(x * scale); }
+  if (type == 4) { return bl_ts_blur_catrom(x * scale); }
+  if (type == 6) { return bl_ts_blur_mitch(x * scale); }
+  const float two_scale2 = 2.0 * scale * scale;
+  float xg = x * 3.0 * scale;
+  return 1.0 / sqrt(3.14159265358979323846 * two_scale2) * exp(-xg * xg / two_scale2);
+}
+)GLSL";
+  }
+
+  /* Blur filter (COM01): Global pass node. Every output pixel convolves its neighborhood of the
+   * materialized input image with the symmetric kernel of `node_texture_blur_math.hh`. The tap
+   * window is `ceil(radius)` pixels per side, clamped to `kMaxRadiusPixels`. */
+  void emit_blur_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    /* Material code generation evaluates per shading point without a pixel grid, and an
+     * unlinked input has no materialized image: keep the input value so the result stays
+     * defined. The material limitation is documented in COM01_IMPLEMENTATION.md. */
+    if (material_mode() || cn.inputs.size() < 3 || !cn.inputs[0].is_pass_input) {
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "vec4(0.5, 0.5, 0.5, 1.0)" :
+                                     read_input(cn.inputs[0], VType::Color, "co", "blur_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    if (!blur_helper_emitted_) {
+      out += blur_weight_glsl();
+      blur_helper_emitted_ = true;
+    }
+
+    const CInput &cin = cn.inputs[0];
+    const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+    /* Enum values of GPU04: Interpolation Nearest = 0, Extension Clip = 0, Extend = 1,
+     * Repeat = 2. A Tileable tree wraps with Repeat; any other case clamps to the image border
+     * instead of zero-padding, like the compositor Blur with Extend Bounds disabled. */
+    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const int filter = texture_blur::filter_is_valid(cn.node->custom1) ?
+                           cn.node->custom1 :
+                           int(texture_blur::BlurFilter::Gauss);
+    const std::string filter_s = std::to_string(filter);
+    const std::string max_radius = glsl_float(float(texture_blur::kMaxRadiusPixels));
+    const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+
+    std::string decls;
+    const std::string radius_x = read_input(cn.inputs[1], VType::Float, "co", "blur_rx", decls);
+    const std::string radius_y = read_input(cn.inputs[2], VType::Float, "co", "blur_ry", decls);
+
+    auto sample = [&](const std::string &offset) {
+      return "bl_ts_sample_pixel_center(" + sampler + ", vec2(center + " + offset +
+             "), nominal, " + std::to_string(pi.halo) + ", " + std::to_string(int(pi.read)) +
+             ", 0, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ")";
+    };
+
+    std::string body;
+    body += decls;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float rx = clamp(" + radius_x + ", 0.0, " + max_radius + ");\n";
+    body += "  float ry = clamp(" + radius_y + ", 0.0, " + max_radius + ");\n";
+    body += "  int irx = (rx > 0.0) ? int(ceil(rx)) : 0;\n";
+    body += "  int iry = (ry > 0.0) ? int(ceil(ry)) : 0;\n";
+    body += "  vec4 acc = vec4(0.0);\n  float total = 0.0;\n";
+    body += "  float w0 = bl_ts_blur_weight(" + filter_s + ", 0.0);\n";
+    body += "  acc += w0 * " + sample("ivec2(0, 0)") + ";\n";
+    body += "  total += w0;\n";
+    body += "  for (int x = 1; x <= irx; x++) {\n";
+    body += "    float w = bl_ts_blur_weight(" + filter_s + ", float(x) / rx);\n";
+    body += "    total += 2.0 * w;\n";
+    body += "    acc += w * (" + sample("ivec2(x, 0)") + " + " + sample("ivec2(-x, 0)") + ");\n";
+    body += "  }\n";
+    body += "  for (int y = 1; y <= iry; y++) {\n";
+    body += "    float w = bl_ts_blur_weight(" + filter_s + ", float(y) / ry);\n";
+    body += "    total += 2.0 * w;\n";
+    body += "    acc += w * (" + sample("ivec2(0, y)") + " + " + sample("ivec2(0, -y)") + ");\n";
+    body += "  }\n";
+    body += "  for (int y = 1; y <= iry; y++) {\n";
+    body += "    for (int x = 1; x <= irx; x++) {\n";
+    /* Box uses the separable square window (Chebyshev distance); every other kernel is
+     * evaluated on the isotropic normalized distance. */
+    body += std::string("      float w = bl_ts_blur_weight(") + filter_s + ", " +
+            (filter == int(texture_blur::BlurFilter::Box) ?
+                 "max(float(x) / rx, float(y) / ry)" :
+                 "length(vec2(float(x) / rx, float(y) / ry))") +
+            ");\n";
+    body += "      total += 4.0 * w;\n";
+    body += "      acc += w * (" + sample("ivec2(x, y)") + " + " + sample("ivec2(-x, y)") +
+            " + " + sample("ivec2(x, -y)") + " + " + sample("ivec2(-x, -y)") + ");\n";
+    body += "    }\n";
+    body += "  }\n";
+    body += "  vec4 result = (total > 0.0) ? acc / total : " + sample("ivec2(0, 0)") + ";\n";
+    body += "  return " + convert_expr("result", VType::Color, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  /* Dirt (AGE02): Global pass node. Mirrors `node_texture_dirt_math.hh` in GLSL: the Height
+   * input is materialized whole and tapped at pixel centers with the GPU04 border rules, the
+   * AO disc covers all integer offsets with dx^2 + dy^2 <= 16, the cavity uses the COM04
+   * 3x3 Soften kernel, and the noise is a toroidal value-noise lattice. Mask, Amount,
+   * Contrast and Scale are read per pixel. In material mode the Height passes through as a
+   * diagnostic fallback (no pixel grid). */
+  std::string dirt_helper_glsl() const
+  {
+    return R"GLSL(
+uint bl_ts_dirt_hash(int ix, int iy, int cells)
+{
+  uint h = uint(ix) * 374761393u + uint(iy) * 668265263u + uint(cells) * 1274126177u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h = h ^ (h >> 16u);
+  return h;
+}
+
+float bl_ts_dirt_value(int ix, int iy, int cells)
+{
+  return float(bl_ts_dirt_hash(ix, iy, cells) & 0xFFFFFFu) * (1.0 / 16777216.0);
+}
+
+float bl_ts_dirt_finite(float v)
+{
+  return (abs(v) < 1.0e38) ? v : 0.0;
+}
+
+float bl_ts_dirt_noise(vec2 grid, vec2 dims, int cells)
+{
+  if (cells <= 0) {
+    return 0.0;
+  }
+  float u = (grid.x + 0.5) * float(cells) / dims.x;
+  float v = (grid.y + 0.5) * float(cells) / dims.y;
+  float fu = floor(u);
+  float fv = floor(v);
+  int ix0 = int(fu) % cells;
+  int iy0 = int(fv) % cells;
+  ix0 = (ix0 < 0) ? ix0 + cells : ix0;
+  iy0 = (iy0 < 0) ? iy0 + cells : iy0;
+  int ix1 = (ix0 + 1) % cells;
+  int iy1 = (iy0 + 1) % cells;
+  float tx = u - fu;
+  float ty = v - fv;
+  tx = tx * tx * (3.0 - 2.0 * tx);
+  ty = ty * ty * (3.0 - 2.0 * ty);
+  float n00 = bl_ts_dirt_value(ix0, iy0, cells);
+  float n10 = bl_ts_dirt_value(ix1, iy0, cells);
+  float n01 = bl_ts_dirt_value(ix0, iy1, cells);
+  float n11 = bl_ts_dirt_value(ix1, iy1, cells);
+  return mix(mix(n00, n10, tx), mix(n01, n11, tx), ty);
+}
+)GLSL";
+  }
+
+  void emit_dirt_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.size() < 1) {
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.0" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "dirt_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    if (!dirt_helper_emitted_) {
+      out += dirt_helper_glsl();
+      dirt_helper_emitted_ = true;
+    }
+
+    std::string decls;
+    const std::string amount = (cn.inputs.size() > 2) ?
+                                   read_input(cn.inputs[2], VType::Float, "co", "dirt_amt", decls) :
+                                   glsl_float(texture_dirt::kDefaultAmount);
+    const std::string contrast =
+        (cn.inputs.size() > 3) ?
+            read_input(cn.inputs[3], VType::Float, "co", "dirt_con", decls) :
+            glsl_float(texture_dirt::kDefaultContrast);
+    const std::string scale = (cn.inputs.size() > 4) ?
+                                  read_input(cn.inputs[4], VType::Float, "co", "dirt_scl", decls) :
+                                  glsl_float(texture_dirt::kDefaultScale);
+    const std::string mask = (cn.inputs.size() > 1) ?
+                                 read_input(cn.inputs[1], VType::Float, "co", "dirt_msk", decls) :
+                                 "1.0";
+
+    std::string body;
+    body += decls;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+
+    if (cn.inputs[0].is_pass_input) {
+      const CInput &cin = cn.inputs[0];
+      const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+      const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+      const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+      const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+      auto sample = [&](const std::string &offset) {
+        return "vec4 bl_ts_sample_pixel_center(" + sampler + ", vec2(center + " + offset +
+               "), nominal, " + std::to_string(pi.halo) + ", " + std::to_string(int(pi.read)) +
+               ", 0, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ")";
+      };
+      body += "  #define BL_TS_DIRT_SAMPLE(dx, dy) (bl_ts_sample_pixel_center(" + sampler +
+              ", vec2(center + ivec2(dx, dy)), nominal, " + std::to_string(pi.halo) + ", " +
+              std::to_string(int(pi.read)) + ", 0, " + std::to_string(ext_x) + ", " +
+              std::to_string(ext_y) + ").x)\n";
+      if (cn.node->type_legacy == TEX_NODE_EDGE_WEAR) {
+        body += "  int r = int(floor(clamp(" + contrast + ", 1.0, 64.0) + 0.5));\n";
+        body += R"GLSL(
+  float avg_h = (BL_TS_DIRT_SAMPLE(r, 0) + BL_TS_DIRT_SAMPLE(-r, 0) +
+                 BL_TS_DIRT_SAMPLE(0, r) + BL_TS_DIRT_SAMPLE(0, -r)) * 0.25;
+  float curvature = BL_TS_DIRT_SAMPLE(0, 0) - avg_h;
+  #undef BL_TS_DIRT_SAMPLE
+)GLSL";
+        body += "  float wear = clamp(curvature * clamp(" + amount + ", 0.0, 1000.0), 0.0, 1.0);\n";
+        body += "  wear *= 1.0 - clamp(" + scale + ", 0.0, 1.0) * bl_ts_dirt_noise(vec2(center), dims, 32);\n";
+        body += "  wear *= clamp(" + mask + ", 0.0, 1.0);\n";
+        out += begin(0) + body + "  return " + convert_expr("wear", VType::Float, cn.outputs[0]) + ";\n}\n\n";
+        return;
+      }
+      body += "  float dirt_hc = bl_ts_dirt_finite(BL_TS_DIRT_SAMPLE(0, 0));\n";
+      body += "  float dirt_occ = 0.0;\n";
+      body += "  for (int dy = -4; dy <= 4; dy++) {\n";
+      body += "    for (int dx = -4; dx <= 4; dx++) {\n";
+      body += "      if (dx * dx + dy * dy > 16 || (dx == 0 && dy == 0)) { continue; }\n";
+      body += "      float hn = bl_ts_dirt_finite(BL_TS_DIRT_SAMPLE(dx, dy));\n";
+      body += "      dirt_occ += clamp(hn - dirt_hc, 0.0, 1.0);\n";
+      body += "    }\n";
+      body += "  }\n";
+      body += "  float dirt_ao = clamp(dirt_occ * (1.0 / 49.0), 0.0, 1.0);\n";
+      body += "  float dirt_sm = 0.0;\n";
+      body += "  for (int dy = -1; dy <= 1; dy++) {\n";
+      body += "    for (int dx = -1; dx <= 1; dx++) {\n";
+      body += "      float w = float((dx == 0 ? 2 : 1) * (dy == 0 ? 2 : 1));\n";
+      body += "      dirt_sm += w * bl_ts_dirt_finite(BL_TS_DIRT_SAMPLE(dx, dy));\n";
+      body += "    }\n";
+      body += "  }\n";
+      body += "  dirt_sm *= (1.0 / 16.0);\n";
+      body += "  float dirt_cavity = clamp(dirt_sm - dirt_hc, 0.0, 1.0);\n";
+      body += "  #undef BL_TS_DIRT_SAMPLE\n";
+    }
+    else {
+      /* Unlinked Height: the height field is the constant input value, so both the AO disc
+       * and the cavity collapse to 0 (same as the CPU path on a flat grid). */
+      std::string hdecls;
+      const std::string hval = read_input(cn.inputs[0], VType::Float, "co", "dirt_h", hdecls);
+      body += hdecls;
+      body += "  float dirt_hc = bl_ts_dirt_finite(" + hval + ");\n";
+      body += "  float dirt_ao = 0.0;\n";
+      body += "  float dirt_cavity = 0.0;\n";
+    }
+
+    body += "  float dirt_scale = " + scale + ";\n";
+    body += "  int dirt_cells = (abs(dirt_scale) < 1.0e38) ? "
+            "clamp(int(floor(clamp(dirt_scale, -1000.0, 1000.0) + 0.5)), 0, " +
+            std::to_string(texture_dirt::kMaxNoiseCells) + ") : 0;\n";
+    body += "  float dirt_noise = bl_ts_dirt_noise(vec2(center), dims, dirt_cells);\n";
+    body += "  float dirt_occ_f = clamp(0.5 * dirt_ao + 0.5 * dirt_cavity, 0.0, 1.0);\n";
+    body += "  float dirt_raw = dirt_occ_f * (0.6 + 0.8 * dirt_noise);\n";
+    body += "  float dirt_con = " + contrast + ";\n";
+    body += "  dirt_con = (abs(dirt_con) < 1.0e38) ? clamp(dirt_con, 0.0, 100.0) : 1.0;\n";
+    body += "  float dirt_v = clamp((dirt_raw - 0.5) * dirt_con + 0.5, 0.0, 1.0);\n";
+    body += "  float dirt_amt = " + amount + ";\n";
+    body += "  dirt_amt = (abs(dirt_amt) < 1.0e38) ? clamp(dirt_amt, 0.0, 1000.0) : 0.0;\n";
+    body += "  float dirt_msk = " + mask + ";\n";
+    body += "  dirt_msk = (abs(dirt_msk) < 1.0e38) ? clamp(dirt_msk, 0.0, 1.0) : 0.0;\n";
+    body += "  float dirt_out = clamp(dirt_v * dirt_amt * dirt_msk, 0.0, 1.0);\n";
+    body += "  return " + convert_expr("dirt_out", VType::Float, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  /* Bilateral Blur filter (COM02): Global pass node. Every output pixel accumulates the
+   * neighborhood of the materialized Color input with the shared COM01 spatial kernel
+   * (`bl_ts_blur_weight`) times a Gaussian range weight `exp(-0.5 * (diff / sensitivity)^2)`.
+   * The guide is the optional Guide input image when linked; an unlinked Guide makes the node
+   * self-guided (guide = Color at each tap), the classic bilateral filter. The guide difference
+   * is the compositor metric: mean absolute RGB difference, alpha ignored. */
+  void emit_bilateral_blur_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    /* Material code generation or an unlinked Color: pass the input through (same safety branch
+     * as Blur; the material limitation is documented in COM02_IMPLEMENTATION.md). */
+    if (material_mode() || cn.inputs.size() < 4 || !cn.inputs[0].is_pass_input) {
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "vec4(0.5, 0.5, 0.5, 1.0)" :
+                                     read_input(cn.inputs[0], VType::Color, "co", "bb_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    if (!blur_helper_emitted_) {
+      out += blur_weight_glsl();
+      blur_helper_emitted_ = true;
+    }
+
+    const CInput &cin = cn.inputs[0];
+    const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const std::string sampler_color = "img_pass" + std::to_string(cin.pass_input_index);
+
+    const bool has_guide_image = cn.inputs[1].is_pass_input;
+    std::string sampler_guide;
+    int guide_ext_x = 1;
+    int guide_ext_y = 1;
+    int guide_halo = 0;
+    int guide_read = int(tex_gpu_graph::InputRead::Whole);
+    if (has_guide_image) {
+      const GPassInput &gpi = prog_.pass_inputs[cn.inputs[1].pass_input_index];
+      sampler_guide = "img_pass" + std::to_string(cn.inputs[1].pass_input_index);
+      guide_ext_x = (gpi.ext_x == 2) ? 2 : 1;
+      guide_ext_y = (gpi.ext_y == 2) ? 2 : 1;
+      guide_halo = gpi.halo;
+      guide_read = int(gpi.read);
+    }
+
+    const int filter = texture_blur::filter_is_valid(cn.node->custom1) ?
+                           cn.node->custom1 :
+                           int(texture_blur::BlurFilter::Gauss);
+    const std::string filter_s = std::to_string(filter);
+    const std::string max_radius = glsl_float(float(texture_blur::kMaxRadiusPixels));
+
+    std::string decls;
+    const std::string radius_expr = read_input(cn.inputs[2], VType::Float, "co", "bb_radius", decls);
+    const std::string sens_expr = read_input(
+        cn.inputs[3], VType::Float, "co", "bb_sens", decls);
+
+    auto sample_color = [&](const std::string &offset) {
+      return "bl_ts_sample_pixel_center(" + sampler_color + ", vec2(center + " + offset +
+             "), nominal, " + std::to_string(pi.halo) + ", " + std::to_string(int(pi.read)) +
+             ", 0, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ")";
+    };
+    auto sample_guide = [&](const std::string &offset) {
+      if (!has_guide_image) {
+        return sample_color(offset);
+      }
+      return "bl_ts_sample_pixel_center(" + sampler_guide + ", vec2(center + " + offset +
+             "), nominal, " + std::to_string(guide_halo) + ", " + std::to_string(guide_read) +
+             ", 0, " + std::to_string(guide_ext_x) + ", " + std::to_string(guide_ext_y) + ")";
+    };
+
+    std::string body;
+    body += decls;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float sens = max(" + sens_expr + ", 0.0);\n";
+    body += "  float radius = clamp(" + radius_expr + ", 0.0, " + max_radius + ");\n";
+    body += "  int n = (radius > 0.0) ? int(ceil(radius)) : 0;\n";
+    body += "  vec4 center_color = " + sample_color("ivec2(0, 0)") + ";\n";
+    /* Radius 0 or Sensitivity 0 are the identity, like COM01 radius 0 and the compositor
+     * Bilateral Blur with Threshold 0. */
+    body += "  if (n == 0 || !(sens > 0.0)) {\n";
+    body += "    return " + convert_expr("center_color", VType::Color, cn.outputs[0]) + ";\n";
+    body += "  }\n";
+    body += "  vec4 center_guide = " + sample_guide("ivec2(0, 0)") + ";\n";
+    body += "  vec4 acc = vec4(0.0);\n  float total = 0.0;\n";
+    body += "  for (int y = -n; y <= n; y++) {\n";
+    body += "    for (int x = -n; x <= n; x++) {\n";
+    body += "      vec4 c = " + sample_color("ivec2(x, y)") + ";\n";
+    body += "      vec4 g = " + sample_guide("ivec2(x, y)") + ";\n";
+    body += "      float diff = (abs(center_guide.x - g.x) + abs(center_guide.y - g.y) + "
+            "abs(center_guide.z - g.z)) / 3.0;\n";
+    body += "      float t = diff / sens;\n";
+    body += "      float rw = exp(-0.5 * t * t);\n";
+    body += "      float gx = (radius > 0.0) ? abs(float(x)) / radius : 0.0;\n";
+    body += "      float gy = (radius > 0.0) ? abs(float(y)) / radius : 0.0;\n";
+    body += std::string("      float sw = bl_ts_blur_weight(") + filter_s + ", " +
+            (filter == int(texture_blur::BlurFilter::Box) ? "max(gx, gy)" :
+                                                             "length(vec2(gx, gy))") +
+            ");\n";
+    body += "      float w = sw * rw;\n";
+    body += "      acc += w * c;\n";
+    body += "      total += w;\n";
+    body += "    }\n";
+    body += "  }\n";
+    body += "  vec4 result = (total > 0.0) ? acc / total : center_color;\n";
+    body += "  return " + convert_expr("result", VType::Color, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  static const char *dilate_erode_falloff_glsl()
+  {
+    return R"GLSL(
+float bl_ts_de_falloff(int type, float t)
+{
+  float x = 1.0 - clamp(t, 0.0, 1.0);
+  if (type == 0) { return 3.0 * x * x - 2.0 * x * x * x; }
+  if (type == 1) { return sqrt(max(0.0, 2.0 * x - x * x)); }
+  if (type == 2) { return sqrt(max(x, 0.0)); }
+  if (type == 3) { return x * x; }
+  if (type == 7) { return x * (2.0 - x); }
+  return x;
+}
+)GLSL";
+  }
+
+  /* Dilate/Erode morphological filter (COM03): Global pass node. Mirrors the CPU and numpy
+   * reference algorithms of `node_texture_dilate_erode_math.hh`. The method and the Feather
+   * falloff curve are RNA properties specialised at codegen time; Distance and Falloff Size are
+   * sockets read at runtime. Every tap reads the materialized Mask image through GPU04
+   * `bl_ts_sample_pixel_center`, with Repeat when the tree is Tileable and Extend otherwise. */
+  void emit_dilate_erode_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return "float " + fn_name(idx, o) + "(" + fn_signature_args() + ")\n{\n";
+    };
+    /* Material code generation or an unlinked Mask: pass the value through. The material
+     * limitation is documented in COM03_IMPLEMENTATION.md (same policy as COM01/COM02). */
+    if (material_mode() || cn.inputs.size() < 2 || !cn.inputs[0].is_pass_input) {
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.0" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "de_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    const CInput &cin = cn.inputs[0];
+    const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+    auto sample_at = [&](const std::string &dx, const std::string &dy) {
+      return "bl_ts_sample_pixel_center(" + sampler + ", vec2(center + ivec2(" + dx + ", " + dy +
+             ")), nominal, " + std::to_string(pi.halo) + ", " + std::to_string(int(pi.read)) +
+             ", 0, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ").x";
+    };
+
+    /* Method and Feather falloff curve are packed in `custom1` by the RNA properties and the
+     * CPU evaluator (see node_texture_dilate_erode_math.hh). */
+    const int method = texture_dilate_erode::unpack_method(cn.node->custom1);
+    const int falloff_type = texture_dilate_erode::unpack_falloff(cn.node->custom1);
+
+    std::string decls;
+    const std::string dist_expr = read_input(cn.inputs[1], VType::Float, "co", "de_dist", decls);
+    std::string falloff_expr;
+    if (method == int(texture_dilate_erode::Method::Threshold) && cn.inputs.size() >= 3) {
+      falloff_expr = read_input(cn.inputs[2], VType::Float, "co", "de_falloff", decls);
+    }
+
+    const std::string max_dist = glsl_float(float(texture_dilate_erode::kMaxDistancePixels));
+    const std::string max_falloff = glsl_float(float(texture_dilate_erode::kMaxFalloffPixels));
+    const std::string max_search =
+        glsl_float(float(texture_dilate_erode::kMaxThresholdSearchPixels));
+
+    std::string body;
+    body += decls;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float de_dist = clamp(" + dist_expr + ", -" + max_dist + ", " + max_dist + ");\n";
+    body += "  float de_center = " + sample_at("0", "0") + ";\n";
+
+    if (method == int(texture_dilate_erode::Method::Step)) {
+      body += "  int de_r = int(floor(abs(de_dist) + 0.5));\n";
+      body += "  if (de_r <= 0) { return " +
+              convert_expr("de_center", VType::Float, cn.outputs[0]) + "; }\n";
+      body += "  bool de_dilate = de_dist > 0.0;\n";
+      body += "  float de_value = de_center;\n";
+      body += "  for (int y = -de_r; y <= de_r; y++) {\n";
+      body += "    for (int x = -de_r; x <= de_r; x++) {\n";
+      body += "      float v = " + sample_at("x", "y") + ";\n";
+      body += "      de_value = de_dilate ? max(de_value, v) : min(de_value, v);\n";
+      body += "    }\n  }\n";
+      body += "  return " + convert_expr("de_value", VType::Float, cn.outputs[0]) + ";\n";
+    }
+    else if (method == int(texture_dilate_erode::Method::Distance)) {
+      body += "  int de_r = int(floor(abs(de_dist) + 0.5));\n";
+      body += "  if (de_r <= 0) { return " +
+              convert_expr("de_center", VType::Float, cn.outputs[0]) + "; }\n";
+      body += "  bool de_dilate = de_dist > 0.0;\n";
+      body += "  float de_value = de_center;\n";
+      body += "  int de_r2 = de_r * de_r;\n";
+      body += "  for (int y = -de_r; y <= de_r; y++) {\n";
+      body += "    for (int x = -de_r; x <= de_r; x++) {\n";
+      body += "      if (x * x + y * y > de_r2) { continue; }\n";
+      body += "      float v = " + sample_at("x", "y") + ";\n";
+      body += "      de_value = de_dilate ? max(de_value, v) : min(de_value, v);\n";
+      body += "    }\n  }\n";
+      body += "  return " + convert_expr("de_value", VType::Float, cn.outputs[0]) + ";\n";
+    }
+    else if (method == int(texture_dilate_erode::Method::Threshold)) {
+      body += "  if (de_dist == 0.0) { return " +
+              convert_expr("de_center", VType::Float, cn.outputs[0]) + "; }\n";
+      body += "  float de_falloff = max(clamp(" +
+              (falloff_expr.empty() ? std::string("0.0") : falloff_expr) + ", 0.0, " +
+              max_falloff + "), 1e-6);\n";
+      body += "  bool de_masked = de_center > 0.5;\n";
+      body += "  int de_sr = int(clamp(ceil(abs(de_dist) + de_falloff), 1.0, " + max_search +
+              "));\n";
+      body += "  int de_sr2 = de_sr * de_sr;\n";
+      body += "  float de_best = 1e30;\n";
+      body += "  for (int y = -de_sr; y <= de_sr; y++) {\n";
+      body += "    for (int x = -de_sr; x <= de_sr; x++) {\n";
+      body += "      int d2 = x * x + y * y;\n";
+      body += "      if (d2 == 0 || d2 > de_sr2) { continue; }\n";
+      body += "      float v = " + sample_at("x", "y") + ";\n";
+      body += "      if ((v > 0.5) != de_masked) { de_best = min(de_best, float(d2)); }\n";
+      body += "    }\n  }\n";
+      body += "  float de_signed = de_masked ? float(de_sr + 1) : -float(de_sr + 1);\n";
+      body += "  if (de_best < 1e29) { de_signed = (de_masked ? 1.0 : -1.0) * sqrt(de_best); }\n";
+      body += "  float de_value = clamp((de_signed + de_dist) / de_falloff, 0.0, 1.0);\n";
+      body += "  return " + convert_expr("de_value", VType::Float, cn.outputs[0]) + ";\n";
+    }
+    else {
+      /* Feather. */
+      if (!blur_helper_emitted_) {
+        out += blur_weight_glsl();
+        blur_helper_emitted_ = true;
+      }
+      if (!dilate_erode_helper_emitted_) {
+        out += dilate_erode_falloff_glsl();
+        dilate_erode_helper_emitted_ = true;
+      }
+      const int max_half = texture_dilate_erode::kMaxDistancePixels;
+      const std::string ft = std::to_string(falloff_type);
+      body += "  int de_r = int(floor(abs(de_dist) + 0.5));\n";
+      body += "  if (de_r <= 0) { return " +
+              convert_expr("de_center", VType::Float, cn.outputs[0]) + "; }\n";
+      body += "  bool de_dilate = de_dist > 0.0;\n";
+      body += "  float de_w[" + std::to_string(max_half + 1) + "];\n";
+      body += "  float de_f[" + std::to_string(max_half + 1) + "];\n";
+      body += "  float de_h[" + std::to_string(max_half * 2 + 1) + "];\n";
+      body += "  float de_w0 = bl_ts_blur_weight(5, 0.0);\n";
+      body += "  float de_sum = de_w0;\n";
+      body += "  for (int i = 1; i <= de_r; i++) {\n";
+      body += "    float w = bl_ts_blur_weight(5, float(i) / float(de_r));\n";
+      body += "    de_w[i] = w;\n";
+      body += "    de_sum += 2.0 * w;\n";
+      body += "  }\n";
+      body += "  de_w[0] = de_w0 / de_sum;\n";
+      body += "  for (int i = 1; i <= de_r; i++) { de_w[i] = de_w[i] / de_sum; }\n";
+      body += "  de_f[0] = 1.0;\n";
+      body += "  for (int i = 1; i <= de_r; i++) { de_f[i] = bl_ts_de_falloff(" + ft +
+              ", float(i) / float(de_r)); }\n";
+      body += "  for (int row = -de_r; row <= de_r; row++) {\n";
+      body += "    float t0 = " + sample_at("0", "row") + ";\n";
+      body += "    if (!de_dilate) { t0 = 1.0 - t0; }\n";
+      body += "    float acc = t0 * de_w[0];\n";
+      body += "    float lim = t0;\n";
+      body += "    float limf = 1.0;\n";
+      body += "    for (int i = 1; i <= de_r; i++) {\n";
+      body += "      float vp = " + sample_at("i", "row") + ";\n";
+      body += "      float vm = " + sample_at("-i", "row") + ";\n";
+      body += "      if (!de_dilate) { vp = 1.0 - vp; vm = 1.0 - vm; }\n";
+      body += "      float wi = de_w[i];\n";
+      body += "      float fi = de_f[i];\n";
+      body += "      acc += (vp + vm) * wi;\n";
+      body += "      float fdp = vp * fi;\n";
+      body += "      if (fdp > lim) { lim = fdp; limf = fi; }\n";
+      body += "      float fdm = vm * fi;\n";
+      body += "      if (fdm > lim) { lim = fdm; limf = fi; }\n";
+      body += "    }\n";
+      body += "    de_h[row + de_r] = mix(acc, lim, limf);\n";
+      body += "  }\n";
+      body += "  float de_h0 = de_h[de_r];\n";
+      body += "  float de_accv = de_h0 * de_w[0];\n";
+      body += "  float de_limv = de_h0;\n";
+      body += "  float de_limfv = 1.0;\n";
+      body += "  for (int j = 1; j <= de_r; j++) {\n";
+      body += "    float wj = de_w[j];\n";
+      body += "    float fj = de_f[j];\n";
+      body += "    float hp = de_h[j + de_r];\n";
+      body += "    float hm = de_h[-j + de_r];\n";
+      body += "    de_accv += (hp + hm) * wj;\n";
+      body += "    float fdp = hp * fj;\n";
+      body += "    if (fdp > de_limv) { de_limv = fdp; de_limfv = fj; }\n";
+      body += "    float fdm = hm * fj;\n";
+      body += "    if (fdm > de_limv) { de_limv = fdm; de_limfv = fj; }\n";
+      body += "  }\n";
+      body += "  float de_outf = mix(de_accv, de_limv, de_limfv);\n";
+      body += "  float de_value = de_dilate ? de_outf : (1.0 - de_outf);\n";
+      body += "  return " + convert_expr("de_value", VType::Float, cn.outputs[0]) + ";\n";
+    }
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  /* Filter (COM04): fixed 3x3 convolution filters of the compositor Filter node. The node is
+   * classified Neighborhood (radius 1). The filter type is an RNA property specialised at
+   * codegen time; Factor is read at runtime from its socket. Every tap reads the nominal
+   * rectangle of the materialized input through GPU04 `bl_ts_sample_pixel_center` with
+   * read = Whole (3) so the bounds are the nominal image, applying Repeat when the tree is
+   * Tileable and Extend (clamped border) otherwise, matching the compositor `texture_load`
+   * clamp. The planner-provided halo ring is present in the storage (pi.halo offsets storage
+   * indices) but is not sampled, because clamping at the nominal border is the documented
+   * non-periodic behavior and keeps chained filters identical to sequential compositor
+   * filters. */
+  void emit_filter_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+    const int type = texture_filter::filter_is_valid(cn.node->custom1) ?
+                         cn.node->custom1 :
+                         int(texture_filter::FilterType::Soften);
+    const bool edge = texture_filter::is_edge_filter(type);
+    float kernel[3][3];
+    texture_filter::filter_kernel(type, kernel);
+
+    if (material_mode() || cn.inputs.size() < 2 || !cn.inputs[0].is_pass_input) {
+      /* Material codegen or an unlinked Color input: there is no materialized neighbor image,
+       * so treat the input as a constant field. Convolving a constant equals multiplying by
+       * the kernel sum, which keeps Shadow and the edge filters exact at Factor 1. */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "vec4(0.5, 0.5, 0.5, 1.0)" :
+                                     read_input(cn.inputs[0], VType::Color, "co", "fi_in", decls);
+      const std::string fac_val = cn.inputs.size() < 2 ?
+                                      "1.0" :
+                                      read_input(cn.inputs[1], VType::Float, "co", "fi_fac", decls);
+      std::string body;
+      body += decls;
+      body += "  vec4 fi_center = " + in_val + ";\n";
+      body += "  float fi_fac = " + fac_val + ";\n";
+      body += "  fi_fac = (abs(fi_fac) <= 1.0e38) ? fi_fac : 0.0;\n";
+      if (edge) {
+        float sum_x = 0.0f;
+        float sum_y = 0.0f;
+        for (int j = 0; j < 3; j++) {
+          for (int i = 0; i < 3; i++) {
+            sum_x += kernel[j][i];
+            sum_y += kernel[i][j];
+          }
+        }
+        body += "  vec3 fi_cx = fi_center.rgb * " + glsl_float(sum_x) + ";\n";
+        body += "  vec3 fi_cy = fi_center.rgb * " + glsl_float(sum_y) + ";\n";
+        body += "  vec3 fi_mag = sqrt(fi_cx * fi_cx + fi_cy * fi_cy);\n";
+        body += "  vec3 fi_rgb = fi_center.rgb + (fi_mag - fi_center.rgb) * fi_fac;\n";
+        body += "  vec4 fi_out = vec4(fi_rgb, fi_center.a);\n";
+      }
+      else {
+        const float sum = texture_filter::kernel_sum(type);
+        body += "  vec4 fi_conv = fi_center * " + glsl_float(sum) + ";\n";
+        body += "  vec4 fi_out = fi_center + (fi_conv - fi_center) * fi_fac;\n";
+        body += "  fi_out = max(fi_out, vec4(0.0));\n";
+      }
+      body += "  return " + convert_expr("fi_out", VType::Color, cn.outputs[0]) + ";\n";
+      out += begin(0);
+      out += body;
+      out += "}\n\n";
+      return;
+    }
+
+    const CInput &cin = cn.inputs[0];
+    const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+    /* Enum values of GPU04: Extension Clip = 0, Extend = 1, Repeat = 2. A Tileable tree wraps
+     * with Repeat; any other case clamps to the image border. */
+    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+    const std::string halo_s = std::to_string(std::max(pi.halo, 0));
+    auto sample_at = [&](const int dx, const int dy) {
+      return "bl_ts_sample_pixel_center(" + sampler + ", vec2(center + ivec2(" +
+             std::to_string(dx) + ", " + std::to_string(dy) + ")), nominal, " + halo_s +
+             ", 3, 0, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ")";
+    };
+
+    std::string decls;
+    const std::string fac_expr = read_input(cn.inputs[1], VType::Float, "co", "fi_fac", decls);
+
+    std::string body;
+    body += decls;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float fi_fac = " + fac_expr + ";\n";
+    body += "  fi_fac = (abs(fi_fac) <= 1.0e38) ? fi_fac : 0.0;\n";
+
+    if (edge) {
+      body += "  vec3 fi_cx = vec3(0.0);\n";
+      body += "  vec3 fi_cy = vec3(0.0);\n";
+      body += "  vec4 fi_center = vec4(0.0);\n";
+      for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) {
+          const std::string tap = "fi_t" + std::to_string(j * 3 + i);
+          body += "  vec4 " + tap + " = " + sample_at(i - 1, j - 1) + ";\n";
+          if (i == 1 && j == 1) {
+            body += "  fi_center = " + tap + ";\n";
+          }
+          body += "  fi_cx += " + glsl_float(kernel[j][i]) + " * " + tap + ".rgb;\n";
+          body += "  fi_cy += " + glsl_float(kernel[i][j]) + " * " + tap + ".rgb;\n";
+        }
+      }
+      body += "  vec3 fi_mag = sqrt(fi_cx * fi_cx + fi_cy * fi_cy);\n";
+      body += "  vec3 fi_rgb = fi_center.rgb + (fi_mag - fi_center.rgb) * fi_fac;\n";
+      body += "  vec4 fi_out = vec4(fi_rgb, fi_center.a);\n";
+    }
+    else {
+      body += "  vec4 fi_conv = vec4(0.0);\n";
+      body += "  vec4 fi_center = vec4(0.0);\n";
+      for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) {
+          const std::string tap = "fi_t" + std::to_string(j * 3 + i);
+          body += "  vec4 " + tap + " = " + sample_at(i - 1, j - 1) + ";\n";
+          if (i == 1 && j == 1) {
+            body += "  fi_center = " + tap + ";\n";
+          }
+          body += "  fi_conv += " + glsl_float(kernel[j][i]) + " * " + tap + ";\n";
+        }
+      }
+      body += "  vec4 fi_out = fi_center + (fi_conv - fi_center) * fi_fac;\n";
+      body += "  fi_out = max(fi_out, vec4(0.0));\n";
+    }
+    body += "  return " + convert_expr("fi_out", VType::Color, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  /* Warp (WRP01): Global pass node. Every output pixel computes the central-difference height
+   * gradient at pixel centers and samples the materialized Color image bilinearly at
+   * `center + clamp(Intensity * gradient, -kMaxDisplacementPixels, kMaxDisplacementPixels)`.
+   * Height may be a materialized pass input (whole, nearest taps) or a constant/pointwise
+   * expression evaluated at the neighbor pixel centers. Borders are Repeat when the tree is
+   * Tileable and Extend otherwise. The formulas mirror `node_texture_warp_math.hh`. */
+  void emit_warp_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.size() < 3 || !cn.inputs[0].is_pass_input) {
+      /* Material codegen or an unlinked/pointwise Color: without a materialized image the
+       * deformation cannot resample a grid, so keep the input value. */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "vec4(0.5, 0.5, 0.5, 1.0)" :
+                                     read_input(cn.inputs[0], VType::Color, "co", "wp_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    const CInput &cin_color = cn.inputs[0];
+    const GPassInput &pi_color = prog_.pass_inputs[cin_color.pass_input_index];
+    /* Enum values of GPU04: Extension Clip = 0, Extend = 1, Repeat = 2. Warp uses its own
+     * `tileable` property (node custom2, like the CPU evaluator) instead of the tree-wide
+     * pass-input extension, so chaining a non-tileable Warp before a Tileable node keeps the
+     * non-tileable border rule of the first node. */
+    const bool tileable = (cn.node->custom2 & TEX_TILE_ON) != 0;
+    const int ext_x = tileable ? 2 : 1;
+    const int ext_y = tileable ? 2 : 1;
+    const std::string color_sampler = "img_pass" + std::to_string(cin_color.pass_input_index);
+
+    std::string decls;
+    const std::string intensity_val =
+        read_input(cn.inputs[2], VType::Float, "co", "wp_int", decls);
+
+    auto neighbor_co = [&](const int dx, const int dy) -> std::string {
+      std::string x = "co.x + " + glsl_float(float(dx)) + " * (params[9] - params[8]) / dims.x";
+      std::string y = "co.y + " + glsl_float(float(dy)) + " * (params[11] - params[10]) / dims.y";
+      if (tileable) {
+        x = "params[8] + mod((" + x + ") - params[8], params[9] - params[8])";
+        y = "params[10] + mod((" + y + ") - params[10], params[11] - params[10])";
+      }
+      else {
+        const std::string xlo = "params[8] + 0.5 * (params[9] - params[8]) / dims.x";
+        const std::string xhi = "params[9] - 0.5 * (params[9] - params[8]) / dims.x";
+        const std::string ylo = "params[10] + 0.5 * (params[11] - params[10]) / dims.y";
+        const std::string yhi = "params[11] - 0.5 * (params[11] - params[10]) / dims.y";
+        x = "clamp(" + x + ", " + xlo + ", " + xhi + ")";
+        y = "clamp(" + y + ", " + ylo + ", " + yhi + ")";
+      }
+      return "vec3(" + x + ", " + y + ", co.z)";
+    };
+    const std::string h_left =
+        read_input(cn.inputs[1], VType::Float, neighbor_co(-1, 0), "wp_hl", decls);
+    const std::string h_right =
+        read_input(cn.inputs[1], VType::Float, neighbor_co(1, 0), "wp_hr", decls);
+    const std::string h_down =
+        read_input(cn.inputs[1], VType::Float, neighbor_co(0, -1), "wp_hd", decls);
+    const std::string h_up =
+        read_input(cn.inputs[1], VType::Float, neighbor_co(0, 1), "wp_hu", decls);
+
+    const std::string max_int = glsl_float(texture_warp::kMaxIntensity);
+    const std::string max_disp = glsl_float(texture_warp::kMaxDisplacementPixels);
+
+    std::string body;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += decls;
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float wp_int = " + intensity_val + ";\n";
+    body += "  wp_int = (abs(wp_int) <= 1.0e38) ? clamp(wp_int, -" + max_int + ", " + max_int +
+            ") : 0.0;\n";
+    body += "  float wp_hl = " + h_left + ";\n";
+    body += "  float wp_hr = " + h_right + ";\n";
+    body += "  float wp_hd = " + h_down + ";\n";
+    body += "  float wp_hu = " + h_up + ";\n";
+    body += "  wp_hl = (abs(wp_hl) <= 1.0e38) ? wp_hl : 0.0;\n";
+    body += "  wp_hr = (abs(wp_hr) <= 1.0e38) ? wp_hr : 0.0;\n";
+    body += "  wp_hd = (abs(wp_hd) <= 1.0e38) ? wp_hd : 0.0;\n";
+    body += "  wp_hu = (abs(wp_hu) <= 1.0e38) ? wp_hu : 0.0;\n";
+    body += "  vec2 wp_grad = vec2((wp_hr - wp_hl) * 0.5, (wp_hu - wp_hd) * 0.5);\n";
+    body += "  vec2 wp_disp = wp_int * wp_grad;\n";
+    body += "  wp_disp = clamp(wp_disp, vec2(-" + max_disp + "), vec2(" + max_disp + "));\n";
+    body += "  wp_disp = vec2((abs(wp_disp.x) <= 1.0e38) ? wp_disp.x : 0.0, "
+            "(abs(wp_disp.y) <= 1.0e38) ? wp_disp.y : 0.0);\n";
+    body += "  vec4 wp_out = bl_ts_sample_pixel_center(" + color_sampler +
+            ", vec2(center) + wp_disp, nominal, " + std::to_string(pi_color.halo) + ", 3, 1, " +
+            std::to_string(ext_x) + ", " + std::to_string(ext_y) + ");\n";
+    body += "  return " + convert_expr("wp_out", VType::Color, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+
+  /* Directional Warp (WRP02): Global pass node. Every output pixel reads the scalar Displacement
+   * map, Intensity (pixels per map unit) and Angle (Blender radians) at its pixel center and
+   * samples the materialized Color image bilinearly at
+   * `center + clamp(Intensity * map * (cos(angle), sin(angle)), -kMaxDisplacementPixels,
+   * kMaxDisplacementPixels)`. Displacement/Intensity/Angle may be materialized pass inputs
+   * (whole, nearest taps) or constant/pointwise expressions. Borders are Repeat when the tree is
+   * Tileable and Extend otherwise. The formulas mirror `node_texture_directional_warp_math.hh`. */
+  void emit_directional_warp_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.size() < 4 || !cn.inputs[0].is_pass_input) {
+      /* Material codegen or an unlinked/pointwise Color: without a materialized image the
+       * deformation cannot resample a grid, so keep the input value. */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "vec4(0.5, 0.5, 0.5, 1.0)" :
+                                     read_input(cn.inputs[0], VType::Color, "co", "dw_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    const CInput &cin_color = cn.inputs[0];
+    const GPassInput &pi_color = prog_.pass_inputs[cin_color.pass_input_index];
+    /* Enum values of GPU04: Extension Clip = 0, Extend = 1, Repeat = 2. Directional Warp uses
+     * its own `tileable` property (node custom2, like the CPU evaluator) instead of the
+     * tree-wide pass-input extension, so chaining a non-tileable Directional Warp before a
+     * Tileable node keeps the non-tileable border rule of the first node. */
+    const bool tileable = (cn.node->custom2 & TEX_TILE_ON) != 0;
+    const int ext_x = tileable ? 2 : 1;
+    const int ext_y = tileable ? 2 : 1;
+    const std::string color_sampler = "img_pass" + std::to_string(cin_color.pass_input_index);
+
+    std::string decls;
+    const std::string map_val =
+        read_input(cn.inputs[1], VType::Float, "co", "dw_map_raw", decls);
+    const std::string intensity_val =
+        read_input(cn.inputs[2], VType::Float, "co", "dw_int_raw", decls);
+    const std::string angle_val =
+        read_input(cn.inputs[3], VType::Float, "co", "dw_ang_raw", decls);
+
+    const std::string max_int = glsl_float(texture_directional_warp::kMaxIntensity);
+    const std::string max_disp = glsl_float(texture_directional_warp::kMaxDisplacementPixels);
+
+    std::string body;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += decls;
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float dw_map = " + map_val + ";\n";
+    body += "  dw_map = (abs(dw_map) <= 1.0e38) ? dw_map : 0.0;\n";
+    body += "  float dw_int = " + intensity_val + ";\n";
+    body += "  dw_int = (abs(dw_int) <= 1.0e38) ? clamp(dw_int, -" + max_int + ", " + max_int +
+            ") : 0.0;\n";
+    body += "  float dw_ang = " + angle_val + ";\n";
+    body += "  dw_ang = (abs(dw_ang) <= 1.0e38) ? dw_ang : 0.0;\n";
+    body += "  float dw_mag = dw_int * dw_map;\n";
+    body += "  dw_mag = (abs(dw_mag) <= 1.0e38) ? dw_mag : 0.0;\n";
+    body += "  dw_mag = clamp(dw_mag, -" + max_disp + ", " + max_disp + ");\n";
+    body += "  vec2 dw_disp = dw_mag * vec2(cos(dw_ang), sin(dw_ang));\n";
+    body += "  dw_disp = clamp(dw_disp, vec2(-" + max_disp + "), vec2(" + max_disp + "));\n";
+    body += "  dw_disp = vec2((abs(dw_disp.x) <= 1.0e38) ? dw_disp.x : 0.0, "
+            "(abs(dw_disp.y) <= 1.0e38) ? dw_disp.y : 0.0);\n";
+    body += "  vec4 dw_out = bl_ts_sample_pixel_center(" + color_sampler +
+            ", vec2(center) + dw_disp, nominal, " + std::to_string(pi_color.halo) +
+            ", 3, 1, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ");\n";
+    body += "  return " + convert_expr("dw_out", VType::Color, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  /* Multi Directional Warp (WRP03): Global pass node reusing the Directional Warp (WRP02) math
+   * once per direction. Every output pixel reads the scalar Displacement map, Intensity (pixels
+   * per map unit) and base Angle (Blender radians) at its pixel center; for k = 0..N-1 the
+   * direction angle is `base + 2*pi*k/N`, the displaced Color sample is
+   * `bilinear(Color, center + clamp(clamp(Intensity * map, -max, max) * (cos, sin), -max, max))`,
+   * and the N samples are combined channel-wise (Average, Maximum or Minimum, stored in
+   * `custom1`). The direction count N is stored in `custom2` bits [4..11] (see
+   * `node_texture_multi_directional_warp_math.hh`). Borders are Repeat when the Tileable flag in
+   * `custom2` bit 0 is set and Extend otherwise. With N == 1 the emitted formula reduces to
+   * `emit_directional_warp_node`. */
+  void emit_multi_directional_warp_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.size() < 4 || !cn.inputs[0].is_pass_input) {
+      /* Material codegen or an unlinked/pointwise Color: without a materialized image the
+       * deformation cannot resample a grid, so keep the input value. */
+      std::string decls;
+      const std::string in_val =
+          cn.inputs.is_empty() ?
+              "vec4(0.5, 0.5, 0.5, 1.0)" :
+              read_input(cn.inputs[0], VType::Color, "co", "md_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    using namespace texture_multi_directional_warp;
+    const CInput &cin_color = cn.inputs[0];
+    const GPassInput &pi_color = prog_.pass_inputs[cin_color.pass_input_index];
+    const bool tileable = (cn.node->custom2 & TEX_TILE_ON) != 0;
+    const int ext_x = tileable ? 2 : 1;
+    const int ext_y = tileable ? 2 : 1;
+    const std::string color_sampler = "img_pass" + std::to_string(cin_color.pass_input_index);
+    const int directions = directions_from_custom2(int(cn.node->custom2));
+    const int combine = combine_from_custom1(int(cn.node->custom1));
+
+    std::string decls;
+    const std::string map_val =
+        read_input(cn.inputs[1], VType::Float, "co", "md_map_raw", decls);
+    const std::string intensity_val =
+        read_input(cn.inputs[2], VType::Float, "co", "md_int_raw", decls);
+    const std::string angle_val =
+        read_input(cn.inputs[3], VType::Float, "co", "md_ang_raw", decls);
+
+    const std::string max_int = glsl_float(texture_directional_warp::kMaxIntensity);
+    const std::string max_disp = glsl_float(texture_directional_warp::kMaxDisplacementPixels);
+    const std::string direction_count = glsl_float(float(directions));
+
+    std::string body;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += decls;
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float md_map = " + map_val + ";\n";
+    body += "  md_map = (abs(md_map) <= 1.0e38) ? md_map : 0.0;\n";
+    body += "  float md_int = " + intensity_val + ";\n";
+    body += "  md_int = (abs(md_int) <= 1.0e38) ? clamp(md_int, -" + max_int + ", " + max_int +
+            ") : 0.0;\n";
+    body += "  float md_ang = " + angle_val + ";\n";
+    body += "  md_ang = (abs(md_ang) <= 1.0e38) ? md_ang : 0.0;\n";
+    body += "  float md_mag = md_int * md_map;\n";
+    body += "  md_mag = (abs(md_mag) <= 1.0e38) ? md_mag : 0.0;\n";
+    body += "  md_mag = clamp(md_mag, -" + max_disp + ", " + max_disp + ");\n";
+    body += "  vec4 md_acc = vec4(0.0);\n";
+    body += "  for (int md_k = 0; md_k < " + std::to_string(directions) + "; md_k++) {\n";
+    body += "    float md_dir_ang = md_ang + (" + glsl_float(6.283185307179586476925286766559f) +
+            " * float(md_k)) / " + direction_count + ";\n";
+    body += "    vec2 md_disp = md_mag * vec2(cos(md_dir_ang), sin(md_dir_ang));\n";
+    body += "    md_disp = clamp(md_disp, vec2(-" + max_disp + "), vec2(" + max_disp + "));\n";
+    body += "    md_disp = vec2((abs(md_disp.x) <= 1.0e38) ? md_disp.x : 0.0, "
+            "(abs(md_disp.y) <= 1.0e38) ? md_disp.y : 0.0);\n";
+    body += "    vec4 md_sample = bl_ts_sample_pixel_center(" + color_sampler +
+            ", vec2(center) + md_disp, nominal, " + std::to_string(pi_color.halo) +
+            ", 3, 1, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ");\n";
+    if (combine == TEX_MDW_COMBINE_MAXIMUM) {
+      body += "    md_acc = (md_k == 0) ? md_sample : max(md_acc, md_sample);\n";
+    }
+    else if (combine == TEX_MDW_COMBINE_MINIMUM) {
+      body += "    md_acc = (md_k == 0) ? md_sample : min(md_acc, md_sample);\n";
+    }
+    else {
+      body += "    md_acc += md_sample;\n";
+    }
+    body += "  }\n";
+    if (combine == TEX_MDW_COMBINE_AVERAGE) {
+      body += "  md_acc /= " + direction_count + ";\n";
+    }
+    body += "  return " + convert_expr("md_acc", VType::Color, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  /* Slope Blur (WRP04): Global pass node. Every output pixel computes the central-difference
+   * gradient of the Slope input exactly like Warp (WRP01), scales it by Intensity, then takes
+   * `samples` bilinear samples of the materialized Color image sweeping progressively from the
+   * pixel center to the full clamped displacement, combining them channel-wise (Average,
+   * Maximum or Minimum stored in `custom1`). The sample count is stored in `custom2` bits
+   * [4..11]. Borders are Repeat when the Tileable flag in `custom2` bit 0 is set and Extend
+   * otherwise. The formulas mirror `node_texture_slope_blur_math.hh`. */
+  void emit_slope_blur_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.size() < 3 || !cn.inputs[0].is_pass_input) {
+      /* Material codegen or an unlinked/pointwise Color: without a materialized image the
+       * deformation cannot resample a grid, so keep the input value. */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "vec4(0.5, 0.5, 0.5, 1.0)" :
+                                     read_input(cn.inputs[0], VType::Color, "co", "sb_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    const CInput &cin_color = cn.inputs[0];
+    const GPassInput &pi_color = prog_.pass_inputs[cin_color.pass_input_index];
+    const bool tileable = (cn.node->custom2 & TEX_TILE_ON) != 0;
+    const int ext_x = tileable ? 2 : 1;
+    const int ext_y = tileable ? 2 : 1;
+    const std::string color_sampler = "img_pass" + std::to_string(cin_color.pass_input_index);
+    const int samples = texture_slope_blur::samples_from_custom2(int(cn.node->custom2));
+    const int combine = texture_slope_blur::combine_from_custom1(int(cn.node->custom1));
+
+    std::string decls;
+    const std::string intensity_val =
+        read_input(cn.inputs[2], VType::Float, "co", "sb_int", decls);
+
+    auto neighbor_co = [&](const int dx, const int dy) -> std::string {
+      std::string x = "co.x + " + glsl_float(float(dx)) + " * (params[9] - params[8]) / dims.x";
+      std::string y = "co.y + " + glsl_float(float(dy)) + " * (params[11] - params[10]) / dims.y";
+      if (tileable) {
+        x = "params[8] + mod((" + x + ") - params[8], params[9] - params[8])";
+        y = "params[10] + mod((" + y + ") - params[10], params[11] - params[10])";
+      }
+      else {
+        const std::string xlo = "params[8] + 0.5 * (params[9] - params[8]) / dims.x";
+        const std::string xhi = "params[9] - 0.5 * (params[9] - params[8]) / dims.x";
+        const std::string ylo = "params[10] + 0.5 * (params[11] - params[10]) / dims.y";
+        const std::string yhi = "params[11] - 0.5 * (params[11] - params[10]) / dims.y";
+        x = "clamp(" + x + ", " + xlo + ", " + xhi + ")";
+        y = "clamp(" + y + ", " + ylo + ", " + yhi + ")";
+      }
+      return "vec3(" + x + ", " + y + ", co.z)";
+    };
+    const std::string s_left =
+        read_input(cn.inputs[1], VType::Float, neighbor_co(-1, 0), "sb_sl", decls);
+    const std::string s_right =
+        read_input(cn.inputs[1], VType::Float, neighbor_co(1, 0), "sb_sr", decls);
+    const std::string s_down =
+        read_input(cn.inputs[1], VType::Float, neighbor_co(0, -1), "sb_sd", decls);
+    const std::string s_up =
+        read_input(cn.inputs[1], VType::Float, neighbor_co(0, 1), "sb_su", decls);
+
+    const std::string max_int = glsl_float(texture_slope_blur::kMaxIntensity);
+    const std::string max_disp = glsl_float(texture_slope_blur::kMaxDisplacementPixels);
+
+    std::string body;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += decls;
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float sb_int = " + intensity_val + ";\n";
+    body += "  sb_int = (abs(sb_int) <= 1.0e38) ? clamp(sb_int, -" + max_int + ", " + max_int +
+            ") : 0.0;\n";
+    body += "  float sb_sl = " + s_left + ";\n";
+    body += "  float sb_sr = " + s_right + ";\n";
+    body += "  float sb_sd = " + s_down + ";\n";
+    body += "  float sb_su = " + s_up + ";\n";
+    body += "  sb_sl = (abs(sb_sl) <= 1.0e38) ? sb_sl : 0.0;\n";
+    body += "  sb_sr = (abs(sb_sr) <= 1.0e38) ? sb_sr : 0.0;\n";
+    body += "  sb_sd = (abs(sb_sd) <= 1.0e38) ? sb_sd : 0.0;\n";
+    body += "  sb_su = (abs(sb_su) <= 1.0e38) ? sb_su : 0.0;\n";
+    body += "  vec2 sb_grad = vec2((sb_sr - sb_sl) * 0.5, (sb_su - sb_sd) * 0.5);\n";
+    body += "  vec2 sb_disp = sb_int * sb_grad;\n";
+    body += "  sb_disp = clamp(sb_disp, vec2(-" + max_disp + "), vec2(" + max_disp + "));\n";
+    body += "  sb_disp = vec2((abs(sb_disp.x) <= 1.0e38) ? sb_disp.x : 0.0, "
+            "(abs(sb_disp.y) <= 1.0e38) ? sb_disp.y : 0.0);\n";
+    body += "  vec4 sb_acc = vec4(0.0);\n";
+    body += "  for (int sb_k = 0; sb_k < " + std::to_string(samples) + "; sb_k++) {\n";
+    if (samples > 1) {
+      body += "    float sb_f = float(sb_k) / " + glsl_float(float(samples - 1)) + ";\n";
+    }
+    else {
+      body += "    float sb_f = 0.0;\n";
+    }
+    body += "    vec2 sb_off = sb_disp * sb_f;\n";
+    body += "    vec4 sb_sample = bl_ts_sample_pixel_center(" + color_sampler +
+            ", vec2(center) + sb_off, nominal, " + std::to_string(pi_color.halo) +
+            ", 3, 1, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ");\n";
+    if (combine == TEX_SB_COMBINE_MAXIMUM) {
+      body += "    sb_acc = (sb_k == 0) ? sb_sample : max(sb_acc, sb_sample);\n";
+    }
+    else if (combine == TEX_SB_COMBINE_MINIMUM) {
+      body += "    sb_acc = (sb_k == 0) ? sb_sample : min(sb_acc, sb_sample);\n";
+    }
+    else {
+      body += "    sb_acc += sb_sample;\n";
+    }
+    body += "  }\n";
+    if (combine == TEX_SB_COMBINE_AVERAGE) {
+      body += "  sb_acc /= " + glsl_float(float(samples)) + ";\n";
+    }
+    body += "  return " + convert_expr("sb_acc", VType::Color, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  std::string emit_stamp(const CNode &cn, const std::vector<std::string> &vars,
+                          const int ext)
+  {
+    using namespace texture_distribution;
+    const int count = std::clamp((cn.node->custom2 >> 4) & 63, 1, 16);
+    auto linked = [&](int i) {
+      const int color = pattern_start + pattern_stride * i;
+      return texture_distribution::pattern_linked(*cn.node, color);
+    };
+    const std::string prefix = "ts_";
+    const std::string sx = prefix + "vx", sy = prefix + "vy";
+    const std::string pat = prefix + "pat";
+    std::string code = "      vec4 " + pat + " = vec4(0.0);\n";
+    if (count > 1) {
+      code += "      float stamp_sum = 0.0;\n";
+      for (int i = 0; i < count; i++) {
+        if (!linked(i)) { continue; }
+        code += "      stamp_sum += max(0.0, " + vars[pattern_start + pattern_stride * i + 4] + ");\n";
+      }
+      code += "      float stamp_pick = stamp_sum * tg_rand(ts_hx, ts_hy, ts_seed, 6.0);\n";
+    }
+    auto field_at = [&](const int index,
+                        const std::string &sx,
+                        const std::string &sy,
+                        const std::string &fallback) -> std::string {
+      if (index >= int(cn.inputs.size()) || index >= int(vars.size()) || vars[index].empty()) {
+        return fallback;
+      }
+      const CInput &inp = cn.inputs[index];
+      if (inp.is_pass_input) {
+        const GPassInput &pi = prog_.pass_inputs[inp.pass_input_index];
+        const std::string sampler = "img_pass" + std::to_string(inp.pass_input_index);
+        std::string sample = "bl_ts_sample_coordinate(" + sampler + ", vec2(" + sx + ", " + sy +
+                             "), vec2(params[8], params[10]), vec2(params[9], params[11]), "
+                             "ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
+                             std::to_string(pi.halo) + ", 3, 1, " + std::to_string(ext) + ", " +
+                             std::to_string(ext) + ")";
+        if (inp.type == VType::Float) {
+          return "(" + sample + ").x";
+        }
+        if (inp.type == VType::Color) {
+          return "(dot((" + sample + ").rgb, vec3(1.0 / 3.0)))";
+        }
+        return "(dot(((" + sample + ").xyz - vec3(0.5)) * 2.0, vec3(1.0 / 3.0)))";
+      }
+      if (inp.is_const || inp.is_param) {
+        return vars[index];
+      }
+      const std::string call = fn_name(inp.src_node, inp.src_out) + "(vec3(" + sx + ", " + sy +
+                               ", co.z)" + call_suffix() + ")";
+      return convert_expr(call, inp.type, VType::Float);
+    };
+
+    auto color_at = [&](int color) {
+      const CInput &pin = cn.inputs[color];
+      std::string rgb = vars[color];
+      if (pin.is_pass_input) {
+        const GPassInput &pi = prog_.pass_inputs[pin.pass_input_index];
+        rgb = "bl_ts_sample_coordinate(img_pass" + std::to_string(pin.pass_input_index) +
+              ", vec2(" + sx + ", " + sy +
+              "), vec2(params[8], params[10]), vec2(params[9], params[11]), "
+              "ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
+              std::to_string(pi.halo) + ", 3, 1, " + std::to_string(ext) + ", " +
+              std::to_string(ext) + ")";
+      }
+      else if (!pin.is_const && !pin.is_param) {
+        rgb = convert_expr(fn_name(pin.src_node, pin.src_out) + "(vec3(" + sx + ", " + sy +
+                           ", co.z)" + call_suffix() + ")", pin.type, VType::Color);
+      }
+      return rgb;
+    };
+    bool first = true;
+    for (int i = 0; i < count; i++) {
+      if (!linked(i)) { continue; }
+      const int color = pattern_start + pattern_stride * i;
+      const int alpha = color + 1;
+      if (count > 1) {
+        code += std::string(first ? "      " : " else ") +
+                "if ((stamp_pick -= max(0.0, " + vars[pattern_start + pattern_stride * i + 4] + ")) < 0.0) {\n";
+      }
+      first = false;
+      code += "      " + pat + " = " + color_at(color) + ";\n";
+      code += "      " + pat + ".a = clamp(" + pat + ".a * " + field_at(alpha, sx, sy, "1.0") + ", 0.0, 1.0);\n";
+      if (cn.node->custom1 & normal_flag) {
+        code += "      vec3 stamp_n = (" + color_at(color + 2) + ").rgb * 2.0 - 1.0;\n";
+        code += "      stamp_n.xy = mat2(" + prefix + "ct, " + prefix + "st, -" +
+                prefix + "st, " + prefix + "ct) * stamp_n.xy;\n";
+        code += "      map_normal = mix(map_normal, stamp_n, " + pat + ".a);\n";
+      }
+      if (cn.node->custom1 & height_flag) {
+        code += "      map_height = mix(map_height, " + field_at(color + 3, sx, sy, "0.0") +
+                ", " + pat + ".a);\n";
+      }
+      if (count > 1) {
+        code += "      }";
+      }
+    }
+    return code + "\n";
+  }
+
+  void emit_grid_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+    if (material_mode() || cn.inputs.size() < 106) {
+      /* Grid placement needs a materialized pattern image; keep a neutral fallback otherwise. */
+      for (int o = 0; o < int(cn.outputs.size()); o++) {
+        out += begin(o);
+        out += cn.outputs[o] == VType::Color ? "  return vec4(0.0);\n" :
+                                               (cn.outputs[o] == VType::Vector ? "  return vec3(0.0);\n" :
+                                                                                 "  return 0.0;\n");
+        out += "}\n\n";
+      }
+      return;
+    }
+
+    const bool tileable = (cn.node->custom2 & TEX_TILE_ON) != 0;
+    const int ext = tileable ? 2 : 1;
+
+    std::string decls;
+    std::vector<std::string> vars;
+    emit_inputs(cn, "co", decls, vars);
+    if (vars.size() < 106) {
+      for (int o = 0; o < int(cn.outputs.size()); o++) {
+        out += begin(o);
+        out += "  return " + std::string(cn.outputs[o] == VType::Color ? "vec4(0.0)" :
+                                         (cn.outputs[o] == VType::Vector ? "vec3(0.0)" : "0.0")) + ";\n";
+        out += "}\n\n";
+      }
+      return;
+    }
+
+    using namespace texture_distribution;
+
+    std::string pre = "  vec3 map_normal = vec3(0.0, 0.0, 1.0);\n  float map_height = 0.0;\n";
+    pre += "  vec4 ts_bg = " + vars[23] + ";\n";
+    pre += "  float ts_blend = clamp(" + vars[24] + ", 0.0, 1.0);\n";
+    pre += "  vec2 ts_dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    pre += "  float ts_ax = clamp(" + vars[0] + ", 1.0, " + glsl_float(kMaxAmount) + ");\n";
+    pre += "  float ts_ay = clamp(" + vars[1] + ", 1.0, " + glsl_float(kMaxAmount) + ");\n";
+    pre += "  float ts_size = max(" + vars[2] + ", 0.0);\n";
+    pre += "  float ts_posr = clamp(" + vars[3] + ", 0.0, 1.0);\n";
+    pre += "  float ts_rotr = clamp(" + vars[6] + ", 0.0, 1.0);\n";
+    pre += "  float ts_sclr = clamp(" + vars[4] + ", 0.0, 1.0);\n";
+    pre += "  float ts_valr = clamp(" + vars[7] + ", 0.0, 1.0);\n";
+    pre += "  float ts_ovf = " + vars[8] + ";\n";
+    pre += "  int ts_ov = !(ts_ovf > 0.0) ? 0 : int(clamp(floor(ts_ovf + 0.5), 0.0, " +
+           glsl_float(float(texture_tile_sampler::kMaxOverlap)) + "));\n";
+    pre += "  float ts_seed = floor(clamp(" + vars[25] + ", -" + glsl_float(kMaxSeed) + ", " +
+           glsl_float(kMaxSeed) + "));\n";
+    pre += "  float ts_fx = (co.x + 1.0) * 0.5 * ts_ax;\n";
+    pre += "  float ts_fy = (co.y + 1.0) * 0.5 * ts_ay;\n";
+    pre += "  float ts_bcx = floor(ts_fx);\n";
+    pre += "  float ts_bcy = floor(ts_fy);\n";
+    pre += "  float ts_ux = (ts_fx - ts_bcx) * 2.0 - 1.0;\n";
+    pre += "  float ts_uy = (ts_fy - ts_bcy) * 2.0 - 1.0;\n";
+    pre += "  float ts_cellw = 2.0 / ts_ax;\n";
+    pre += "  float ts_cellh = 2.0 / ts_ay;\n";
+    pre += "  float ts_acc_a = 0.0;\n";
+    pre += "  vec3 ts_acc_rgb = vec3(0.0);\n";
+    pre += "  float ts_acc_val = 0.0;\n";
+    pre += "  vec2 ts_acc_pos = vec2(0.0);\n";
+    pre += "  float ts_acc_rot = 0.0;\n";
+    pre += "  float ts_acc_scl = 0.0;\n";
+    pre += "  float ts_acc_w = 0.0;\n";
+    /* Mirror ts_evaluate's integer order keys. Insertion sort is bounded by 9x9 cells. */
+    constexpr int pitch = 2 * texture_tile_sampler::kMaxOverlap + 1;
+    pre += "  int ts_order[" + std::to_string(pitch * pitch) + "];\n";
+    pre += "  int ts_side = 2 * ts_ov + 1;\n";
+    pre += "  int ts_count = ts_side * ts_side;\n";
+    pre += "  int ts_amount = int(clamp(" + vars[22] + ", 0.0, 1.0) * 1024.0 + 0.5);\n";
+    pre += "  if (ts_amount > 0 && ts_count > 1) {\n";
+    pre += "    for (int i = 0; i < ts_count; ++i) {\n";
+    pre += "      int x = i % ts_side, y = i / ts_side;\n";
+    pre += "      vec2 h = vec2(ts_bcx, ts_bcy) + vec2(x - ts_ov, y - ts_ov);\n";
+    if (tileable) {
+      pre += "      h = mod(h, vec2(ts_ax, ts_ay));\n";
+    }
+    else {
+      pre += "      h = clamp(h, -" + glsl_float(kMaxCellIndex) + ", " + glsl_float(kMaxCellIndex) + ");\n";
+    }
+    pre += "      int rnd = int(tg_rand(h.x, h.y, ts_seed, 8.0) * " + glsl_float(kOutMod) + " + 0.5);\n";
+    pre += "      int key = ((1024 - ts_amount) * (y * " + std::to_string(pitch) +
+           " + x) * 100 + ts_amount * rnd) * 128 + i;\n";
+    pre += "      int j = i;\n";
+    pre += "      while (j > 0 && ts_order[j - 1] > key) { ts_order[j] = ts_order[j - 1]; --j; }\n";
+    pre += "      ts_order[j] = key;\n";
+    pre += "    }\n";
+    pre += "  }\n";
+    pre += "  for (int ts_i = 0; ts_i < ts_count; ++ts_i) {\n";
+    pre += "      int ts_idx = ts_amount > 0 && ts_count > 1 ? ts_order[ts_i] % 128 : ts_i;\n";
+    pre += "      int ts_ox = ts_idx % ts_side - ts_ov;\n";
+    pre += "      int ts_oy = ts_idx / ts_side - ts_ov;\n";
+    pre += "      float ts_cx = ts_bcx + float(ts_ox);\n";
+    pre += "      float ts_cy = ts_bcy + float(ts_oy);\n";
+    /* ts_cell() */
+    if (tileable) {
+      pre += "      float ts_hx = ts_cx - ts_ax * floor(ts_cx / ts_ax);\n";
+      pre += "      float ts_hy = ts_cy - ts_ay * floor(ts_cy / ts_ay);\n";
+    }
+    else {
+      pre += "      float ts_hx = clamp(ts_cx, -" + glsl_float(kMaxCellIndex) + ", " +
+             glsl_float(kMaxCellIndex) + ");\n";
+      pre += "      float ts_hy = clamp(ts_cy, -" + glsl_float(kMaxCellIndex) + ", " +
+             glsl_float(kMaxCellIndex) + ");\n";
+    }
+    pre += "      float ts_rpx = tg_rand(ts_hx, ts_hy, ts_seed, 1.0);\n";
+    pre += "      float ts_rpy = tg_rand(ts_hx, ts_hy, ts_seed, 2.0);\n";
+    pre += "      float ts_rrot = tg_rand(ts_hx, ts_hy, ts_seed, 3.0);\n";
+    pre += "      float ts_rscl = tg_rand(ts_hx, ts_hy, ts_seed, 4.0);\n";
+    pre += "      float ts_rval = tg_rand(ts_hx, ts_hy, ts_seed, 5.0);\n";
+    pre += "      float ts_outx = (ts_rpx - 0.5) * 2.0 * ts_posr;\n";
+    pre += "      float ts_outy = (ts_rpy - 0.5) * 2.0 * ts_posr;\n";
+    pre += "      float ts_theta = " + vars[5] + " + (ts_rrot - 0.5) * " + glsl_float(kTwoPi) + " * ts_rotr;\n";
+    pre += "      float ts_scale = ts_size * (1.0 - ts_sclr * ts_rscl);\n";
+    pre += "      vec2 ts_center = vec2(-1.0 + (ts_cx + 0.5) * ts_cellw + ts_outx * (ts_cellw * 0.5), "
+           "-1.0 + (ts_cy + 0.5) * ts_cellh + ts_outy * (ts_cellh * 0.5));\n";
+    /* Read each field at the instance center. The mask uses the displaced center. */
+    auto field = [&](int slot) -> std::string {
+      const CInput &input = cn.inputs[slot];
+      if (input.is_const || input.is_param) {
+        return vars[slot];
+      }
+      if (input.is_pass_input) {
+        const auto &pass = prog_.pass_inputs[input.pass_input_index];
+        std::string sample = "bl_ts_sample_coordinate(img_pass" +
+            std::to_string(input.pass_input_index) +
+            ", ts_probe, vec2(params[8], params[10]), vec2(params[9], params[11]), "
+            "ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
+            std::to_string(pass.halo) + ", 3, 1, " + std::to_string(ext) + ", " +
+            std::to_string(ext) + ")";
+        return slot == 17 ? sample : "(" + sample + ").x";
+      }
+      const std::string call = fn_name(input.src_node, input.src_out) +
+                               "(vec3(ts_probe, co.z)" + call_suffix() + ")";
+      return convert_expr(call, input.type, slot == 17 ? VType::Color : VType::Float);
+    };
+    const std::string probe = tileable ? "mod(ts_center + 1.0, 2.0) - 1.0" : "ts_center";
+    pre += "      vec2 ts_probe = " + probe + ";\n";
+    pre += "      vec2 ts_vector = (" + field(17) + ").rg * 2.0 - 1.0;\n";
+    pre += "      float ts_dist_factor = clamp(" + field(21) + ", 0.0, 1.0);\n";
+    if (cn.inputs[17].is_const || cn.inputs[17].is_param) {
+      pre += "      if (all(equal(ts_vector, vec2(0.0)))) { ts_dist_factor = 0.0; }\n";
+    }
+    pre += "      float ts_density = clamp(" + field(9) + " * " + field(10) + ", 0.0, 1.0);\n";
+    pre += "      ts_density *= mix(1.0, min(length(ts_vector), 1.0), ts_dist_factor);\n";
+    pre += "      if (tg_rand(ts_hx, ts_hy, ts_seed, 7.0) >= ts_density) { continue; }\n";
+    pre += "      ts_theta += " + field(14) + " * " + glsl_float(kTwoPi) + ";\n";
+    pre += "      vec2 ts_stretch = max(vec2(0.0), vec2(1.0) + ts_vector * " + field(20) + ");\n";
+    pre += "      vec2 ts_move = vec2(cos(ts_theta), sin(ts_theta)) * " + field(15) +
+           " * " + field(16) + " + ts_vector * " + field(18) + ";\n";
+    pre += "      if (dot(ts_vector,ts_vector) > 1e-10) { ts_theta += atan(ts_vector.y,ts_vector.x) * " +
+           field(19) + "; }\n";
+    pre += "      ts_scale *= max(0.0, " + field(13) + ");\n";
+    pre += "      ts_outx += 2.0 * ts_move.x; ts_outy += 2.0 * ts_move.y;\n";
+    pre += "      ts_center += ts_move * vec2(ts_cellw, ts_cellh);\n";
+    pre += "      ts_probe = " + probe + ";\n";
+    pre += "      float ts_mask = " + field(11) + ";\n";
+    pre += "      if (ts_mask <= 0.0 || ts_mask < " + field(12) + ") { continue; }\n";
+    pre += "      float ts_value = 1.0 - ts_valr * (1.0 - ts_rval);\n";
+    pre += "      if (!(ts_scale * min(ts_stretch.x, ts_stretch.y) > 1.0e-6)) { continue; }\n";
+    /* ts_cell_hit() */
+    pre += "      float ts_uxc = ts_ux - 2.0 * float(ts_ox);\n";
+    pre += "      float ts_uyc = ts_uy - 2.0 * float(ts_oy);\n";
+    pre += "      float ts_ct = cos(ts_theta);\n";
+    pre += "      float ts_st = sin(ts_theta);\n";
+    pre += "      float ts_dx = ts_uxc - ts_outx;\n";
+    pre += "      float ts_dy = ts_uyc - ts_outy;\n";
+    pre += "      float ts_qx = ts_ct * ts_dx + ts_st * ts_dy;\n";
+    pre += "      float ts_qy = -ts_st * ts_dx + ts_ct * ts_dy;\n";
+    pre += "      float ts_vx = ts_qx / (ts_scale * ts_stretch.x);\n";
+    pre += "      float ts_vy = ts_qy / (ts_scale * ts_stretch.y);\n";
+    pre += "      float ts_hitmask = max(abs(ts_vx), abs(ts_vy)) <= 1.0 ? 1.0 : 0.0;\n";
+    pre += "      if (!(ts_hitmask > 0.0)) { continue; }\n";
+    pre += emit_stamp(cn, vars, ext);
+    pre += "      float ts_a = ts_hitmask * ts_pat.a;\n";
+    pre += "      if (!(ts_a > 0.0)) { continue; }\n";
+    pre += "      float ts_ia = 1.0 - ts_a;\n";
+    pre += "      ts_acc_rgb = ts_pat.rgb * ts_a + ts_acc_rgb * ts_ia;\n";
+    pre += "      ts_acc_a = ts_a + ts_acc_a * ts_ia;\n";
+    pre += "      ts_acc_val = ts_value * ts_a + ts_acc_val * ts_ia;\n";
+    pre += "      ts_acc_pos = ts_center * ts_a + ts_acc_pos * ts_ia;\n";
+    pre += "      ts_acc_rot = ts_theta * ts_a + ts_acc_rot * ts_ia;\n";
+    pre += "      ts_acc_scl = ts_scale * sqrt(ts_stretch.x * ts_stretch.y) * ts_a + ts_acc_scl * ts_ia;\n";
+    pre += "      ts_acc_w = ts_a + ts_acc_w * ts_ia;\n";
+    pre += "  }\n";
+
+    for (int o = 0; o < int(cn.outputs.size()); o++) {
+      std::string body = pre;
+      body += "  float ts_la = ts_acc_a * ts_blend;\n";
+      body += "  float ts_alpha = ts_la + ts_bg.a * (1.0 - ts_la);\n";
+      switch (o) {
+        case 0:
+          body += "  vec3 ts_rgb = ts_alpha > 0.0 ? (ts_acc_rgb * ts_blend + ts_bg.rgb * ts_bg.a * (1.0 - ts_la)) / ts_alpha : vec3(0.0);\n";
+          body += "  return " + convert_expr("vec4(ts_rgb, ts_alpha)", VType::Color, cn.outputs[o]) + ";\n";
+          break;
+        case 1:
+          body += "  return " + convert_expr("ts_alpha", VType::Float, cn.outputs[o]) + ";\n";
+          break;
+        case 5:
+          body += "  float ts_val = ts_acc_a > 0.0 ? ts_acc_val / ts_acc_a : 0.0;\n";
+          body += "  return " + convert_expr("ts_val", VType::Float, cn.outputs[o]) + ";\n";
+          break;
+        case 2:
+          body += "  vec2 ts_pos = ts_acc_w > 0.0 ? ts_acc_pos / ts_acc_w : vec2(0.0);\n";
+          body += "  return " + convert_expr("vec3(ts_pos, 0.0)", VType::Vector, cn.outputs[o]) + ";\n";
+          break;
+        case 3:
+          body += "  float ts_rot = ts_acc_w > 0.0 ? ts_acc_rot / ts_acc_w : 0.0;\n";
+          body += "  return " + convert_expr("ts_rot", VType::Float, cn.outputs[o]) + ";\n";
+          break;
+        case 6:
+          body += "  vec3 n = mix(vec3(0.0, 0.0, 1.0), map_normal, ts_blend);\n";
+          body += "  n = dot(n,n) > 0.0 ? normalize(n) : vec3(0.0, 0.0, 1.0);\n";
+          body += "  return " + convert_expr("vec4(n * 0.5 + 0.5, 1.0)", VType::Color, cn.outputs[o]) + ";\n";
+          break;
+        case 7:
+          body += "  return " + convert_expr("map_height * ts_blend", VType::Float, cn.outputs[o]) + ";\n";
+          break;
+        default:
+          body += "  float ts_scl = ts_acc_w > 0.0 ? ts_acc_scl / ts_acc_w : 0.0;\n";
+          body += "  return " + convert_expr("ts_scl", VType::Float, cn.outputs[o]) + ";\n";
+          break;
+      }
+      out += begin(o);
+      out += decls;
+      out += body;
+      out += "}\n\n";
+    }
+  }
+
+  void emit_node(int idx, std::string &out)
+  {
+    const CNode &cn = prog_.nodes[idx];
+    const bNode *node = cn.node;
+    const int out_count = int(cn.outputs.size());
+    if (out_count == 0) {
+      return;
+    }
+    if (node->idname != nullptr && STREQ(node->idname, "TextureNodeParameter")) {
+      /* Inlined by resolve_input as a constant or parameter; no function is referenced. */
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_GPU_TEST) {
+      emit_gpu_test_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_BLUR) {
+      emit_blur_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_DIRT || node->type_legacy == TEX_NODE_EDGE_WEAR) {
+      emit_dirt_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_BILATERAL_BLUR) {
+      emit_bilateral_blur_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_DILATE_ERODE) {
+      emit_dilate_erode_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_FILTER) {
+      emit_filter_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_WARP) {
+      emit_warp_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_DIRECTIONAL_WARP) {
+      emit_directional_warp_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP) {
+      emit_multi_directional_warp_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_SLOPE_BLUR) {
+      emit_slope_blur_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_DISTANCE_TRANSFORM) {
+      /* Material code generation has no pixel grid; pass the mask through as a diagnostic
+       * fallback (same policy as COM01/COM02/COM03). */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.0" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "dt_in", decls);
+      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_BEVEL) {
+      /* Material code generation has no pixel grid; pass the mask through as a diagnostic
+       * fallback (same policy as DST01). */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.0" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "bv_in", decls);
+      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_DIRT || node->type_legacy == TEX_NODE_EDGE_WEAR) {
+      /* Material code generation has no pixel grid; pass the height through as a diagnostic
+       * fallback (same policy as COM01-COM04/DST01-DST03). */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.0" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "dirt_in", decls);
+      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_EDGE_DETECT) {
+      /* Material code generation has no pixel grid; pass the mask through as a diagnostic
+       * fallback (same policy as DST01/DST02). */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.0" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "ed_in", decls);
+      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_FLOOD_FILL) {
+      /* Material code generation has no pixel grid; pass the mask through as a diagnostic
+       * fallback (same policy as COM01/COM02/COM03/DST01). */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.0" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "ff_in", decls);
+      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR) {
+      /* Material code generation has no pixel grid; pass Background through as a diagnostic
+       * fallback (same policy as REG01/DST01). */
+      std::string decls;
+      const std::string in_val =
+          cn.inputs.size() > 3 ? read_input(cn.inputs[3], VType::Color, "co", "frc_in", decls) :
+                                 "vec4(0.0, 0.0, 0.0, 1.0)";
+      out += "vec4 " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT) {
+      /* Material code generation has no pixel grid; return the background value 0.0 as a
+       * diagnostic fallback (same policy as REG01/REG02/DST01). */
+      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += "  return " + convert_expr("0.0", VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_AUTO_LEVELS) {
+      /* Material code generation has no pixel grid; pass the color through as a diagnostic
+       * fallback (same policy as DST01/DST02/REG01). */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "vec4(0.0, 0.0, 0.0, 1.0)" :
+                                     read_input(cn.inputs[0], VType::Color, "co", "al_in", decls);
+      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_SCATTER) {
+      emit_grid_node(idx, cn, out);
+      return;
+    }
+
+    auto begin_fn = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    std::string decls;
+    std::vector<std::string> vars;
+    emit_inputs(cn, "co", decls, vars);
+
+    auto fn = [&](const int o, const std::string &body) {
+      out += begin_fn(o);
+      out += decls;
+      out += body;
+      out += "}\n\n";
+    };
+
+    if (gpu_node_is_modern_procedural(node)) {
+      auto input_var = [&](const char *ident, const int sock_type, const char *fallback) -> std::string {
+        int k = 0, found = -1, fb = -1;
+        const size_t ident_len = strlen(ident);
+        for (const bNodeSocket &sock : node->inputs) {
+          const bool exact = STREQ(sock.identifier, ident);
+          const bool prefixed = !exact && strncmp(sock.identifier, ident, ident_len) == 0 &&
+                                sock.identifier[ident_len] == ' ';
+          if ((exact || prefixed) && int(sock.type) == sock_type) {
+            if (!(sock.flag & SOCK_UNAVAIL)) {
+              found = k;
+              break;
+            }
+            if (fb < 0) {
+              fb = k;
+            }
+          }
+          k++;
+        }
+        const int idx = found >= 0 ? found : fb;
+        if (idx < 0 || idx >= int(vars.size())) {
+          return fallback;
+        }
+        return vars[idx];
+      };
+      auto output_index = [&](const char *ident, const int sock_type) -> int {
+        int k = 0, fb = -1;
+        for (const bNodeSocket &sock : node->outputs) {
+          if (STREQ(sock.identifier, ident) && int(sock.type) == sock_type) {
+            if (!(sock.flag & SOCK_UNAVAIL)) {
+              return k;
+            }
+            if (fb < 0) {
+              fb = k;
+            }
+          }
+          k++;
+        }
+        return fb;
+      };
+      int tile_flags = 0;
+      if (node->type_legacy >= TEX_NODE_MODERN_NOISE &&
+          node->type_legacy <= TEX_NODE_MODERN_CHECKER)
+      {
+        if (node->storage != nullptr) {
+          tile_flags = int(uint8_t(static_cast<const NodeTexBase *>(node->storage)->tile_flags));
+        }
+        else if (node->type_legacy == TEX_NODE_MODERN_WHITE_NOISE) {
+          tile_flags = node->custom2;
+        }
+      }
+
+      const int tile_axes_all = (tile_flags & TEX_TILE_ON) ? ((~tile_flags >> 1) & 7) : 0;
+
+      auto call_with_co = [](const std::string &call, const std::string &co_expr) {
+        std::string c = call;
+        const size_t pos = c.find("(co, ");
+        if (pos != std::string::npos) {
+          c.replace(pos, 5, "(" + co_expr + ", ");
+        }
+        return c;
+      };
+
+      auto emit_out = [&](const int o,
+                          const std::string &decls_extra,
+                          const std::string &call,
+                          const std::string &ret) {
+        if (o < 0) {
+          return;
+        }
+        std::string body = decls_extra;
+        std::string vector = "co";
+        if (tile_flags & TEX_TILE_ON) {
+          vector = "tile_co";
+          body += "  vec3 tile_co = co;\n";
+          const int disabled[] = {TEX_TILE_X_OFF, TEX_TILE_Y_OFF, TEX_TILE_Z_OFF};
+          for (int axis = 0; axis < 3; axis++) {
+            if (!(tile_flags & disabled[axis])) {
+              const std::string component = "tile_co[" + std::to_string(axis) + "]";
+              body += "  " + component + " -= 2.0 * floor((" + component + " + 1.0) * 0.5);\n";
+            }
+          }
+        }
+        body += "  " + call_with_co(call, vector);
+        body += "  return " + ret + ";\n";
+        fn(o, body);
+      };
+
+      switch (node->type_legacy) {
+        case TEX_NODE_MODERN_NOISE: {
+          const NodeTexNoise *tex = static_cast<const NodeTexNoise *>(node->storage);
+          const int dims = std::clamp(int(tex->dimensions), 1, 4);
+          int ti = std::clamp(int(tex->type), 0, 4);
+          static const char *names[5][4] = {
+              {"node_noise_tex_multi_fractal_1d",
+               "node_noise_tex_multi_fractal_2d",
+               "node_noise_tex_multi_fractal_3d",
+               "node_noise_tex_multi_fractal_4d"},
+              {"node_noise_tex_fbm_1d",
+               "node_noise_tex_fbm_2d",
+               "node_noise_tex_fbm_3d",
+               "node_noise_tex_fbm_4d"},
+              {"node_noise_tex_hybrid_multi_fractal_1d",
+               "node_noise_tex_hybrid_multi_fractal_2d",
+               "node_noise_tex_hybrid_multi_fractal_3d",
+               "node_noise_tex_hybrid_multi_fractal_4d"},
+              {"node_noise_tex_ridged_multi_fractal_1d",
+               "node_noise_tex_ridged_multi_fractal_2d",
+               "node_noise_tex_ridged_multi_fractal_3d",
+               "node_noise_tex_ridged_multi_fractal_4d"},
+              {"node_noise_tex_hetero_terrain_1d",
+               "node_noise_tex_hetero_terrain_2d",
+               "node_noise_tex_hetero_terrain_3d",
+               "node_noise_tex_hetero_terrain_4d"},
+          };
+          const std::string call = std::string(names[ti][dims - 1]) + "(co, " +
+              input_var("W", SOCK_FLOAT, "0.0") + ", " +
+              input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
+              input_var("Detail", SOCK_FLOAT, "2.0") + ", " +
+              input_var("Roughness", SOCK_FLOAT, "0.5") + ", " +
+              input_var("Lacunarity", SOCK_FLOAT, "2.0") + ", " +
+              input_var("Offset", SOCK_FLOAT, "0.0") + ", " +
+              input_var("Gain", SOCK_FLOAT, "1.0") + ", " +
+              input_var("Distortion", SOCK_FLOAT, "0.0") + ", " +
+              glsl_float(float((tex->normalize ? 1 : 0) +
+                               2 * (tile_axes_all & (dims == 2 ? 3 : dims == 1 ? 0 : 7)))) +
+              ", 1.0, nf_val, nf_col);\n";
+          const std::string decls_extra = "  float nf_val = 0.0;\n  vec4 nf_col = vec4(0.0);\n";
+          emit_out(output_index("Fac", SOCK_FLOAT), decls_extra, "  " + call, "nf_val");
+          emit_out(output_index("Color", SOCK_RGBA), decls_extra, "  " + call, "nf_col");
+          break;
+        }
+        case TEX_NODE_MODERN_VORONOI: {
+          const NodeTexVoronoi *tex = static_cast<const NodeTexVoronoi *>(node->storage);
+          const int dims = std::clamp(int(tex->dimensions), 1, 4);
+          static const char *feat_names[5] = {
+              "f1", "f2", "smooth_f1", "distance_to_edge", "n_sphere_radius"};
+          const int fi = std::clamp(int(tex->feature), 0, 4);
+          const std::string fname = std::string("node_tex_voronoi_") + feat_names[fi] + "_" +
+                                    std::to_string(dims) + "d";
+          const std::string call = fname + "(co, " +
+              input_var("W", SOCK_FLOAT, "0.0") + ", " +
+              input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
+              input_var("Detail", SOCK_FLOAT, "0.0") + ", " +
+              input_var("Roughness", SOCK_FLOAT, "0.5") + ", " +
+              input_var("Lacunarity", SOCK_FLOAT, "2.0") + ", " +
+              input_var("Smoothness", SOCK_FLOAT, "1.0") + ", " +
+              input_var("Exponent", SOCK_FLOAT, "0.5") + ", " +
+              input_var("Randomness", SOCK_FLOAT, "1.0") + ", " +
+              glsl_float(float(tex->distance +
+                               4 * (tile_axes_all & (dims == 1 ? 0 : dims == 2 ? 3 : 7)))) + ", " +
+              glsl_float(tex->normalize ? 1.0f : 0.0f) +
+              ", vo_dist, vo_col, vo_pos, vo_w, vo_rad);\n";
+          const std::string decls_extra =
+              "  float vo_dist = 0.0;\n  vec4 vo_col = vec4(0.0);\n  vec3 vo_pos = vec3(0.0);\n"
+              "  float vo_w = 0.0;\n  float vo_rad = 0.0;\n";
+          emit_out(output_index("Distance", SOCK_FLOAT), decls_extra, "  " + call, "vo_dist");
+          emit_out(output_index("Color", SOCK_RGBA), decls_extra, "  " + call, "vo_col");
+          emit_out(output_index("Position", SOCK_VECTOR), decls_extra, "  " + call, "vo_pos");
+          emit_out(output_index("W", SOCK_FLOAT), decls_extra, "  " + call, "vo_w");
+          emit_out(output_index("Radius", SOCK_FLOAT), decls_extra, "  " + call, "vo_rad");
+          break;
+        }
+        case TEX_NODE_MODERN_GABOR: {
+          const NodeTexGabor *tex = static_cast<const NodeTexGabor *>(node->storage);
+          std::string orient2d = input_var("Orientation", SOCK_FLOAT, "0.785398163");
+          std::string orient3d = input_var("Orientation", SOCK_VECTOR, "vec3(1.41421356, 1.41421356, 0.0)");
+          const std::string call = "node_tex_gabor(co, " +
+              input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
+              input_var("Frequency", SOCK_FLOAT, "2.0") + ", " +
+              input_var("Anisotropy", SOCK_FLOAT, "1.0") + ", " +
+              orient2d + ", " + orient3d + ", " +
+              glsl_float(float(tex->type)) + ", " +
+              glsl_float(float(tile_axes_all & 7)) + ", gb_val, gb_phase, gb_int);\n";
+          const std::string decls_extra =
+              "  float gb_val = 0.0;\n  float gb_phase = 0.0;\n  float gb_int = 0.0;\n";
+          emit_out(output_index("Value", SOCK_FLOAT), decls_extra, "  " + call, "gb_val");
+          emit_out(output_index("Phase", SOCK_FLOAT), decls_extra, "  " + call, "gb_phase");
+          emit_out(output_index("Intensity", SOCK_FLOAT), decls_extra, "  " + call, "gb_int");
+          break;
+        }
+        case TEX_NODE_MODERN_WHITE_NOISE: {
+          const int dims = std::clamp(int(node->custom1), 1, 4);
+          const std::string call = "node_white_noise_" + std::to_string(dims) + "d(co, " +
+              input_var("W", SOCK_FLOAT, "0.0") + ", " +
+              glsl_float(float(dims == 1 ? 0 : tile_axes_all)) + ", wn_val, wn_col);\n";
+          const std::string decls_extra = "  float wn_val = 0.0;\n  vec4 wn_col = vec4(0.0);\n";
+          emit_out(output_index("Value", SOCK_FLOAT), decls_extra, "  " + call, "wn_val");
+          emit_out(output_index("Color", SOCK_RGBA), decls_extra, "  " + call, "wn_col");
+          break;
+        }
+        case TEX_NODE_MODERN_WAVE: {
+          const NodeTexWave *tex = static_cast<const NodeTexWave *>(node->storage);
+          const std::string call = "node_tex_wave(co, " +
+              input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
+              input_var("Distortion", SOCK_FLOAT, "0.0") + ", " +
+              input_var("Detail", SOCK_FLOAT, "2.0") + ", " +
+              input_var("Detail Scale", SOCK_FLOAT, "1.0") + ", " +
+              input_var("Detail Roughness", SOCK_FLOAT, "0.5") + ", " +
+              input_var("Phase Offset", SOCK_FLOAT, "0.0") + ", " +
+              glsl_float(float(tex->wave_type)) + ", " +
+              glsl_float(float(tex->bands_direction)) + ", " +
+              glsl_float(float(tex->rings_direction)) + ", " +
+              glsl_float(float(tex->wave_profile)) + ", " +
+              glsl_float(float(tile_axes_all)) + ", wv_col, wv_fac);\n";
+          const std::string decls_extra = "  vec4 wv_col = vec4(0.0);\n  float wv_fac = 0.0;\n";
+          emit_out(output_index("Color", SOCK_RGBA), decls_extra, "  " + call, "wv_col");
+          emit_out(output_index("Fac", SOCK_FLOAT), decls_extra, "  " + call, "wv_fac");
+          break;
+        }
+        case TEX_NODE_MODERN_GRADIENT: {
+          const NodeTexGradient *tex = static_cast<const NodeTexGradient *>(node->storage);
+          const std::string call = "node_tex_gradient(co, " +
+              glsl_float(float(tex->gradient_type)) + ", " +
+              glsl_float(float(tile_axes_all)) + ", gr_col, gr_fac);\n";
+          const std::string decls_extra = "  vec4 gr_col = vec4(0.0);\n  float gr_fac = 0.0;\n";
+          emit_out(output_index("Color", SOCK_RGBA), decls_extra, "  " + call, "gr_col");
+          emit_out(output_index("Fac", SOCK_FLOAT), decls_extra, "  " + call, "gr_fac");
+          break;
+        }
+        case TEX_NODE_MODERN_MAGIC: {
+          const NodeTexMagic *tex = static_cast<const NodeTexMagic *>(node->storage);
+          const std::string call = "node_tex_magic(co, " +
+              input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
+              input_var("Distortion", SOCK_FLOAT, "1.0") + ", " +
+              glsl_float(float(tex->depth)) + ", " +
+              glsl_float(float(tile_axes_all)) + ", mg_col, mg_fac);\n";
+          const std::string decls_extra = "  vec4 mg_col = vec4(0.0);\n  float mg_fac = 0.0;\n";
+          emit_out(output_index("Color", SOCK_RGBA), decls_extra, "  " + call, "mg_col");
+          emit_out(output_index("Fac", SOCK_FLOAT), decls_extra, "  " + call, "mg_fac");
+          break;
+        }
+        case TEX_NODE_MODERN_BRICK: {
+          const NodeTexBrick *tex = static_cast<const NodeTexBrick *>(node->storage);
+          const std::string call = "node_tex_brick(co, " +
+              input_var("Color1", SOCK_RGBA, "vec4(0.8)") + ", " +
+              input_var("Color2", SOCK_RGBA, "vec4(0.2)") + ", " +
+              input_var("Mortar", SOCK_RGBA, "vec4(0.0, 0.0, 0.0, 1.0)") + ", " +
+              input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
+              input_var("Mortar Size", SOCK_FLOAT, "0.02") + ", " +
+              input_var("Mortar Smooth", SOCK_FLOAT, "0.1") + ", " +
+              input_var("Bias", SOCK_FLOAT, "0.0") + ", " +
+              input_var("Brick Width", SOCK_FLOAT, "0.5") + ", " +
+              input_var("Row Height", SOCK_FLOAT, "0.25") + ", " +
+              glsl_float(tex->offset) + ", " + glsl_float(float(tex->offset_freq)) + ", " +
+              glsl_float(tex->squash) + ", " + glsl_float(float(tex->squash_freq)) + ", " +
+              glsl_float(float(tile_axes_all)) + ", bk_col, bk_fac);\n";
+          const std::string decls_extra = "  vec4 bk_col = vec4(0.0);\n  float bk_fac = 0.0;\n";
+          emit_out(output_index("Color", SOCK_RGBA), decls_extra, "  " + call, "bk_col");
+          emit_out(output_index("Fac", SOCK_FLOAT), decls_extra, "  " + call, "bk_fac");
+          break;
+        }
+        case TEX_NODE_MODERN_VECTORMATH: {
+          static const char *op_names[30] = {
+              "vector_math_add", "vector_math_subtract", "vector_math_multiply",
+              "vector_math_divide", "vector_math_cross", "vector_math_project",
+              "vector_math_reflect", "vector_math_dot", "vector_math_distance",
+              "vector_math_length", "vector_math_scale", "vector_math_normalize",
+              "vector_math_snap", "vector_math_floor", "vector_math_ceil",
+              "vector_math_modulo", "vector_math_fraction", "vector_math_absolute",
+              "vector_math_minimum", "vector_math_maximum", "vector_math_wrap",
+              "vector_math_sine", "vector_math_cosine", "vector_math_tangent",
+              "vector_math_refract", "vector_math_faceforward", "vector_math_multiply_add",
+              "vector_math_power", "vector_math_sign", "vector_math_round"};
+          const int op = std::clamp(int(node->custom1), 0, 29);
+          const std::string call = std::string(op_names[op]) + "(" +
+              input_var("Vector", SOCK_VECTOR, "vec3(0.0)") + ", " +
+              input_var("Vector_001", SOCK_VECTOR, "vec3(0.0)") + ", " +
+              input_var("Vector_002", SOCK_VECTOR, "vec3(0.0)") + ", " +
+              input_var("Scale", SOCK_FLOAT, "1.0") + ", vm_vec, vm_val);\n";
+          const std::string decls_extra = "  vec3 vm_vec = vec3(0.0);\n  float vm_val = 0.0;\n";
+          emit_out(output_index("Vector", SOCK_VECTOR), decls_extra, "  " + call, "vm_vec");
+          emit_out(output_index("Value", SOCK_FLOAT), decls_extra, "  " + call, "vm_val");
+          break;
+        }
+        case TEX_NODE_MODERN_CHECKER: {
+          const std::string call = "node_tex_checker(co, " +
+              input_var("Color1", SOCK_RGBA, "vec4(0.8)") + ", " +
+              input_var("Color2", SOCK_RGBA, "vec4(0.2)") + ", " +
+              input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
+              glsl_float(float(tile_axes_all)) + ", ck_col, ck_fac);\n";
+          const std::string decls_extra = "  vec4 ck_col = vec4(0.0);\n  float ck_fac = 0.0;\n";
+          emit_out(output_index("Color", SOCK_RGBA), decls_extra, "  " + call, "ck_col");
+          emit_out(output_index("Fac", SOCK_FLOAT), decls_extra, "  " + call, "ck_fac");
+          break;
+        }
+        default:
+          break;
+      }
+      return;
+    }
+
+    switch (node->type_legacy) {
+      case TEX_NODE_RANDOM_TRANSFORM: {
+        if (vars.size() < 9) {
+          fn(0, "  return vec3(0.0);\n");
+          break;
+        }
+        const bool rt_has_ext = vars.size() >= 12;
+        const std::string rt_pivot = rt_has_ext ? vars[9] : std::string("vec3(0.0)");
+        const std::string rt_trans = rt_has_ext ? vars[10] : std::string("vec3(0.0)");
+        const std::string rt_rstep_in = rt_has_ext ? vars[11] : std::string("0.0");
+        const int rt_custom1 = int(node->custom1);
+        const bool rt_per_axis = (rt_custom1 & 1) != 0;
+        const bool rt_mirror = (rt_custom1 & 2) != 0;
+        const NodeTexBase *base = static_cast<const NodeTexBase *>(node->storage);
+        const int tile_flags = base != nullptr ? int(base->tile_flags) : 0;
+        /* An unlinked Vector socket samples the implicit procedural coordinate. */
+        const std::string coord = cn.inputs[0].is_const ? std::string("co") : vars[0];
+
+        std::string body;
+        body += "  vec3 rcoord = " + coord + ";\n";
+        if (tile_flags & TEX_TILE_ON) {
+          if ((tile_flags & TEX_TILE_X_OFF) == 0) {
+            body += "  rcoord.x -= 2.0 * floor((rcoord.x + 1.0) * 0.5);\n";
+          }
+          if ((tile_flags & TEX_TILE_Y_OFF) == 0) {
+            body += "  rcoord.y -= 2.0 * floor((rcoord.y + 1.0) * 0.5);\n";
+          }
+        }
+        body += "  float rtx = max(" + vars[1] + ".x, 1.0);\n";
+        body += "  float rty = max(" + vars[1] + ".y, 1.0);\n";
+        body += "  float rstepx = 2.0 / rtx;\n";
+        body += "  float rstepy = 2.0 / rty;\n";
+        body += "  float rcellx = floor((rcoord.x + 1.0) * 0.5 * rtx);\n";
+        body += "  float rcelly = floor((rcoord.y + 1.0) * 0.5 * rty);\n";
+        body += "  float rcenterx = -1.0 + (rcellx + 0.5) * rstepx;\n";
+        body += "  float rcentery = -1.0 + (rcelly + 0.5) * rstepy;\n";
+        /* Exact integer hash modulo 2048 = 2^11 (all intermediates below 2^24). Each temporary
+         * gets a unique name so the emitted GLSL has no self-referencing declarations. */
+        int rt_tmp = 0;
+        auto rt_new = [&](const char *prefix) {
+          return std::string(prefix) + std::to_string(rt_tmp++);
+        };
+        auto emit_mod = [&](const std::string &src) -> std::string {
+          const std::string dst = rt_new("rm");
+          body += "  float " + dst + " = " + src + " - 2048.0 * floor(" + src + " / 2048.0);\n";
+          return dst;
+        };
+        auto emit_mix = [&](const std::string &src) -> std::string {
+          const std::string tmp = rt_new("rq");
+          const std::string dst = rt_new("rm");
+          body += "  float " + tmp + " = " + src + " * " + src + " + 3.0 * " + src +
+                  " + 7.0;\n";
+          body += "  float " + dst + " = " + tmp + " - 2048.0 * floor(" + tmp + " / 2048.0);\n";
+          return dst;
+        };
+        const std::string rhx = emit_mod("rcellx");
+        const std::string rhy = emit_mod("rcelly");
+        const std::string rseed_in = rt_new("rs");
+        body += "  float " + rseed_in + " = floor(" + vars[2] + ");\n";
+        const std::string rhs = emit_mod(rseed_in);
+        const std::string rh_t0 = rt_new("rh");
+        body += "  float " + rh_t0 + " = " + rhx + " * 1733.0 + 17.0;\n";
+        const std::string rh0 = emit_mod(rh_t0);
+        const std::string rh_t1 = rt_new("rh");
+        body += "  float " + rh_t1 + " = " + rh0 + " + " + rhy + " * 4051.0;\n";
+        const std::string rh1 = emit_mod(rh_t1);
+        const std::string rh_t2 = rt_new("rh");
+        body += "  float " + rh_t2 + " = " + rh1 + " + " + rhs + " * 2137.0;\n";
+        const std::string rh2 = emit_mix(emit_mix(emit_mix(emit_mod(rh_t2))));
+        auto emit_channel = [&](const float offset) -> std::string {
+          const std::string shifted = rt_new("rc");
+          body += "  float " + shifted + " = " + rh2 + " + " + glsl_float(offset) + ";\n";
+          const std::string mixed = emit_mix(emit_mod(shifted));
+          const std::string value = rt_new("rr");
+          body += "  float " + value + " = " + mixed + " / 2048.0;\n";
+          return value;
+        };
+        const std::string rr_offx = emit_channel(101.0f);
+        const std::string rr_offy = emit_channel(2029.0f);
+        const std::string rr_rot = emit_channel(3001.0f);
+        const std::string rr_scl = emit_channel(717.0f);
+        body += "  float roffx = " + vars[3] + ".x + (" + vars[4] + ".x - " + vars[3] +
+                ".x) * " + rr_offx + ";\n";
+        body += "  float roffy = " + vars[3] + ".y + (" + vars[4] + ".y - " + vars[3] +
+                ".y) * " + rr_offy + ";\n";
+        body += "  float rrot = " + vars[5] + " + (" + vars[6] + " - " + vars[5] + ") * " +
+                rr_rot + ";\n";
+        /* Quantized rotation: round to the nearest multiple of Rotation Step when positive. */
+        body += "  float rstep = " + rt_rstep_in + ";\n";
+        body += "  if (rstep > 0.0) { rrot = floor(rrot / rstep + 0.5) * rstep; }\n";
+        body += "  float rscl = max(" + vars[7] + " + (" + vars[8] + " - " + vars[7] + ") * " +
+                rr_scl + ", 1.0e-4);\n";
+        body += "  float rsclx = rscl;\n";
+        body += "  float rscly = rscl;\n";
+        if (rt_per_axis) {
+          /* Independent Y scale channel (same seed family, offset 1237, like cell_channel). */
+          const std::string rr_scly = emit_channel(1237.0f);
+          body += "  rscly = max(" + vars[7] + " + (" + vars[8] + " - " + vars[7] + ") * " +
+                  rr_scly + ", 1.0e-4);\n";
+        }
+        body += "  float rdx = rcoord.x - rcenterx - roffx - " + rt_trans + ".x - " + rt_pivot +
+                ".x;\n";
+        body += "  float rdy = rcoord.y - rcentery - roffy - " + rt_trans + ".y - " + rt_pivot +
+                ".y;\n";
+        if (rt_mirror) {
+          /* Mirror sign is 1 - 2 * floor(channel * 2): +1 below 0.5, -1 at or above 0.5. */
+          const std::string rr_mirx = emit_channel(1601.0f);
+          const std::string rr_miry = emit_channel(1907.0f);
+          body += "  rdx *= 1.0 - 2.0 * floor(" + rr_mirx + " * 2.0);\n";
+          body += "  rdy *= 1.0 - 2.0 * floor(" + rr_miry + " * 2.0);\n";
+        }
+        body += "  float rcos = cos(rrot);\n";
+        body += "  float rsin = sin(rrot);\n";
+        body += "  float rlx = rcos * rdx + rsin * rdy;\n";
+        body += "  float rly = -rsin * rdx + rcos * rdy;\n";
+        body += "  return vec3(rlx / rsclx + " + rt_pivot + ".x, rly / rscly + " + rt_pivot +
+                ".y, rcoord.z);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_PATTERN: {
+        if (vars.size() < 6) {
+          fn(0, "  return 0.0;\n");
+          break;
+        }
+        const int kind = std::clamp(int(node->custom1), 0, int(TEX_PATTERN_MAX) - 1);
+        /* An unlinked Vector socket samples the implicit procedural coordinate. */
+        const std::string coord = cn.inputs[0].is_const ? std::string("co") : vars[0];
+
+        std::string body;
+        body += "  float ptx = " + coord + ".x;\n";
+        body += "  float pty = " + coord + ".y;\n";
+        if (kind == TEX_PATTERN_CHECKER) {
+          body += "  float ptnx = 2.0 * clamp(floor(" + vars[1] +
+                  " * 0.5 + 0.5), 1.0, 32.0);\n";
+          body += "  float ptny = 2.0 * clamp(floor(" + vars[2] +
+                  " * 0.5 + 0.5), 1.0, 32.0);\n";
+        }
+        else if (kind == TEX_PATTERN_BRICKS) {
+          body += "  float ptnx = clamp(floor(" + vars[1] + " + 0.5), 1.0, 64.0);\n";
+          body += "  float ptny = 2.0 * clamp(floor(" + vars[2] +
+                  " * 0.5 + 0.5), 1.0, 32.0);\n";
+        }
+        else {
+          body += "  float ptnx = clamp(floor(" + vars[1] + " + 0.5), 1.0, 64.0);\n";
+          body += "  float ptny = clamp(floor(" + vars[2] + " + 0.5), 1.0, 64.0);\n";
+        }
+        body += "  float ptqx = ptx * 0.5 * ptnx;\n";
+        body += "  float ptqy = pty * 0.5 * ptny;\n";
+        body += "  float ptsoft = " + vars[5] + ";\n";
+
+        if (kind >= TEX_PATTERN_STRIPES) {
+          auto pv = [&](const int k, const char *fallback) -> std::string {
+            return (k >= 0 && k < int(vars.size()) && !vars[k].empty()) ? vars[k] :
+                                                                          std::string(fallback);
+          };
+          const std::string phase = pv(6, "0.0");
+          const std::string orientation = pv(7, "0.0");
+          const std::string contrast = pv(8, "0.5");
+          const std::string width_expr = "clamp(" + vars[4] + ", 0.0, 1.0)";
+          const std::string soft_expr = "ptsoft";
+          body += "  float ptph = " + phase + ";\n";
+          body += "  float ptturn = floor(" + orientation + " * (1.0 / 90.0) + 0.5);\n";
+          body += "  float ptq = ptturn - 4.0 * floor(ptturn * 0.25);\n";
+          body += "  float ptax;\n  float ptay;\n";
+          body += "  if (ptq < 0.5) { ptax = ptqx; ptay = ptqy; }\n";
+          body += "  else if (ptq < 1.5) { ptax = ptqy; ptay = -ptqx; }\n";
+          body += "  else if (ptq < 2.5) { ptax = -ptqx; ptay = -ptqy; }\n";
+          body += "  else { ptax = -ptqy; ptay = ptqx; }\n";
+          body += "  ptax += ptph;\n";
+          body += "  float pthalf = 0.5 * " + width_expr + ";\n";
+          body += "  float ptfx = ptax - floor(ptax);\n";
+          body += "  float ptfy = ptay - floor(ptay);\n";
+          body += "  float ptux = ptfx - 0.5;\n";
+          body += "  float ptuy = ptfy - 0.5;\n";
+          body += "  float ptv = 0.0;\n";
+          if (kind == TEX_PATTERN_MOTIF) {
+            const int raw_motif = int(node->custom2);
+            const int motif = (raw_motif == int(TEX_SHAPE_CIRCLE) ||
+                               raw_motif == int(TEX_SHAPE_DIAMOND) ||
+                               raw_motif == int(TEX_SHAPE_HEXAGON) ||
+                               raw_motif == int(TEX_SHAPE_STAR) ||
+                               raw_motif == int(TEX_SHAPE_CROSS) ||
+                               raw_motif == int(TEX_SHAPE_RING) ||
+                               raw_motif == int(TEX_SHAPE_CRESCENT) ||
+                               raw_motif == int(TEX_SHAPE_ARROW)) ?
+                                  raw_motif :
+                                  int(TEX_SHAPE_STAR);
+            body += "  BlShapeParams ptsp;\n";
+            body += "  ptsp.shape = " + std::to_string(motif) + ";\n";
+            body += "  ptsp.tile_flags = 0;\n";
+            body += "  ptsp.position = vec2(0.0, 0.0);\n";
+            body += "  float ptsz = max(pthalf, 0.05);\n";
+            body += "  ptsp.size = vec2(ptsz, ptsz);\n";
+            body += "  ptsp.rotation = 0.0;\n";
+            body += "  ptsp.softness = " + soft_expr + ";\n";
+            body += "  ptsp.sides = 6.0;\n";
+            body += "  ptsp.points = 5.0;\n";
+            body += "  ptsp.inner_radius = 0.5;\n";
+            body += "  ptsp.outer_radius = 1.0;\n";
+            body += "  ptsp.roundness = 0.0;\n";
+            body += "  ptsp.corner_radius = 0.25;\n";
+            body += "  ptsp.thickness = 0.25;\n";
+            body += "  ptsp.start_angle = 0.0;\n";
+            body += "  ptsp.sweep_angle = 3.141592653589793;\n";
+            body += "  ptsp.offset = 0.0;\n";
+            body += "  ptsp.falloff = 1.0;\n";
+            body += "  ptsp.profile_height = 1.0;\n";
+            body += "  ptsp.sharpness = 2.0;\n";
+            body += "  ptsp.sigma = 0.25;\n";
+            body += "  ptsp.intensity = 1.0;\n";
+            body += "  ptsp.phase = 0.0;\n";
+            body += "  ptsp.repetitions = 4.0;\n";
+            body += "  ptsp.frequency = 2.0;\n";
+            body += "  ptsp.amplitude = 0.25;\n";
+            body += "  ptsp.contrast = 0.5;\n";
+            body += "  ptsp.distribution = 0.5;\n";
+            body += "  ptsp.exponent = 2.0;\n";
+            body += "  ptsp.bevel_width = 0.15;\n";
+            body += "  ptsp.bevel_profile = 0.5;\n";
+            body += "  ptsp.head_width = 0.6;\n";
+            body += "  ptsp.head_length = 0.4;\n";
+            body += "  ptsp.shaft_width = 0.3;\n";
+            body += "  ptv = bl_shape_eval(vec2(ptux, ptuy), ptsp).x;\n";
+          }
+          else {
+            body += "  float ptd = 0.0;\n";
+            switch (kind) {
+              case TEX_PATTERN_STRIPES:
+                body += "  ptd = max(pthalf - abs(ptux), 0.35 * pthalf - (0.5 - abs(ptux)));\n";
+                break;
+              case TEX_PATTERN_WAVES:
+                body += "  float pty0 = 0.25 * sin(6.28318530717958647692 * ptfx);\n";
+                body += "  ptd = pthalf - abs(ptuy - pty0);\n";
+                break;
+              case TEX_PATTERN_ZIGZAG:
+                body += "  float ptz0 = 0.25 * (2.0 * abs(2.0 * ptfx - 1.0) - 1.0);\n";
+                body += "  ptd = pthalf - abs(ptuy - ptz0);\n";
+                break;
+              case TEX_PATTERN_RETICLE:
+                body += "  float ptfw = 0.25 * pthalf;\n";
+                body += "  float ptfx2 = ptfw - (0.5 - abs(ptux));\n";
+                body += "  float ptfy2 = ptfw - (0.5 - abs(ptuy));\n";
+                body += "  float ptarm = 0.35 * pthalf;\n";
+                body += "  float ptch = min(ptarm - abs(ptux), 0.25 - abs(ptuy));\n";
+                body += "  float ptcv = min(0.25 - abs(ptux), ptarm - abs(ptuy));\n";
+                body += "  ptd = max(max(ptfx2, ptfy2), max(ptch, ptcv));\n";
+                break;
+              case TEX_PATTERN_TRI_GRID:
+                body += "  float ptdg2 = max(pthalf - abs(ptux), pthalf - abs(ptuy));\n";
+                body += "  float ptdsum = ptax + ptay;\n";
+                body += "  float ptdfs = ptdsum - floor(ptdsum);\n";
+                body += "  float ptdd = pthalf - min(ptdfs, 1.0 - ptdfs);\n";
+                body += "  ptd = max(ptdg2, ptdd);\n";
+                break;
+              default:
+                break;
+            }
+            body += "  if (ptsoft <= " + glsl_float(1.0e-6f) +
+                    ") { ptv = ptd > 0.0 ? 1.0 : 0.0; }\n";
+            body += "  else {\n";
+            body += "    float ptt = clamp(0.5 + ptd / ptsoft, 0.0, 1.0);\n";
+            body += "    ptv = ptt * ptt * (3.0 - 2.0 * ptt);\n";
+            body += "  }\n";
+          }
+          body += "  float ptcontrast = exp2((clamp(" + contrast +
+                  ", 0.0, 1.0) - 0.5) * 4.0);\n";
+          body += "  return clamp(0.5 + (ptv - 0.5) * ptcontrast, 0.0, 1.0);\n";
+          fn(0, body);
+          break;
+        }
+
+        if (kind == TEX_PATTERN_CHECKER) {
+          body += "  float ptcx = floor(ptqx);\n";
+          body += "  float ptcy = floor(ptqy);\n";
+          body += "  float ptpx = ptcx - 2.0 * floor(ptcx * 0.5);\n";
+          body += "  float ptpy = ptcy - 2.0 * floor(ptcy * 0.5);\n";
+          body += "  float ptux = (ptqx - ptcx) - 0.5;\n";
+          body += "  float ptuy = (ptqy - ptcy) - 0.5;\n";
+          body += "  float ptedge = 0.5 - max(abs(ptux), abs(ptuy));\n";
+          body += "  float ptodd = abs(ptpx - ptpy) > 0.5 ? 1.0 : 0.0;\n";
+          body += "  if (ptsoft <= " + glsl_float(1.0e-6f) + ") { return ptodd; }\n";
+          body += "  float ptt = clamp(ptedge / ptsoft, 0.0, 1.0);\n";
+          body += "  float pts = ptt * ptt * (3.0 - 2.0 * ptt);\n";
+          body += "  return 0.5 + (ptodd - 0.5) * pts;\n";
+          fn(0, body);
+          break;
+        }
+
+        if (kind == TEX_PATTERN_BRICKS) {
+          body += "  float ptrow = floor(ptqy);\n";
+          body += "  float ptpar = ptrow - 2.0 * floor(ptrow * 0.5);\n";
+          body += "  float ptsx = ptqx - ptpar * (" + vars[3] + ");\n";
+          body += "  float ptfx = ptsx - floor(ptsx);\n";
+        }
+        else {
+          body += "  float ptfx = ptqx - floor(ptqx);\n";
+        }
+        body += "  float ptfy = ptqy - floor(ptqy);\n";
+        body += "  float ptux = ptfx - 0.5;\n";
+        body += "  float ptuy = ptfy - 0.5;\n";
+        body += "  float pthalf = 0.5 * clamp(" + vars[4] + ", 0.0, 1.0);\n";
+        body += "  float ptd = 0.0;\n";
+        switch (kind) {
+          case TEX_PATTERN_BRICKS:
+            body += "  ptd = min(pthalf - abs(ptux), pthalf - abs(ptuy));\n";
+            break;
+          case TEX_PATTERN_DIAMOND:
+            body += "  ptd = pthalf - (abs(ptux) + abs(ptuy));\n";
+            break;
+          case TEX_PATTERN_LINES_H:
+            body += "  ptd = pthalf - abs(ptuy);\n";
+            break;
+          case TEX_PATTERN_LINES_V:
+            body += "  ptd = pthalf - abs(ptux);\n";
+            break;
+          case TEX_PATTERN_GRID:
+            body += "  ptd = max(pthalf - abs(ptux), pthalf - abs(ptuy));\n";
+            break;
+          case TEX_PATTERN_DOTS:
+            body += "  ptd = pthalf - sqrt(ptux * ptux + ptuy * ptuy);\n";
+            break;
+          case TEX_PATTERN_DIAGONAL:
+            body += "  float ptsdiag = ptqx + ptqy;\n";
+            body += "  float ptdf = ptsdiag - floor(ptsdiag);\n";
+            body += "  ptd = pthalf - abs(ptdf - 0.5);\n";
+            break;
+          default:
+            break;
+        }
+        body += "  if (ptsoft <= " + glsl_float(1.0e-6f) +
+                ") { return ptd > 0.0 ? 1.0 : 0.0; }\n";
+        body += "  float ptt = clamp(0.5 + ptd / ptsoft, 0.0, 1.0);\n";
+        body += "  return ptt * ptt * (3.0 - 2.0 * ptt);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_SHAPE: {
+        if (out_count <= 0) {
+          break;
+        }
+        const NodeTexBase *shape_base = static_cast<const NodeTexBase *>(node->storage);
+        const int shape_tile = shape_base != nullptr ? int(shape_base->tile_flags) : 0;
+        const bool shape_invert = shape_base != nullptr && shape_base->invert != 0;
+        const int shape_id = std::clamp(int(node->custom1), int(TEX_SHAPE_CIRCLE), int(TEX_SHAPE_MAX) - 1);
+        const std::string shape_coord = cn.inputs[0].is_const ? std::string("co") : vars[0];
+        auto shape_v = [&](const int k) -> std::string {
+          return (k >= 0 && k < int(vars.size()) && !vars[k].empty()) ? vars[k] : std::string("0.0");
+        };
+        auto shape_vec = [&](const int k) -> std::string {
+          if (k >= 0 && k < int(vars.size()) && !vars[k].empty()) {
+            return vars[k];
+          }
+          return std::string("vec3(0.0)");
+        };
+        std::string shape_pre;
+        shape_pre += "  BlShapeParams sp;\n";
+        shape_pre += "  sp.shape = " + std::to_string(shape_id) + ";\n";
+        shape_pre += "  sp.tile_flags = " + std::to_string(shape_tile) + ";\n";
+        shape_pre += "  sp.position = vec2((" + shape_vec(1) + ").x, (" + shape_vec(1) + ").y);\n";
+        shape_pre += "  sp.size = vec2((" + shape_vec(2) + ").x, (" + shape_vec(2) + ").y);\n";
+        shape_pre += "  sp.rotation = " + shape_v(3) + ";\n";
+        shape_pre += "  sp.softness = " + shape_v(4) + ";\n";
+        shape_pre += "  sp.sides = " + shape_v(5) + ";\n";
+        shape_pre += "  sp.points = " + shape_v(6) + ";\n";
+        shape_pre += "  sp.inner_radius = " + shape_v(7) + ";\n";
+        shape_pre += "  sp.outer_radius = " + shape_v(8) + ";\n";
+        shape_pre += "  sp.roundness = " + shape_v(9) + ";\n";
+        shape_pre += "  sp.corner_radius = " + shape_v(10) + ";\n";
+        shape_pre += "  sp.thickness = " + shape_v(11) + ";\n";
+        shape_pre += "  sp.start_angle = " + shape_v(12) + ";\n";
+        shape_pre += "  sp.sweep_angle = " + shape_v(13) + ";\n";
+        shape_pre += "  sp.offset = " + shape_v(14) + ";\n";
+        shape_pre += "  sp.falloff = " + shape_v(15) + ";\n";
+        shape_pre += "  sp.profile_height = " + shape_v(16) + ";\n";
+        shape_pre += "  sp.sharpness = " + shape_v(17) + ";\n";
+        shape_pre += "  sp.sigma = " + shape_v(18) + ";\n";
+        shape_pre += "  sp.intensity = " + shape_v(19) + ";\n";
+        shape_pre += "  sp.phase = " + shape_v(20) + ";\n";
+        shape_pre += "  sp.repetitions = " + shape_v(21) + ";\n";
+        shape_pre += "  sp.frequency = " + shape_v(22) + ";\n";
+        shape_pre += "  sp.amplitude = " + shape_v(23) + ";\n";
+        shape_pre += "  sp.contrast = " + shape_v(24) + ";\n";
+        shape_pre += "  sp.distribution = " + shape_v(25) + ";\n";
+        shape_pre += "  sp.exponent = " + shape_v(26) + ";\n";
+        shape_pre += "  sp.bevel_width = " + shape_v(27) + ";\n";
+        shape_pre += "  sp.bevel_profile = " + shape_v(28) + ";\n";
+        shape_pre += "  sp.head_width = " + shape_v(29) + ";\n";
+        shape_pre += "  sp.head_length = " + shape_v(30) + ";\n";
+        shape_pre += "  sp.shaft_width = " + shape_v(31) + ";\n";
+        shape_pre += "  vec2 scol = vec2((" + shape_coord + ").x, (" + shape_coord + ").y);\n";
+        for (int o = 0; o < out_count && o < 4; o++) {
+          std::string body = shape_pre;
+          if (o == 0) {
+            body += shape_invert ? "  return 1.0 - bl_shape_eval(scol, sp).x;\n" :
+                                   "  return bl_shape_eval(scol, sp).x;\n";
+          }
+          else if (o == 1) {
+            body += shape_invert ? "  return -bl_shape_eval(scol, sp).y;\n" :
+                                   "  return bl_shape_eval(scol, sp).y;\n";
+          }
+          else if (o == 2) {
+            body += "  return bl_shape_eval(scol, sp).z;\n";
+          }
+          else {
+            body += "  vec2 slu = bl_shape_local(scol, sp);\n  return vec3(slu.x, slu.y, 0.0);\n";
+          }
+          fn(o, body);
+        }
+        break;
+      }
+      case TEX_NODE_POLYGON: {
+        if (vars.size() < 4 || out_count < 2) {
+          if (out_count > 0) {
+            fn(0, "  return 0.0;\n");
+          }
+          if (out_count > 1) {
+            fn(1, "  return 0.0;\n");
+          }
+          break;
+        }
+        const texture_polygon::PolygonConstants pc =
+            texture_polygon::polygon_constants(int(node->custom2));
+        const int tiling = texture_polygon::clamp_tiling(int(node->custom1));
+        const NodeTexBase *polygon_base = static_cast<const NodeTexBase *>(node->storage);
+        const bool polygon_invert = polygon_base != nullptr && polygon_base->invert != 0;
+        const std::string tiling_text = glsl_float(float(tiling));
+
+        std::string setup;
+        setup += "  float ptx = (co.x + 1.0) * 0.5 * " + tiling_text + ";\n";
+        setup += "  ptx = 2.0 * (ptx - floor(ptx)) - 1.0;\n";
+        setup += "  float pty = (co.y + 1.0) * 0.5 * " + tiling_text + ";\n";
+        setup += "  pty = 2.0 * (pty - floor(pty)) - 1.0;\n";
+        setup += "  vec2 pp = vec2(ptx, pty);\n";
+        const std::string cos_half = glsl_float(pc.cos_half);
+        const std::string sin_half = glsl_float(pc.sin_half);
+        setup += "  float pr = clamp(abs(" + vars[0] + "), 0.0, 1.0);\n";
+        setup += "  float pcorner = clamp(" + vars[2] + ", 0.0, pr * " + cos_half + ");\n";
+        setup += "  float pinner = max(pr - pcorner / " + cos_half + ", 0.0);\n";
+        setup += "  float pangle = atan(pp.y, pp.x) - (" + vars[1] + " + " +
+                 glsl_float(pc.rotation_offset) + ");\n";
+        setup += "  float pm = pangle - " + glsl_float(pc.sector) + " * floor(pangle / " +
+                 glsl_float(pc.sector) + ");\n";
+        setup += "  pm = min(pm, " + glsl_float(pc.sector) + " - pm);\n";
+        setup += "  float prho = length(pp);\n";
+        setup += "  vec2 pq = vec2(cos(pm), sin(pm)) * prho;\n";
+        setup += "  float pdline = dot(pq, vec2(" + cos_half + ", " + sin_half + ")) - pinner * " +
+                 cos_half + ";\n";
+        setup += "  float pproj = dot(pq, vec2(" + glsl_float(-pc.sin_half) + ", " + cos_half +
+                 "));\n";
+        setup += "  float pu = clamp(pproj, -pinner * " + sin_half + ", 0.0);\n";
+        setup += "  vec2 pdv = pdline * vec2(" + cos_half + ", " + sin_half + ") + (pproj - pu) * vec2(" +
+                 glsl_float(-pc.sin_half) + ", " + cos_half + ");\n";
+        setup += "  float pinner_d = length(pdv);\n";
+        setup += "  float sdf = (pdline < 0.0 ? -pinner_d : pinner_d) - pcorner;\n";
+        if (polygon_invert) {
+          /* Invert swaps inside and outside: complement the mask through the negated field. */
+          setup += "  sdf = -sdf;\n";
+        }
+
+        std::string mask_body = setup;
+        mask_body += "  float soft = " + vars[3] + ";\n";
+        mask_body += "  if (soft <= " + glsl_float(1.0e-6f) +
+                     ") { return sdf <= 0.0 ? 1.0 : 0.0; }\n";
+        mask_body += "  float t = clamp(0.5 - sdf / soft, 0.0, 1.0);\n";
+        mask_body += "  return t * t * (3.0 - 2.0 * t);\n";
+        fn(0, mask_body);
+        fn(1, setup + "  return sdf;\n");
+        break;
+      }
+      case TEX_NODE_COORD: {
+        fn(0, "  return co;\n");
+        break;
+      }
+      case TEX_NODE_CHECKER: {
+        fn(0,
+           "  float sz = " + vars[2] + ";\n"
+           "  int xi = int(abs(floor(0.00001 + co.x / sz)));\n"
+           "  int yi = int(abs(floor(0.00001 + co.y / sz)));\n"
+           "  int zi = int(abs(floor(0.00001 + co.z / sz)));\n"
+           "  if ((xi % 2 == yi % 2 ? 1 : 0) == (zi % 2)) { return " + vars[0] + "; }\n"
+           "  return " + vars[1] + ";\n");
+        break;
+      }
+      case TEX_NODE_MATH: {
+        fn(0, math_body(node, vars));
+        break;
+      }
+      case TEX_NODE_MIX_RGB: {
+        std::string body;
+        body += "  float fac = " + vars[0] + ";\n";
+        body += "  vec4 col1 = " + vars[1] + ";\n";
+        body += "  vec4 col2 = " + vars[2] + ";\n";
+        if (node->custom2 & 1) {
+          body += "  fac *= col2.a;\n";
+        }
+        body += "  fac = clamp(fac, 0.0, 1.0);\n";
+        body += "  return bl_ramp_blend(" + std::to_string(int(node->custom1)) +
+                ", col1, fac, col2);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_COMBINE_COLOR: {
+        std::string body;
+        body += "  float r = " + vars[0] + ";\n";
+        body += "  float g = " + vars[1] + ";\n";
+        body += "  float b = " + vars[2] + ";\n";
+        body += "  float a = " + vars[3] + ";\n";
+        if (node->custom1 == NODE_COMBSEP_COLOR_HSV) {
+          body += "  vec3 rgb = bl_hsv_to_rgb(r, g, b);\n";
+          body += "  return vec4(rgb, a);\n";
+        }
+        else if (node->custom1 == NODE_COMBSEP_COLOR_HSL) {
+          body += "  vec3 rgb = bl_hsl_to_rgb(r, g, b);\n";
+          body += "  return vec4(rgb, a);\n";
+        }
+        else {
+          body += "  return vec4(r, g, b, a);\n";
+        }
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_SEPARATE_COLOR: {
+        for (int o = 0; o < out_count && o < 4; o++) {
+          std::string body;
+          body += "  vec4 c = " + vars[0] + ";\n";
+          if (node->custom1 == NODE_COMBSEP_COLOR_HSV) {
+            body += "  c.rgb = bl_rgb_to_hsv(c.r, c.g, c.b);\n";
+          }
+          else if (node->custom1 == NODE_COMBSEP_COLOR_HSL) {
+            body += "  c.rgb = bl_rgb_to_hsl(c.r, c.g, c.b);\n";
+          }
+          const char *comp = o == 0 ? "r" : o == 1 ? "g" : o == 2 ? "b" : "a";
+          body += std::string("  return c.") + comp + ";\n";
+          fn(o, body);
+        }
+        break;
+      }
+      case TEX_NODE_RGBTOBW: {
+        fn(0, "  return dot(" + vars[0] + ".rgb, bl_luminance());\n");
+        break;
+      }
+      case TEX_NODE_HUE_SAT: {
+        std::string body;
+        body += "  float hue = " + vars[0] + ";\n";
+        body += "  float sat = " + vars[1] + ";\n";
+        body += "  float val = " + vars[2] + ";\n";
+        body += "  float fac = " + vars[3] + ";\n";
+        body += "  vec4 col = " + vars[4] + ";\n";
+        body += "  hue += 0.5;\n";
+        body += "  vec4 outcol = col;\n";
+        body += "  if (fac != 0.0 && (hue != 0.5 || sat != 1.0 || val != 1.0)) {\n";
+        body += "    vec3 hsv = bl_rgb_to_hsv(col.r, col.g, col.b);\n";
+        body += "    hsv.x += (hue - 0.5);\n";
+        body += "    if (hsv.x > 1.0) { hsv.x -= 1.0; } else if (hsv.x < 0.0) { hsv.x += 1.0; }\n";
+        body += "    hsv.y *= sat;\n";
+        body += "    if (hsv.y > 1.0) { hsv.y = 1.0; } else if (hsv.y < 0.0) { hsv.y = 0.0; }\n";
+        body += "    hsv.z *= val;\n";
+        body += "    if (hsv.z > 1.0) { hsv.z = 1.0; } else if (hsv.z < 0.0) { hsv.z = 0.0; }\n";
+        body += "    vec3 rgb = bl_hsv_to_rgb(hsv.x, hsv.y, hsv.z);\n";
+        body += "    float mfac = 1.0 - fac;\n";
+        body += "    outcol = vec4(mfac * col.r + fac * rgb.r, mfac * col.g + fac * rgb.g, mfac * "
+                "col.b + fac * rgb.b, col.a);\n";
+        body += "  }\n";
+        body += "  outcol.a = col.a;\n";
+        body += "  return outcol;\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_INVERT: {
+        fn(0,
+           "  vec4 c = " + vars[0] + ";\n"
+           "  c.r = 1.0 - c.r;\n"
+           "  c.g = 1.0 - c.g;\n"
+           "  c.b = 1.0 - c.b;\n"
+           "  return c;\n");
+        break;
+      }
+      case TEX_NODE_SCALE: {
+        std::string d;
+        std::vector<std::string> v;
+        emit_inputs(cn, "co", d, v, 0);
+        d += "  vec3 nco = (co - " + v[2] + ") * " + v[1] + " + " + v[2] + ";\n";
+        const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        out += begin_fn(0);
+        out += d;
+        out += "  return " + col + ";\n";
+        out += "}\n\n";
+        break;
+      }
+      case TEX_NODE_TRANSLATE: {
+        std::string d;
+        std::vector<std::string> v;
+        emit_inputs(cn, "co", d, v, 0);
+        const auto factor = texture_translate_factor(*node);
+        d += "  vec3 delta = " + v[1] + " * vec3(" + glsl_float(factor[0]) + ", " +
+             glsl_float(factor[1]) + ", 1.0);\n";
+        if (node->custom2 & 1) {
+          d += "  delta = " + v[2] + " - delta;\n";
+        }
+        d += "  vec3 nco = co + delta;\n";
+        const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        out += begin_fn(0);
+        out += d;
+        out += "  return " + col + ";\n";
+        out += "}\n\n";
+        break;
+      }
+      case TEX_NODE_ROTATE: {
+        std::string d;
+        std::vector<std::string> v;
+        emit_inputs(cn, "co", d, v, 0);
+        d += "  float a = " + v[1] + ";\n";
+        d += "  vec3 ax = " + v[2] + ";\n";
+        d += "  float c_a = cos(a * 6.28318530717958647692);\n";
+        d += "  float s_a = sin(a * 6.28318530717958647692);\n";
+        d += "  vec3 centered = co - " + v[3] + ";\n";
+        d += "  vec3 perp = centered * c_a;\n";
+        d += "  vec3 para = ax * (dot(centered, ax) * (1.0 - c_a));\n";
+        d += "  vec3 cp = cross(ax, centered) * s_a;\n";
+        d += "  vec3 nco = para + perp + cp + " + v[3] + ";\n";
+        const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        out += begin_fn(0);
+        out += d;
+        out += "  return " + col + ";\n";
+        out += "}\n\n";
+        break;
+      }
+      case TEX_NODE_AT: {
+        std::string d;
+        std::vector<std::string> v;
+        emit_inputs(cn, "co", d, v, 0);
+        d += "  vec3 nco = " + v[1] + ";\n";
+        const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        out += begin_fn(0);
+        out += d;
+        out += "  return " + col + ";\n";
+        out += "}\n\n";
+        break;
+      }
+      case TEX_NODE_CLAMP: {
+        const bool ordered = node->custom1 == NODE_CLAMP_RANGE;
+        const std::string low = ordered ? "min(bound_low, bound_high)" : "bound_low";
+        const std::string high = ordered ? "max(bound_low, bound_high)" : "bound_high";
+        fn(0, "  float bound_low = " + vars[1] + ";\n  float bound_high = " + vars[2] +
+                  ";\n  return min(max(" + vars[0] + ", " + low + "), " + high + ");\n");
+        break;
+      }
+      case TEX_NODE_MAP_RANGE: {
+        const auto &settings = *static_cast<const NodeMapRange *>(node->storage);
+        const bool vector = settings.data_type == CD_PROP_FLOAT3;
+        const int offset = vector ? 6 : 0;
+        std::string body = vector ? "  vec3 mapped;\n" : "  float mapped;\n";
+        for (int axis = 0; axis < (vector ? 3 : 1); axis++) {
+          const std::string component = vector ? std::string(".") + "xyz"[axis] : "";
+          auto arg = [&](int i) { return "(" + vars[offset + i] + ")" + component; };
+          body += "  {\n    float span = " + arg(2) + " - " + arg(1) + ";\n";
+          body += "    float t = span == 0.0 ? 0.0 : (" + arg(0) + " - " + arg(1) + ") / span;\n";
+          switch (settings.interpolation_type) {
+            case NODE_MAP_RANGE_STEPPED:
+              body += "    float steps = " + arg(5) + ";\n";
+              body += "    t = steps == 0.0 ? 0.0 : floor(t * (steps + 1.0)) / steps;\n";
+              break;
+            case NODE_MAP_RANGE_SMOOTHSTEP:
+              body += "    t = smoothstep(0.0, 1.0, t);\n";
+              break;
+            case NODE_MAP_RANGE_SMOOTHERSTEP:
+              body += "    t = clamp(t, 0.0, 1.0);\n";
+              body += "    t = t*t*t*(t*(t*6.0-15.0)+10.0);\n";
+              break;
+          }
+          body += "    float a = " + arg(3) + ", b = " + arg(4) + ";\n";
+          body += "    float result = a + t * (b - a);\n";
+          if (settings.clamp) {
+            body += "    result = clamp(result, min(a, b), max(a, b));\n";
+          }
+          body += "    mapped" + component + " = result;\n  }\n";
+        }
+        body += "  return mapped;\n";
+        fn(vector ? 1 : 0, body);
+        break;
+      }
+      case TEX_NODE_VECTOR_ROTATE:
+      case TEX_NODE_MAPPING: {
+        const bool rotate = node->type_legacy == TEX_NODE_VECTOR_ROTATE;
+        std::string body = "  vec3 v = " + vars[0] + ";\n";
+        if (rotate && node->custom1 != NODE_VECTOR_ROTATE_TYPE_EULER_XYZ) {
+          std::string axis = vars[2];
+          switch (node->custom1) {
+            case NODE_VECTOR_ROTATE_TYPE_AXIS_X: axis = "vec3(1.,0.,0.)"; break;
+            case NODE_VECTOR_ROTATE_TYPE_AXIS_Y: axis = "vec3(0.,1.,0.)"; break;
+            case NODE_VECTOR_ROTATE_TYPE_AXIS_Z: axis = "vec3(0.,0.,1.)"; break;
+          }
+          body += "  vec3 ax = " + axis + ";\n";
+          body += "  if (dot(ax, ax) == 0.0) { return v; }\n  ax = normalize(ax);\n";
+          body += "  vec3 p = v - " + vars[1] + ";\n";
+          body += "  float angle = " + std::string(node->custom2 ? "-" : "") + vars[3] + ";\n";
+          body += "  float c = cos(angle);\n  return " + vars[1] +
+                  " + c*p + sin(angle)*cross(ax,p) + (1.0-c)*ax*dot(ax,p);\n";
+          fn(0, body);
+          break;
+        }
+        const std::string &angles = vars[rotate ? 4 : 2];
+        body += "  vec3 c = cos(" + angles + "), s = sin(" + angles + ");\n";
+        /* XYZ Euler rotation, column-major. */
+        body += "  mat3 rx = mat3(1.,0.,0., 0.,c.x,s.x, 0.,-s.x,c.x);\n"
+                "  mat3 ry = mat3(c.y,0.,-s.y, 0.,1.,0., s.y,0.,c.y);\n"
+                "  mat3 rz = mat3(c.z,s.z,0., -s.z,c.z,0., 0.,0.,1.);\n"
+                "  mat3 rot = rz * ry * rx;\n";
+        if (rotate) {
+          if (node->custom2) {
+            body += "  rot = transpose(rot);\n";
+          }
+          fn(0, body + "  return " + vars[1] + " + rot * (v - " + vars[1] + ");\n");
+          break;
+        }
+        body += "  vec3 sc = " + vars[3] + ";\n";
+        if (node->custom1 == NODE_MAPPING_TYPE_TEXTURE) {
+          body += "  v = transpose(rot) * (v - " + vars[1] + ");\n";
+        }
+        if (ELEM(node->custom1, NODE_MAPPING_TYPE_TEXTURE, NODE_MAPPING_TYPE_NORMAL)) {
+          body += "  v = vec3(sc.x == 0.0 ? 0.0 : v.x/sc.x, sc.y == 0.0 ? 0.0 : v.y/sc.y,"
+                  " sc.z == 0.0 ? 0.0 : v.z/sc.z);\n";
+          if (node->custom1 == NODE_MAPPING_TYPE_NORMAL) {
+            body += "  v = rot * v;\n  v = dot(v,v) > 0.0 ? normalize(v) : vec3(0.0);\n";
+          }
+        }
+        else {
+          body += "  v = rot * (v * sc);\n";
+          if (node->custom1 == NODE_MAPPING_TYPE_POINT) {
+            body += "  v += " + vars[1] + ";\n";
+          }
+        }
+        fn(0, body + "  return v;\n");
+        break;
+      }
+      case TEX_NODE_GAMMA: {
+        fn(0, "  vec4 c = " + vars[0] + ";\n"
+              "  float exponent = " + vars[1] + ";\n"
+              "  if (c.r > 0.0) { c.r = pow(c.r, exponent); }\n"
+              "  if (c.g > 0.0) { c.g = pow(c.g, exponent); }\n"
+              "  if (c.b > 0.0) { c.b = pow(c.b, exponent); }\n"
+              "  return c;\n");
+        break;
+      }
+      case TEX_NODE_BRIGHTCONTRAST: {
+        fn(0, "  vec4 c = " + vars[0] + ";\n"
+              "  float contrast = " + vars[2] + ";\n"
+              "  c.rgb = max((1.0 + contrast) * c.rgb + vec3(" + vars[1] +
+              " - 0.5 * contrast), vec3(0.0));\n  return c;\n");
+        break;
+      }
+      case TEX_NODE_NORMAL_INTENSITY: {
+        fn(0,
+           "  vec4 c = " + vars[0] + ";\n"
+           "  float intensity = " + vars[1] + ";\n"
+           "  vec3 n = vec3((c.r * 2.0 - 1.0) * intensity, (c.g * 2.0 - 1.0) * intensity, "
+           "c.b * 2.0 - 1.0);\n"
+           "  float len = length(n);\n"
+           "  n = len > 0.0 ? n / len : vec3(0.0, 0.0, 1.0);\n"
+           "  return vec4(n * 0.5 + 0.5, c.a);\n");
+        break;
+      }
+      case TEX_NODE_NORMAL_COMBINE: {
+        fn(0,
+           "  vec4 ca = " + vars[0] + ";\n"
+           "  vec4 cb = " + vars[1] + ";\n"
+           "  float strength = " + vars[2] + ";\n"
+           "  vec3 a = vec3(ca.r * 2.0 - 1.0, ca.g * 2.0 - 1.0, ca.b * 2.0 - 1.0);\n"
+           "  float la = dot(a, a);\n"
+           "  a = la > 1e-12 ? a * (1.0 / sqrt(la)) : vec3(0.0, 0.0, 1.0);\n"
+           "  vec3 b = vec3(cb.r * 2.0 - 1.0, cb.g * 2.0 - 1.0, cb.b * 2.0 - 1.0);\n"
+           "  float lb = dot(b, b);\n"
+           "  b = lb > 1e-12 ? b * (1.0 / sqrt(lb)) : vec3(0.0, 0.0, 1.0);\n"
+           "  float za = max(a.z, 1.0e-4);\n"
+           "  float zb = max(b.z, 1.0e-4);\n"
+           "  vec2 slope = a.xy / za + strength * (b.xy / zb);\n"
+           "  vec3 n = normalize(vec3(slope, 1.0));\n"
+           "  return vec4(n * 0.5 + 0.5, ca.a * cb.a);\n");
+        break;
+      }
+      case TEX_NODE_LEVELS: {
+        const bool clamp_output = (node->custom1 & 1) != 0;
+        std::string body;
+        body += "  vec4 c = " + vars[0] + ";\n";
+        body += "  float in_min = " + vars[1] + ";\n";
+        body += "  float in_max = " + vars[2] + ";\n";
+        body += "  float gamma = " + vars[3] + ";\n";
+        body += "  float out_min = " + vars[4] + ";\n";
+        body += "  float out_max = " + vars[5] + ";\n";
+        body += "  float span = in_max - in_min;\n";
+        body += "  vec3 t = span == 0.0 ? vec3(0.0) : (c.rgb - vec3(in_min)) / span;\n";
+        if (clamp_output) {
+          body += "  t = clamp(t, 0.0, 1.0);\n";
+        }
+        body += "  float safe_gamma = gamma > 0.0 ? gamma : 1.0;\n";
+        body += "  float exponent = 1.0 / safe_gamma;\n";
+        body += "  if (t.r > 0.0) { t.r = pow(t.r, exponent); }\n";
+        body += "  if (t.g > 0.0) { t.g = pow(t.g, exponent); }\n";
+        body += "  if (t.b > 0.0) { t.b = pow(t.b, exponent); }\n";
+        body += "  vec3 mapped = vec3(out_min) + t * (out_max - out_min);\n";
+        body += "  return vec4(mapped, c.a);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_HISTOGRAM_SCAN: {
+        if (vars.size() < 3 || out_count < 1) {
+          fn(0, "  return 0.0;\n");
+          break;
+        }
+        const bool invert = (node->custom1 & 1) != 0;
+        std::string body;
+        body += "  float hs_v = " + vars[0] + ";\n";
+        body += "  float hs_pos = " + vars[1] + ";\n";
+        body += "  float hs_c = " + vars[2] + ";\n";
+        body += "  float hs_r;\n";
+        body += "  if (hs_c >= 1.0) { hs_r = hs_v < hs_pos ? 0.0 : 1.0; }\n";
+        body += "  else { hs_r = clamp((hs_v - hs_pos) / (1.0 - hs_c) + 0.5, 0.0, 1.0); }\n";
+        if (invert) {
+          body += "  hs_r = 1.0 - hs_r;\n";
+        }
+        body += "  return hs_r;\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_HISTOGRAM_RANGE: {
+        if (vars.size() < 5 || out_count < 1) {
+          fn(0, "  return 0.0;\n");
+          break;
+        }
+        const bool clamp_output = (node->custom1 & 1) != 0;
+        std::string body;
+        body += "  float hr_v = " + vars[0] + ";\n";
+        body += "  float hr_src_min = " + vars[1] + ";\n";
+        body += "  float hr_src_max = " + vars[2] + ";\n";
+        body += "  float hr_dst_min = " + vars[3] + ";\n";
+        body += "  float hr_dst_max = " + vars[4] + ";\n";
+        body += "  float hr_span = hr_src_max - hr_src_min;\n";
+        body += "  float hr_t = hr_span == 0.0 ? 0.0 : (hr_v - hr_src_min) / hr_span;\n";
+        if (clamp_output) {
+          body += "  hr_t = clamp(hr_t, 0.0, 1.0);\n";
+        }
+        body += "  return hr_dst_min + hr_t * (hr_dst_max - hr_dst_min);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_COMBINE_XYZ: {
+        fn(0, "  return vec3(" + vars[0] + ", " + vars[1] + ", " + vars[2] + ");\n");
+        break;
+      }
+      case TEX_NODE_SEPARATE_XYZ: {
+        for (int i = 0; i < out_count && i < 3; i++) {
+          fn(i, "  return " + vars[0] + "." + "xyz"[i] + ";\n");
+        }
+        break;
+      }
+      case TEX_NODE_DISTANCE: {
+        fn(0, "  return length(" + vars[1] + " - " + vars[0] + ");\n");
+        break;
+      }
+      case TEX_NODE_NORMAL_BLEND: {
+        const int mode = std::clamp(int(node->custom1), 0, 3);
+        std::string body;
+        body += "  vec3 a = " + vars[0] + ";\n";
+        body += "  vec3 b = " + vars[1] + ";\n";
+        body += "  float mask = " + vars[2] + ";\n";
+        body += "  float opacity = " + vars[3] + ";\n";
+        body += "  float la = dot(a, a);\n";
+        body += "  a = la > 1e-12 ? a * (1.0 / sqrt(la)) : vec3(0.0, 0.0, 1.0);\n";
+        body += "  float lb = dot(b, b);\n";
+        body += "  b = lb > 1e-12 ? b * (1.0 / sqrt(lb)) : vec3(0.0, 0.0, 1.0);\n";
+        body += "  float w = clamp(mask * opacity, 0.0, 1.0);\n";
+        if (mode == 3) {
+          body += "  vec3 r = mix(a, b, w);\n";
+        }
+        else {
+          body += "  vec3 blended;\n";
+          if (mode == 1) {
+            body += "  vec3 t = a + vec3(0.0, 0.0, 1.0);\n";
+            body += "  vec3 u = vec3(-b.x, -b.y, b.z);\n";
+            body += "  float d = dot(t, u);\n";
+            body += "  blended = t * d - u * t.z;\n";
+          }
+          else if (mode == 2) {
+            body += "  blended = vec3(a.x + b.x, a.y + b.y, a.z);\n";
+          }
+          else {
+            body += "  blended = vec3(a.x + b.x, a.y + b.y, a.z * b.z);\n";
+          }
+          body += "  float lbn = dot(blended, blended);\n";
+          body += "  blended = lbn > 1e-12 ? blended * (1.0 / sqrt(lbn)) : vec3(0.0, 0.0, 1.0);\n";
+          body += "  vec3 r = mix(a, blended, w);\n";
+        }
+        body += "  float lr = dot(r, r);\n";
+        body += "  r = lr > 1e-12 ? r * (1.0 / sqrt(lr)) : vec3(0.0, 0.0, 1.0);\n";
+        body += "  return r;\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_HEIGHT_BLEND: {
+        if (vars.size() < 7 || out_count < 1) {
+          break;
+        }
+        std::string body;
+        body += "  vec4 hb_fg = " + vars[0] + ";\n";
+        body += "  vec4 hb_bg = " + vars[1] + ";\n";
+        body += "  float hb_hf = " + vars[2] + ";\n";
+        body += "  float hb_hbg = " + vars[3] + ";\n";
+        body += "  float hb_off = " + vars[4] + ";\n";
+        body += "  float hb_con = max(" + vars[5] + ", 0.0);\n";
+        body += "  float hb_opa = clamp(" + vars[6] + ", 0.0, 1.0);\n";
+        body += "  float hb_d = hb_hf - hb_hbg;\n";
+        body += "  float hb_w = clamp(hb_d * hb_con + hb_off + 0.5, 0.0, 1.0) * hb_opa;\n";
+        fn(0, body + "  return bl_ramp_blend(0, hb_bg, hb_w, hb_fg);\n");
+        if (out_count > 1) {
+          fn(1, body + "  return hb_hbg + hb_d * hb_w;\n");
+        }
+        break;
+      }
+      case TEX_NODE_VALTONOR: {
+        std::string d;
+        const std::string v0 = read_input(cn.inputs[0], VType::Float, "co", "v0", d);
+        const std::string nabla = vars[1];
+        d += "  vec3 nco = co + vec3(" + nabla + ", 0.0, 0.0);\n";
+        const std::string nx = read_input(cn.inputs[0], VType::Float, "nco", "nx", d);
+        d += "  nco = co + vec3(0.0, " + nabla + ", 0.0);\n";
+        const std::string ny = read_input(cn.inputs[0], VType::Float, "nco", "ny", d);
+        d += "  nco = co + vec3(0.0, 0.0, " + nabla + ");\n";
+        const std::string nz = read_input(cn.inputs[0], VType::Float, "nco", "nz", d);
+        d += "  return vec3(" + v0 + " - " + nx + ", " + v0 + " - " + ny + ", " + v0 + " - " + nz +
+             ");\n";
+        out += begin_fn(0);
+        out += decls;
+        out += d;
+        out += "}\n\n";
+        break;
+      }
+      case TEX_NODE_VALTORGB: {
+        const std::string lp = lut_prefix();
+        fn(0, "  return " + lp + "ramp_" + std::to_string(idx) + "(" + vars[0] + ");\n");
+        break;
+      }
+      case TEX_NODE_CURVE_FLOAT:
+      case TEX_NODE_CURVE_VECTOR: {
+        const std::string base = lut_prefix() + "curve_" + std::to_string(idx) + "_";
+        const std::string &v = vars[1];
+        std::string mapped = base + "0(" + v + ")";
+        if (node->type_legacy == TEX_NODE_CURVE_VECTOR) {
+          mapped = "vec3(" + base + "0(" + v + ".x), " + base + "1(" + v + ".y), " +
+                   base + "2(" + v + ".z))";
+        }
+        fn(0, "  return mix(" + v + ", " + mapped + ", " + vars[0] + ");\n");
+        break;
+      }
+      case TEX_NODE_CURVE_RGB: {
+        const std::string lp = lut_prefix();
+        const std::string base = lp + "curve_" + std::to_string(idx) + "_";
+        std::string body;
+        body += "  vec4 c = " + vars[0] + ";\n";
+        body += "  float m = " + base + "3(c.r);\n";
+        body += "  float mr = " + base + "3(c.g);\n";
+        body += "  float mb = " + base + "3(c.b);\n";
+        body += "  vec3 outcol;\n";
+        body += "  outcol.r = " + base + "0(m);\n";
+        body += "  outcol.g = " + base + "1(mr);\n";
+        body += "  outcol.b = " + base + "2(mb);\n";
+        body += "  return vec4(outcol, c.a);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_CURVE_TIME: {
+        const std::string lp = lut_prefix();
+        const std::string base = lp + "curve_" + std::to_string(idx) + "_0";
+        std::string body;
+        body += "  float fac = 0.0;\n";
+        if (node->custom1 < node->custom2) {
+          body += "  fac = (bl_frame() - " + glsl_float(float(node->custom1)) + ") / " +
+                  glsl_float(float(node->custom2 - node->custom1)) + ";\n";
+        }
+        body += "  float v = " + base + "(clamp(fac, 0.0, 1.0));\n";
+        body += "  return clamp(v, 0.0, 1.0);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_BRICKS: {
+        std::string body;
+        body += "  float x = co.x;\n  float y = co.y;\n";
+        body += "  float thickness = " + vars[3] + ";\n";
+        body += "  float bias = " + vars[4] + ";\n";
+        body += "  float bw = " + vars[5] + ";\n";
+        body += "  float rh = " + vars[6] + ";\n";
+        body += "  int rownum = int(floor(y / rh));\n";
+        body += "  float offset = 0.0;\n";
+        body += "  if ((" + std::to_string(node->custom1) + " != 0) && (" +
+                std::to_string(node->custom2) + " != 0)) {\n";
+        body += "    if ((" + std::to_string(node->custom2) + " != 0) && ((rownum % " +
+                std::to_string(node->custom2) + ") != 0)) { bw *= 1.0; }\n";
+        body += "    else if (" + std::to_string(node->custom2) + " != 0) { bw *= " +
+                glsl_float(node->custom4) + "; }\n";
+        body += "    offset = ((rownum % " + std::to_string(node->custom1) + ") != 0) ? 0.0 : (bw * " +
+                glsl_float(node->custom3) + ");\n";
+        body += "  }\n";
+        body += "  int bricknum = int(floor((x + offset) / bw));\n";
+        body += "  float ins_x = (x + offset) - bw * float(bricknum);\n";
+        body += "  float ins_y = y - rh * float(rownum);\n";
+        body += "  int n = (rownum << 16) + (bricknum & 0xFFFF);\n";
+        body += "  n = (n >> 13) ^ n;\n";
+        body += "  int nn = (n * (n * n * 60493 + 19990303) + 1376312589) & 0x7fffffff;\n";
+        body += "  float tint = 0.5 * (float(nn) / 1073741824.0) + bias;\n";
+        body += "  tint = clamp(tint, 0.0, 1.0);\n";
+        body += "  if (ins_x < thickness || ins_y < thickness || ins_x > (bw - thickness) || "
+                "ins_y > (rh - thickness)) { return " + vars[2] + "; }\n";
+        body += "  return bl_ramp_blend(0, " + vars[0] + ", tint, " + vars[1] + ");\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_IMAGE: {
+        if (cn.image_index < 0 || cn.image_index >= prog_.images.size()) {
+          fn(0, "  return vec4(0.0);\n");
+          if (out_count > 1) {
+            fn(1, "  return 0.0;\n");
+          }
+          break;
+        }
+        const GImageSource &src = prog_.images[cn.image_index];
+        const std::string sampler = sampler_expr(cn.image_index);
+        const std::string params = std::to_string(src.interpolation) + ", " +
+                                   std::to_string(src.extension);
+        const bNodeSocket *vec_sock = node->inputs.first();
+        const bool linked = vec_sock != nullptr && vec_sock->link != nullptr &&
+                            !(vec_sock->link->flag & NODE_LINK_MUTED) &&
+                            vec_sock->link->fromnode != nullptr;
+        std::string uv_expr;
+        if (linked && !vars.empty()) {
+          uv_expr = "(" + vars[0] + ").xy";
+        }
+        else {
+          uv_expr = "(co.xy * 0.5 + 0.5)";
+        }
+        if (out_count > 0) {
+          fn(0, "  return bl_img_sample(" + sampler + ", " + uv_expr + ", " + params + ");\n");
+        }
+        if (out_count > 1) {
+          fn(1, "  return bl_img_sample(" + sampler + ", " + uv_expr + ", " + params +
+                 ").a;\n");
+        }
+        break;
+      }
+      case TEX_NODE_TEXTURE: {
+        if (!cn.nested_valid) {
+          fn(0, "  return vec4(0.0, 0.0, 0.0, 1.0);\n");
+          if (out_count > 1) {
+            fn(1, "  return 0.0;\n");
+          }
+          if (out_count > 2) {
+            fn(2, "  return 1.0;\n");
+          }
+          break;
+        }
+        const bNodeSocket *vec_sock = nullptr;
+        {
+          int sock_i = 0;
+          for (const bNodeSocket &sock : node->inputs) {
+            if (sock_i == 2) {
+              vec_sock = &sock;
+              break;
+            }
+            sock_i++;
+          }
+        }
+        const bool linked = vec_sock != nullptr && vec_sock->link != nullptr &&
+                            !(vec_sock->link->flag & NODE_LINK_MUTED) &&
+                            vec_sock->link->fromnode != nullptr;
+        std::string d;
+        std::string nco_expr = "co";
+        if (linked && vars.size() >= 3) {
+          nco_expr = vars[2];
+        }
+        d += "  vec3 nco = " + nco_expr + ";\n";
+        const int channel = cn.nested_channel;
+        const VType channel_type = channel == int(TextureChannel::Float) ? VType::Float :
+                                   channel == int(TextureChannel::Vector) ? VType::Vector :
+                                                                            VType::Color;
+        if (channel_type == VType::Float) {
+          const std::string raw = read_input(
+              cn.nested_input, cn.nested_input.type, "nco", "nest", d);
+          std::string val_expr;
+          if (cn.nested_input.type == VType::Color) {
+            val_expr = "dot((" + raw + ").rgb, vec3(1.0 / 3.0))";
+          }
+          else if (cn.nested_input.type == VType::Vector) {
+            val_expr = "(" + raw + ").x";
+          }
+          else {
+            val_expr = raw;
+          }
+          d += "  float chan_v = " + val_expr + ";\n";
+          d += "  vec4 nested_rgba = vec4(chan_v, chan_v, chan_v, 1.0);\n";
+          d += "  float nested_tin = chan_v;\n";
+          d += "  float nested_alpha = 1.0;\n";
+        }
+        else if (channel_type == VType::Vector) {
+          const std::string raw = read_input(
+              cn.nested_input, cn.nested_input.type, "nco", "nest", d);
+          std::string val_expr;
+          if (cn.nested_input.type == VType::Float) {
+            val_expr = "vec3(" + raw + ")";
+          }
+          else if (cn.nested_input.type == VType::Color) {
+            val_expr = "(" + raw + ").xyz";
+          }
+          else {
+            val_expr = raw;
+          }
+          d += "  vec3 chan_v = " + val_expr + ";\n";
+          d += "  vec4 nested_rgba = vec4(chan_v, 1.0);\n";
+          d += "  float nested_tin = chan_v.x;\n";
+          d += "  float nested_alpha = 1.0;\n";
+        }
+        else {
+          const std::string nested_val = read_input(
+              cn.nested_input, VType::Color, "nco", "nest", d);
+          d += "  vec4 nested_rgba = " + nested_val + ";\n";
+          d += "  float nested_tin = dot((nested_rgba).rgb, vec3(1.0 / 3.0));\n";
+          d += "  float nested_alpha = nested_rgba.a;\n";
+        }
+        if (out_count > 0) {
+          out += begin_fn(0);
+          out += d;
+          out += "  return nested_rgba;\n}\n\n";
+        }
+        if (out_count > 1) {
+          out += begin_fn(1);
+          out += d;
+          out += "  return nested_tin;\n}\n\n";
+        }
+        if (out_count > 2) {
+          out += begin_fn(2);
+          out += d;
+          out += "  return nested_alpha;\n}\n\n";
+        }
+        break;
+      }
+      default: {
+        if (node->type_legacy >= TEX_NODE_PROC && node->type_legacy < TEX_NODE_PROC_MAX) {
+          const Tex *tex = static_cast<const Tex *>(node->storage);
+          const bool hard = tex->noisetype != TEX_NOISESOFT;
+          const std::string basis = std::to_string(int(tex->noisebasis));
+          const std::string basis2 = std::to_string(int(tex->noisebasis2));
+          const std::string depth = std::to_string(int(tex->noisedepth));
+          const std::string hard_s = glsl_bool(hard);
+          const std::string turb = glsl_float(tex->turbul);
+          const std::string ns = glsl_float(tex->noisesize);
+          const std::string col0 = vars.size() > 0 ? vars[0] : "vec4(0.0)";
+          const std::string col1 = vars.size() > 1 ? vars[1] : "vec4(1.0)";
+          bool tile_x = false;
+          bool tile_y = false;
+          {
+            const bool tile_on = (tex->tile_flags & TEX_TILE_ON) != 0;
+            tile_x = tile_on && (tex->tile_flags & TEX_TILE_X_OFF) == 0;
+            tile_y = tile_on && (tex->tile_flags & TEX_TILE_Y_OFF) == 0;
+          }
+          const bool periodic_noise = tex_periodic_noise::tex_uses_periodic_node(*tex);
+          const bool periodic_voronoi = tex_periodic_voronoi::tex_uses_periodic_node(*tex);
+          const bool periodic_musgrave = tex_periodic_musgrave::tex_uses_periodic_node(*tex);
+          const bool periodic_marble_wood =
+              tex_periodic_marble_wood::tex_uses_periodic_node(*tex);
+          const bool periodic_magic = tex_periodic_magic::tex_uses_periodic_node(*tex);
+          (void)tile_x;
+          (void)tile_y;
+          switch (tex->type) {
+            case TEX_BLEND: {
+              std::string body = proc_common_int(
+                  node,
+                  "bl_tex_blend(co, " + std::to_string(int(tex->stype)) + ", " +
+                      glsl_bool((tex->flag & TEX_FLIPBLEND) != 0) + ")",
+                  col0,
+                  col1);
+              fn(0, body);
+              break;
+            }
+            case TEX_CLOUDS: {
+              const std::string size = vars.size() > 2 ? vars[2] : ns;
+              std::string body;
+              if (tex->stype == TEX_COLOR) {
+                if (periodic_noise) {
+                  used_periodic_noise_ = true;
+                  used_periodic_math_ = true;
+                  const tex_periodic_noise::EvalParams p =
+                      tex_periodic_noise::params_from_tex(*tex, "co", size);
+                  body += "  vec3 rgb = " + tex_periodic_noise::clouds_color_expr(p) + ";\n";
+                  body += proc_common_rgb(node, "rgb");
+                }
+                else {
+                  body += "  float tr = bl_generic_turbulence(" + size + ", co, " + depth +
+                          ", " + hard_s + ", " + basis + ");\n";
+                  body += "  float tg = bl_generic_turbulence(" + size +
+                          ", vec3(co.y, co.x, co.z), " + depth + ", " + hard_s + ", " +
+                          basis + ");\n";
+                  body += "  float tb = bl_generic_turbulence(" + size +
+                          ", vec3(co.y, co.z, co.x), " + depth + ", " + hard_s + ", " +
+                          basis + ");\n";
+                  body += proc_common_rgb(node, "vec3(tr, tg, tb)");
+                }
+              }
+              else if (periodic_noise) {
+                used_periodic_noise_ = true;
+                used_periodic_math_ = true;
+                const tex_periodic_noise::EvalParams p =
+                    tex_periodic_noise::params_from_tex(*tex, "co", size);
+                body += proc_common_int(node, tex_periodic_noise::clouds_scalar_expr(p), col0, col1);
+              }
+              else {
+                body += proc_common_int(
+                    node,
+                    "bl_generic_turbulence(" + size + ", co, " + depth + ", " + hard_s +
+                        ", " + basis + ")",
+                    col0,
+                    col1);
+              }
+              fn(0, body);
+              break;
+            }
+            case TEX_WOOD: {
+              const std::string size = vars.size() > 2 ? vars[2] : ns;
+              const std::string tur = vars.size() > 3 ? vars[3] : turb;
+              std::string tin;
+              if (periodic_marble_wood) {
+                used_periodic_marble_wood_ = true;
+                used_periodic_math_ = true;
+                const tex_periodic_marble_wood::EvalParams p =
+                    tex_periodic_marble_wood::params_from_tex(*tex, "co", size, tur);
+                tin = tex_periodic_marble_wood::wood_scalar_expr(p);
+              }
+              else {
+                tin = "bl_tex_wood_int(co, " + size + ", " + tur + ", " +
+                      std::to_string(int(tex->noisebasis2)) + ", " +
+                      std::to_string(int(tex->stype)) + ", " + hard_s + ", " + basis + ", " +
+                      depth + ")";
+              }
+              fn(0, proc_common_int(node, tin, col0, col1));
+              break;
+            }
+            case TEX_MARBLE: {
+              const std::string size = vars.size() > 2 ? vars[2] : ns;
+              const std::string tur = vars.size() > 3 ? vars[3] : turb;
+              std::string tin;
+              if (periodic_marble_wood) {
+                used_periodic_marble_wood_ = true;
+                used_periodic_math_ = true;
+                const tex_periodic_marble_wood::EvalParams p =
+                    tex_periodic_marble_wood::params_from_tex(*tex, "co", size, tur);
+                tin = tex_periodic_marble_wood::marble_scalar_expr(p);
+              }
+              else {
+                tin = "bl_tex_marble_int(co, " + size + ", " + tur + ", " +
+                      std::to_string(int(tex->noisebasis2)) + ", " +
+                      std::to_string(int(tex->stype)) + ", " + hard_s + ", " + basis + ", " +
+                      depth + ")";
+              }
+              fn(0, proc_common_int(node, tin, col0, col1));
+              break;
+            }
+            case TEX_MAGIC: {
+              const std::string magic_turb = vars.size() > 2 ? vars[2] : turb;
+              std::string rgb = "bl_tex_magic_rgb(co, " + depth + ", " + magic_turb + ")";
+              if (periodic_magic) {
+                used_periodic_magic_ = true;
+                used_periodic_math_ = true;
+                const tex_periodic_magic::EvalParams p =
+                    tex_periodic_magic::params_from_tex(*tex, "co", magic_turb);
+                rgb = tex_periodic_magic::magic_rgb_expr(p);
+              }
+              fn(0, proc_common_rgb(node, rgb));
+              break;
+            }
+            case TEX_STUCCI: {
+              const std::string size = vars.size() > 2 ? vars[2] : ns;
+              const std::string stucci_turb = vars.size() > 3 ? vars[3] : turb;
+              std::string tin;
+              if (periodic_noise) {
+                used_periodic_noise_ = true;
+                used_periodic_math_ = true;
+                const tex_periodic_noise::EvalParams p = tex_periodic_noise::params_from_tex(
+                    *tex, "co", size, vars.size() > 3 ? vars[3] : "");
+                tin = tex_periodic_noise::stucci_expr(p);
+              }
+              else {
+                tin = "bl_tex_stucci(co, " + size + ", " + stucci_turb + ", " +
+                      std::to_string(int(tex->stype)) + ", " + hard_s + ", " + basis + ")";
+              }
+              fn(0, proc_common_int(node, tin, col0, col1));
+              break;
+            }
+            case TEX_NOISE: {
+              const std::string tin = "bl_tex_noise_stochastic(co, " + depth + ", " +
+                                      std::to_string(int(node->identifier) & 0xffff) + ")";
+              fn(0, proc_common_int(node, tin, col0, col1));
+              break;
+            }
+            case TEX_MUSGRAVE: {
+              const std::string H = vars.size() > 2 ? vars[2] : glsl_float(tex->mg_H);
+              const std::string lac = vars.size() > 3 ? vars[3] :
+                                                          glsl_float(tex->mg_lacunarity);
+              const std::string oct = vars.size() > 4 ? vars[4] :
+                                                          glsl_float(tex->mg_octaves);
+              const std::string oscale = vars.size() > 5 ? vars[5] :
+                                                             glsl_float(tex->ns_outscale);
+              const std::string size = vars.size() > 6 ? vars[6] : glsl_float(tex->noisesize);
+              if (periodic_musgrave) {
+                used_periodic_musgrave_ = true;
+                used_periodic_math_ = true;
+                const tex_periodic_musgrave::EvalParams p =
+                    tex_periodic_musgrave::params_from_tex(
+                        *tex, "co", H, lac, oct, oscale, size);
+                fn(0, proc_common_int(node, tex_periodic_musgrave::scalar_expr(p), col0, col1));
+                break;
+              }
+              std::string call;
+              switch (tex->stype) {
+                case TEX_MFRACTAL:
+                  call = "bl_mg_multi_fractal(co / " + size + ", " + H + ", " + lac + ", " + oct +
+                         ", " + basis + ")";
+                  break;
+                case TEX_RIDGEDMF:
+                  call = "bl_mg_ridged_multi_fractal(co / " + size + ", " + H + ", " + lac + ", " +
+                         oct + ", " + glsl_float(tex->mg_offset) + ", " +
+                         glsl_float(tex->mg_gain) + ", " + basis + ")";
+                  break;
+                case TEX_HYBRIDMF:
+                  call = "bl_mg_hybrid_multi_fractal(co / " + size + ", " + H + ", " + lac +
+                         ", " + oct + ", " + glsl_float(tex->mg_offset) + ", " +
+                         glsl_float(tex->mg_gain) + ", " + basis + ")";
+                  break;
+                case TEX_HTERRAIN:
+                  call = "bl_mg_hetero_terrain(co / " + size + ", " + H + ", " + lac + ", " + oct +
+                         ", " + glsl_float(tex->mg_offset) + ", " + basis + ")";
+                  break;
+                case TEX_FBM:
+                default:
+                  call = "bl_mg_fbm(co / " + size + ", " + H + ", " + lac + ", " + oct + ", " +
+                         basis + ")";
+                  break;
+              }
+              fn(0, proc_common_int(node, oscale + " * " + call, col0, col1));
+              break;
+            }
+            case TEX_VORONOI: {
+              const std::string w = "vec4(" +
+                                    (vars.size() > 2 ? vars[2] : glsl_float(tex->vn_w1)) + ", " +
+                                    (vars.size() > 3 ? vars[3] : glsl_float(tex->vn_w2)) + ", " +
+                                    (vars.size() > 4 ? vars[4] : glsl_float(tex->vn_w3)) + ", " +
+                                    (vars.size() > 5 ? vars[5] : glsl_float(tex->vn_w4)) + ")";
+              const std::string oscale = vars.size() > 6 ? vars[6] :
+                                                             glsl_float(tex->ns_outscale);
+              const std::string size = vars.size() > 7 ? vars[7] : glsl_float(tex->noisesize);
+              std::string body;
+              std::string tin_expr;
+              std::string rgb_expr;
+              if (periodic_voronoi) {
+                used_periodic_voronoi_ = true;
+                used_periodic_math_ = true;
+                const tex_periodic_voronoi::EvalParams p = tex_periodic_voronoi::params_from_tex(
+                    *tex,
+                    "co",
+                    vars.size() > 2 ? vars[2] : "",
+                    vars.size() > 3 ? vars[3] : "",
+                    vars.size() > 4 ? vars[4] : "",
+                    vars.size() > 5 ? vars[5] : "",
+                    oscale,
+                    size);
+                const tex_periodic_voronoi::EvalCode code =
+                    tex_periodic_voronoi::glsl_eval(p);
+                body += code.statements;
+                tin_expr = code.tin_expr;
+                rgb_expr = code.rgb_expr;
+              }
+              else {
+                body += "  vec3 vrgb;\n";
+                body += "  float tin = bl_tex_voronoi_tin(co / " + size + ", " + w + ", " +
+                        oscale + ", " + glsl_float(tex->vn_mexp) + ", " +
+                        std::to_string(int(tex->vn_distm)) + ", " +
+                        std::to_string(int(tex->vn_coltype)) + ", vrgb);\n";
+                tin_expr = "tin";
+                rgb_expr = "vrgb";
+              }
+              if (ELEM(tex->vn_coltype, TEX_COL1, TEX_COL2, TEX_COL3)) {
+                body += proc_common_rgb(node, rgb_expr);
+              }
+              else {
+                body += "  " + tin_expr + " = bl_bricont(" + tin_expr + ", " +
+                        glsl_float(tex->contrast) + ", " + glsl_float(tex->bright) + ", " +
+                        glsl_bool((tex->flag & TEX_NO_CLAMP) != 0) + ");\n";
+                body += "  return bl_ramp_blend(0, " + col0 + ", " + tin_expr + ", " + col1 +
+                        ");\n";
+              }
+              fn(0, body);
+              break;
+            }
+            case TEX_DISTNOISE: {
+              const std::string size = vars.size() > 2 ? vars[2] : glsl_float(tex->noisesize);
+              const std::string dist = vars.size() > 3 ? vars[3] :
+                                                          glsl_float(tex->dist_amount);
+              std::string tin;
+              if (periodic_noise) {
+                used_periodic_noise_ = true;
+                used_periodic_math_ = true;
+                const tex_periodic_noise::EvalParams p = tex_periodic_noise::params_from_tex(
+                    *tex, "co", size, "", vars.size() > 3 ? vars[3] : "");
+                tin = tex_periodic_noise::distnoise_expr(p);
+              }
+              else {
+                tin = "bl_mg_variable_lacunarity(co / " + size + ", " + dist + ", " + basis +
+                      ", " + basis2 + ")";
+              }
+              fn(0, proc_common_int(node, tin, col0, col1));
+              break;
+            }
+            default: {
+              fn(0, "  return vec4(0.0, 0.0, 0.0, 1.0);\n");
+              break;
+            }
+          }
+        }
+        else {
+          fn(0, "  return vec4(0.0, 0.0, 0.0, 1.0);\n");
+        }
+        break;
+      }
+    }
+  }
+
+  std::string math_body(const bNode *node, const std::vector<std::string> &v)
+  {
+    const std::string &a = v[0];
+    const std::string &b = v[1];
+    std::string c = v.size() > 2 ? v[2] : std::string("0.0");
+    std::string body = "  float in0 = " + a + ";\n  float in1 = " + b + ";\n";
+    if (use_third_input(node->custom1)) {
+      body += "  float in2 = " + c + ";\n";
+    }
+    body += "  float r = 0.0;\n";
+    switch (node->custom1) {
+      case NODE_MATH_ADD:
+        body += "  r = in0 + in1;\n";
+        break;
+      case NODE_MATH_SUBTRACT:
+        body += "  r = in0 - in1;\n";
+        break;
+      case NODE_MATH_MULTIPLY:
+        body += "  r = in0 * in1;\n";
+        break;
+      case NODE_MATH_DIVIDE:
+        body += "  r = (in1 == 0.0) ? 0.0 : (in0 / in1);\n";
+        break;
+      case NODE_MATH_SINE:
+        body += "  r = sin(in0);\n";
+        break;
+      case NODE_MATH_COSINE:
+        body += "  r = cos(in0);\n";
+        break;
+      case NODE_MATH_TANGENT:
+        body += "  r = tan(in0);\n";
+        break;
+      case NODE_MATH_SINH:
+        body += "  r = sinh(in0);\n";
+        break;
+      case NODE_MATH_COSH:
+        body += "  r = cosh(in0);\n";
+        break;
+      case NODE_MATH_TANH:
+        body += "  r = tanh(in0);\n";
+        break;
+      case NODE_MATH_ARCSINE:
+        body += "  r = (in0 <= 1.0 && in0 >= -1.0) ? asin(in0) : 0.0;\n";
+        break;
+      case NODE_MATH_ARCCOSINE:
+        body += "  r = (in0 <= 1.0 && in0 >= -1.0) ? acos(in0) : 0.0;\n";
+        break;
+      case NODE_MATH_ARCTANGENT:
+        body += "  r = atan(in0);\n";
+        break;
+      case NODE_MATH_POWER:
+        body += "  if (in0 >= 0.0) { r = pow(in0, in1); }\n";
+        body += "  else {\n";
+        body += "    float y_mod_1 = in1 - trunc(in1);\n";
+        body += "    if (y_mod_1 > 0.999 || y_mod_1 < 0.001) {\n";
+        body += "      float e = floor(in1 + 0.5);\n";
+        body += "      float pr = pow(abs(in0), e);\n";
+        body += "      if (mod(abs(e), 2.0) > 0.5) { pr = -pr; }\n";
+        body += "      r = pr;\n";
+        body += "    } else { r = 0.0; }\n";
+        body += "  }\n";
+        break;
+      case NODE_MATH_LOGARITHM:
+        body += "  r = (in0 > 0.0 && in1 > 0.0) ? (log(in0) / log(in1)) : 0.0;\n";
+        break;
+      case NODE_MATH_MINIMUM:
+        body += "  r = min(in0, in1);\n";
+        break;
+      case NODE_MATH_MAXIMUM:
+        body += "  r = max(in0, in1);\n";
+        break;
+      case NODE_MATH_ROUND:
+        body += "  r = (in0 < 0.0) ? float(int(in0 - 0.5)) : float(int(in0 + 0.5));\n";
+        break;
+      case NODE_MATH_LESS_THAN:
+        body += "  r = (in0 < in1) ? 1.0 : 0.0;\n";
+        break;
+      case NODE_MATH_GREATER_THAN:
+        body += "  r = (in0 > in1) ? 1.0 : 0.0;\n";
+        break;
+      case NODE_MATH_MODULO:
+        body += "  r = (in1 == 0.0) ? 0.0 : (in0 - trunc(in0 / in1) * in1);\n";
+        break;
+      case NODE_MATH_FLOORED_MODULO:
+        body += "  r = (in1 == 0.0) ? 0.0 : (in0 - floor(in0 / in1) * in1);\n";
+        break;
+      case NODE_MATH_ABSOLUTE:
+        body += "  r = abs(in0);\n";
+        break;
+      case NODE_MATH_RADIANS:
+        body += "  r = in0 * 0.017453292519943295;\n";
+        break;
+      case NODE_MATH_DEGREES:
+        body += "  r = in0 * 57.29577951308232;\n";
+        break;
+      case NODE_MATH_ARCTAN2:
+        body += "  r = atan(in0, in1);\n";
+        break;
+      case NODE_MATH_SIGN:
+        body += "  r = bl_compatible_sign(in0);\n";
+        break;
+      case NODE_MATH_EXPONENT:
+        body += "  r = exp(in0);\n";
+        break;
+      case NODE_MATH_FLOOR:
+        body += "  r = floor(in0);\n";
+        break;
+      case NODE_MATH_CEIL:
+        body += "  r = ceil(in0);\n";
+        break;
+      case NODE_MATH_FRACTION:
+        body += "  r = in0 - floor(in0);\n";
+        break;
+      case NODE_MATH_SQRT:
+        body += "  r = (in0 > 0.0) ? sqrt(in0) : 0.0;\n";
+        break;
+      case NODE_MATH_INV_SQRT:
+        body += "  r = (in0 > 0.0) ? (1.0 / sqrt(in0)) : 0.0;\n";
+        break;
+      case NODE_MATH_TRUNC:
+        body += "  r = (in0 > 0.0) ? floor(in0) : ceil(in0);\n";
+        break;
+      case NODE_MATH_SNAP:
+        body += "  r = (in1 == 0.0) ? 0.0 : (floor(in0 / in1) * in1);\n";
+        break;
+      case NODE_MATH_WRAP:
+        body += "  r = bl_wrapf(in0, in1, in2);\n";
+        break;
+      case NODE_MATH_PINGPONG:
+        body += "  r = bl_pingpongf(in0, in1);\n";
+        break;
+      case NODE_MATH_COMPARE:
+        body += "  r = (abs(in0 - in1) <= max(in2, 1e-5)) ? 1.0 : 0.0;\n";
+        break;
+      case NODE_MATH_MULTIPLY_ADD:
+        body += "  r = in0 * in1 + in2;\n";
+        break;
+      case NODE_MATH_SMOOTH_MIN:
+        body += "  r = bl_smoothminf(in0, in1, in2);\n";
+        break;
+      case NODE_MATH_SMOOTH_MAX:
+        body += "  r = -bl_smoothminf(-in0, -in1, in2);\n";
+        break;
+      default:
+        body += "  r = 0.0;\n";
+        break;
+    }
+    if (node->custom2 & SHD_MATH_CLAMP) {
+      body += "  r = clamp(r, 0.0, 1.0);\n";
+    }
+    body += "  return r;\n";
+    return body;
+  }
+
+  static bool use_third_input(const int op)
+  {
+    return ELEM(op,
+                NODE_MATH_WRAP,
+                NODE_MATH_COMPARE,
+                NODE_MATH_MULTIPLY_ADD,
+                NODE_MATH_SMOOTH_MIN,
+                NODE_MATH_SMOOTH_MAX);
+  }
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name GPU context and shader cache
+ * \{ */
+
+namespace {
+
+struct ShaderCacheEntry {
+  gpu::Shader *shader = nullptr;
+  std::string glsl;
+  int target_count = 0;
+  int ssbo_binding = -1;
+  int ext_ssbo_binding = -1;
+  std::vector<int> image_bindings;
+  int image_count = 0;
+  int pass_input_count = 0;
+  std::vector<int> sampler_bindings;
+  std::vector<int> pass_sampler_bindings;
+  int last_use = 0;
+  bool failed = false;
+};
+
+std::recursive_mutex g_eval_mutex;
+bool g_context_created = false;
+gpu::GPUSecondaryContextData g_secondary_context{};
+std::unordered_map<uint64_t, ShaderCacheEntry> g_shader_cache;
+int g_cache_tick = 0;
+
+constexpr size_t TEX_GPU_CACHE_MAX_ENTRIES = 96;
+
+/* GPU05 runtime state: budgeted texture pool (GPU02), persistent output cache (GPU03) and
+ * payload textures. All access is serialized by g_eval_mutex while a GPU context is active. */
+struct GpuCachePayload {
+  uint64_t id = 0;
+  tex_gpu_pool::TextureId texture_id = 0;
+  gpu::Texture *texture = nullptr;
+  tex_gpu_graph::ImageContract contract;
+  size_t bytes = 0;
+  uint64_t last_used = 0;
+};
+
+tex_gpu_integration::BlenderTextureAllocator g_texture_allocator;
+std::unique_ptr<tex_gpu_pool::TexturePool> g_texture_pool;
+std::unique_ptr<tex_gpu_graph::OutputCache> g_output_cache;
+std::unordered_map<uint64_t, GpuCachePayload> g_cache_payloads;
+uint64_t g_next_payload_id = 1;
+uint64_t g_payload_clock = 0;
+size_t g_pool_budget_bytes = 0;
+size_t g_cache_budget_bytes = 0;
+
+size_t texture_pool_budget_from_env()
+{
+  size_t mb = 2048;
+  if (const char *env = std::getenv("TEXTURE_GPU_BUDGET_MB")) {
+    const long parsed = std::atol(env);
+    if (parsed >= 16) {
+      mb = size_t(parsed);
+    }
+  }
+  return mb * 1024ull * 1024ull;
+}
+
+uint64_t fnv1a_hash(const std::string &data)
+{
+  uint64_t h = 1469598103934665603ULL;
+  for (unsigned char c : data) {
+    h ^= uint64_t(c);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+void free_entry_resources(ShaderCacheEntry &entry)
+{
+  if (entry.shader != nullptr) {
+    GPU_shader_free(entry.shader);
+    entry.shader = nullptr;
+  }
+}
+
+}  // namespace
+
+bool tex_gpu_is_available()
+{
+  if (g_context_created) {
+    return true;
+  }
+  return tex_gpu_ensure_context();
+}
+
+bool tex_gpu_ensure_context()
+{
+  std::lock_guard<std::recursive_mutex> lock(g_eval_mutex);
+  if (g_context_created) {
+    return true;
+  }
+  if (!BLI_thread_is_main()) {
+    return false;
+  }
+  if (!GPU_is_init()) {
+    if (!G.background) {
+      return false;
+    }
+    /* Lazily initialize the GPU backend in background mode (mirrors `gpu.init()`). */
+    WM_init_gpu_backend();
+    if (!GPU_backend_supported()) {
+      return false;
+    }
+    WM_init_gpu_offscreen();
+    if (!GPU_is_init()) {
+      return false;
+    }
+  }
+  if (!GPU_backend_supported()) {
+    return false;
+  }
+  g_secondary_context = gpu::GPU_create_secondary_context();
+  if (g_secondary_context.gpu_context == nullptr) {
+    return false;
+  }
+  g_context_created = true;
+  return true;
+}
+
+void tex_gpu_store_stats(Tex *tex, const TexEvalStats &stats, uint8_t backend_used)
+{
+  if (tex == nullptr) {
+    return;
+  }
+  tex->runtime.eval_backend_requested = int(stats.backend_requested);
+  tex->runtime.eval_backend_used = int(backend_used);
+  tex->runtime.eval_fallback_reason = stats.fallback_reason;
+  tex->runtime.eval_nodes = stats.nodes_evaluated;
+  tex->runtime.eval_cache_hit = stats.cache_hit ? 1 : 0;
+  tex->runtime.eval_compile_ms = float(stats.compile_ms);
+  tex->runtime.eval_time_ms = float(stats.eval_ms);
+  tex->runtime.eval_transfer_ms = float(stats.transfer_ms);
+  tex->runtime.eval_vram_mb = stats.vram_mb;
+  tex->runtime.eval_precision_used = 0;
+}
+
+
+/* -------------------------------------------------------------------- */
+/** \name Material GLSL compilation
+ * \{ */
+
+static void append_glsl_array(std::string &out,
+                              const char *name,
+                              const float *values,
+                              const int count)
+{
+  out += "const float ";
+  out += name;
+  out += "[";
+  out += std::to_string(count);
+  out += "] = {";
+  for (int i = 0; i < count; i++) {
+    if (i) {
+      out += ", ";
+    }
+    out += glsl_float(values[i]);
+  }
+  out += "};\n";
+}
+
+
+/** \} */
+
+namespace {
+void clear_output_cache_runtime();
+}
+
+void tex_gpu_cache_clear()
+{
+  std::lock_guard<std::recursive_mutex> lock(g_eval_mutex);
+  if (g_context_created) {
+    gpu::GPUSecondaryContextSavedState prev{};
+    gpu::GPU_secondary_context_activate_saved(g_secondary_context, &prev);
+    for (auto &item : g_shader_cache) {
+      free_entry_resources(item.second);
+    }
+    clear_output_cache_runtime();
+    gpu::GPU_secondary_context_restore_saved(g_secondary_context, prev);
+  }
+  g_shader_cache.clear();
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Evaluation
+ * \{ */
+
+namespace {
+
+class SecondaryContextScope {
+ public:
+  SecondaryContextScope()
+  {
+    if (GPU_context_active_get() == g_secondary_context.gpu_context) {
+      return;
+    }
+    gpu::GPU_secondary_context_activate_saved(g_secondary_context, &prev_);
+    switched_ = true;
+  }
+  ~SecondaryContextScope()
+  {
+    if (switched_) {
+      gpu::GPU_secondary_context_restore_saved(g_secondary_context, prev_);
+    }
+  }
+
+ private:
+  gpu::GPUSecondaryContextSavedState prev_{};
+  bool switched_ = false;
+};
+
+uint64_t filesystem_time_ms()
+{
+  using namespace std::chrono;
+  return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+double now_seconds()
+{
+  using namespace std::chrono;
+  return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+void ensure_gpu_runtime()
+{
+  if (g_pool_budget_bytes == 0) {
+    g_pool_budget_bytes = texture_pool_budget_from_env();
+    const size_t cache_cap = 512ull * 1024ull * 1024ull;
+    g_cache_budget_bytes = std::min(g_pool_budget_bytes / 2, cache_cap);
+    if (const char *env = std::getenv("TEXTURE_GPU_CACHE_MB")) {
+      const long parsed = std::atol(env);
+      if (parsed >= 4) {
+        g_cache_budget_bytes = size_t(parsed) * 1024ull * 1024ull;
+      }
+    }
+  }
+  if (!g_output_cache) {
+    g_output_cache = std::make_unique<tex_gpu_graph::OutputCache>();
+  }
+  if (!g_texture_pool) {
+    tex_gpu_pool::PoolConfig config;
+    config.budget_bytes = g_pool_budget_bytes;
+    config.max_texture_extent = 16384;
+    g_texture_pool = std::make_unique<tex_gpu_pool::TexturePool>(g_texture_allocator,
+                                                                  config);
+  }
+}
+
+size_t cache_payload_bytes()
+{
+  size_t total = 0;
+  for (const auto &item : g_cache_payloads) {
+    total += item.second.bytes;
+  }
+  return total;
+}
+
+bool payload_is_referenced(const uint64_t payload_id)
+{
+  if (!g_output_cache) {
+    return false;
+  }
+  for (const auto &item : g_output_cache->entries()) {
+    if (item.second.payload_id == payload_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void release_payload_texture(const uint64_t payload_id, const bool force)
+{
+  if (payload_id == 0) {
+    return;
+  }
+  if (!force && payload_is_referenced(payload_id)) {
+    return;
+  }
+  auto it = g_cache_payloads.find(payload_id);
+  if (it == g_cache_payloads.end()) {
+    return;
+  }
+  if (g_texture_pool && it->second.texture_id != 0) {
+    g_texture_pool->release(it->second.texture_id, nullptr);
+  }
+  g_cache_payloads.erase(it);
+}
+
+void release_invalidated_payloads(const std::vector<uint64_t> &payloads)
+{
+  for (const uint64_t id : payloads) {
+    release_payload_texture(id, false);
+  }
+}
+
+void release_payload_texture(const uint64_t payload_id)
+{
+  release_payload_texture(payload_id, true);
+}
+
+void evict_cache_payloads(size_t target_bytes, const uint64_t exclude_payload_id = 0)
+{
+  if (!g_output_cache || cache_payload_bytes() <= target_bytes) {
+    return;
+  }
+  struct Victim {
+    uint64_t last_used = 0;
+    tex_gpu_graph::OutputIdentity identity;
+  };
+  std::vector<Victim> victims;
+  for (const auto &item : g_output_cache->entries()) {
+    const uint64_t pid = item.second.payload_id;
+    if (pid == 0 || pid == exclude_payload_id) {
+      continue;
+    }
+    auto pit = g_cache_payloads.find(pid);
+    if (pit == g_cache_payloads.end()) {
+      continue;
+    }
+    Victim v;
+    v.last_used = pit->second.last_used;
+    v.identity = item.first;
+    victims.push_back(v);
+  }
+  std::sort(victims.begin(), victims.end(), [](const Victim &a, const Victim &b) {
+    return a.last_used < b.last_used;
+  });
+  for (const Victim &v : victims) {
+    if (cache_payload_bytes() <= target_bytes) {
+      break;
+    }
+    if (!g_output_cache->find(v.identity)) {
+      continue;
+    }
+    const tex_gpu_graph::InvalidationResult inv =
+        g_output_cache->invalidate_output(v.identity);
+    release_invalidated_payloads(inv.released_payloads);
+  }
+}
+
+uint64_t store_cache_payload(const tex_gpu_graph::OutputIdentity &identity,
+                             const tex_gpu_graph::RevisionTable &table,
+                             const tex_gpu_graph::ImageContract &contract,
+                             const tex_gpu_pool::AcquiredTexture &lease)
+{
+  if (!lease.valid() || !g_output_cache || !g_texture_pool) {
+    return 0;
+  }
+  if (lease.bytes > g_cache_budget_bytes) {
+    return 0;
+  }
+  const uint64_t payload_id = g_next_payload_id++;
+  GpuCachePayload payload;
+  payload.id = payload_id;
+  payload.texture_id = lease.id;
+  payload.texture = static_cast<gpu::Texture *>(lease.backend_handle);
+  payload.contract = contract;
+  payload.bytes = lease.bytes;
+  payload.last_used = ++g_payload_clock;
+  g_cache_payloads[payload_id] = payload;
+
+  const tex_gpu_graph::StoreResult stored = g_output_cache->store_from_table(
+      identity, table, contract, payload_id, lease.bytes);
+  if (stored.has_released_payload && stored.released_payload_id != payload_id) {
+    release_payload_texture(stored.released_payload_id, false);
+  }
+  if (cache_payload_bytes() > g_cache_budget_bytes) {
+    /* Keep the just-stored entry resident. */
+    evict_cache_payloads(g_cache_budget_bytes, payload_id);
+  }
+  return payload_id;
+}
+
+uint64_t store_cache_payload_alias(const tex_gpu_graph::OutputIdentity &identity,
+                                   const tex_gpu_graph::RevisionTable &table,
+                                   const tex_gpu_graph::ImageContract &contract,
+                                   const uint64_t payload_id,
+                                   const uint64_t payload_bytes)
+{
+  if (payload_id == 0 || !g_output_cache) {
+    return 0;
+  }
+  const tex_gpu_graph::StoreResult stored = g_output_cache->store_from_table(
+      identity, table, contract, payload_id, payload_bytes);
+  if (stored.has_released_payload && stored.released_payload_id != payload_id) {
+    release_payload_texture(stored.released_payload_id, false);
+  }
+  return payload_id;
+}
+
+void prune_tree_cache_entries(const bNodeTree &ntree,
+                              const std::string &scope,
+                              const tex_gpu_graph::RevisionTable &table)
+{
+  if (!g_output_cache) {
+    return;
+  }
+  const std::string prefix = scope + ":";
+  std::unordered_set<std::string> existing_nodes;
+  for (const bNode &node : ntree.nodes) {
+    if (node.identifier > 0) {
+      existing_nodes.insert(prefix + std::to_string(node.identifier));
+    }
+    else {
+      existing_nodes.insert(prefix + "node:" + node.name);
+    }
+  }
+  std::vector<tex_gpu_graph::OutputIdentity> stale;
+  for (const auto &item : g_output_cache->entries()) {
+    const std::string &node_key = item.first.node;
+    if (node_key.compare(0, prefix.size(), prefix) != 0) {
+      continue;
+    }
+    /* A node deleted from the tree invalidates its entries. Entries of nodes that still exist
+     * but are outside the current request (another branch or another output of the same tree)
+     * are kept; they are validated against their revision when that branch is requested. */
+    if (existing_nodes.find(node_key) == existing_nodes.end()) {
+      stale.push_back(item.first);
+      continue;
+    }
+    const tex_gpu_graph::Digest latest = table.revision(item.first.node, item.first.socket);
+    if (!latest.empty() && latest != item.second.revision) {
+      stale.push_back(item.first);
+    }
+  }
+  for (const tex_gpu_graph::OutputIdentity &identity : stale) {
+    if (!g_output_cache->find(identity)) {
+      continue;
+    }
+    const tex_gpu_graph::InvalidationResult inv =
+        g_output_cache->invalidate_output(identity);
+    release_invalidated_payloads(inv.released_payloads);
+  }
+}
+
+void clear_output_cache_runtime()
+{
+  if (g_output_cache) {
+    const tex_gpu_graph::InvalidationResult inv = g_output_cache->clear();
+    release_invalidated_payloads(inv.released_payloads);
+  }
+  for (auto &item : g_cache_payloads) {
+    if (g_texture_pool && item.second.texture_id != 0) {
+      g_texture_pool->release(item.second.texture_id, nullptr);
+    }
+  }
+  g_cache_payloads.clear();
+  if (g_texture_pool) {
+    g_texture_pool->trim_cache();
+  }
+}
+
+}  // namespace
+
+bool tex_gpu_graph_supported(bNodeTree *ntree, Span<TexEvalTarget> targets, int *r_fallback_reason)
+{
+  if (ntree == nullptr) {
+    return false;
+  }
+  ProgramBuilder builder(*ntree);
+  const bool ok = builder.build(targets);
+  if (!ok && r_fallback_reason != nullptr) {
+    *r_fallback_reason = builder.fallback;
+  }
+  return ok;
+}
+
+namespace {
+
+struct TargetCacheMeta {
+  bool cacheable = false;
+  tex_gpu_graph::OutputIdentity identity;
+  tex_gpu_graph::Digest revision;
+  tex_gpu_graph::ImageContract contract;
+  VType target_channel = VType::Color;
+};
+
+void fill_param_buffer(const TexEvalOptions &options,
+                       const Vector<float> &builder_params,
+                       std::vector<float> &buffer)
+{
+  const int full_w = options.full_width > 0 ? options.full_width : options.width;
+  const int full_h = options.full_height > 0 ? options.full_height : options.height;
+  const size_t total_slots = size_t(TEX_GPU_PARAM_BASE) + size_t(builder_params.size());
+  const size_t padded_slots = (total_slots + 3) & ~size_t(3);
+  buffer.assign(padded_slots, 0.0f);
+  buffer[TEX_GPU_SLOT_WIDTH] = float(options.width);
+  buffer[TEX_GPU_SLOT_HEIGHT] = float(options.height);
+  buffer[TEX_GPU_SLOT_ORIGIN_X] = float(options.origin_x);
+  buffer[TEX_GPU_SLOT_ORIGIN_Y] = float(options.origin_y);
+  buffer[TEX_GPU_SLOT_FULL_W] = float(full_w);
+  buffer[TEX_GPU_SLOT_FULL_H] = float(full_h);
+  buffer[TEX_GPU_SLOT_FRAME] = float(options.cfra);
+  buffer[TEX_GPU_SLOT_Z] = options.z_offset;
+  buffer[TEX_GPU_SLOT_XMIN] = options.x_min;
+  buffer[TEX_GPU_SLOT_XMAX] = options.x_max;
+  buffer[TEX_GPU_SLOT_YMIN] = options.y_min;
+  buffer[TEX_GPU_SLOT_YMAX] = options.y_max;
+  {
+    float lum[3] = {0.2126f, 0.7152f, 0.0722f};
+    IMB_colormanagement_get_luminance_coefficients(lum);
+    buffer[TEX_GPU_SLOT_LUM_R] = lum[0];
+    buffer[TEX_GPU_SLOT_LUM_G] = lum[1];
+    buffer[TEX_GPU_SLOT_LUM_B] = lum[2];
+  }
+  const uchar *hash = BLI_noise_hash_uchar_512;
+  for (int i = 0; i < TEX_GPU_HASH_COUNT; i++) {
+    buffer[TEX_GPU_HASH_BASE + i] = float(hash[i]);
+  }
+  const float *vect = BLI_noise_classic_hash_vect();
+  for (int i = 0; i < TEX_GPU_VECT_COUNT; i++) {
+    buffer[TEX_GPU_VECT_BASE + i] = vect[i];
+  }
+  const float *pnt = BLI_noise_classic_hash_pnt();
+  for (int i = 0; i < TEX_GPU_PNT_COUNT; i++) {
+    buffer[TEX_GPU_PNT_BASE + i] = pnt[i];
+  }
+  uint pub_count = 0;
+  const uchar *pub = BLI_noise_classic_perlin_ub(&pub_count);
+  for (int i = 0; i < TEX_GPU_PERLIN_UB_COUNT; i++) {
+    buffer[TEX_GPU_PERLIN_UB_BASE + i] = float(pub[i]);
+  }
+  const float *pv3 = BLI_noise_classic_perlin_v3();
+  for (int i = 0; i < TEX_GPU_PERLIN_V3_COUNT; i++) {
+    buffer[TEX_GPU_PERLIN_V3_BASE + i] = pv3[i];
+  }
+  for (int i = 0; i < builder_params.size(); i++) {
+    buffer[TEX_GPU_PARAM_BASE + i] = builder_params[i];
+  }
+}
+
+ShaderCacheEntry *acquire_shader(const std::string &glsl,
+                                 const int target_count,
+                                 const int image_count,
+                                 const int pass_input_count,
+                                 TexEvalStats &stats,
+                                 bool &r_shader_hit,
+                                 int &r_fallback,
+                                 std::string &r_error,
+                                 const bool rw_extents_ssbo = false)
+{
+  const uint64_t key = fnv1a_hash(glsl);
+  auto it = g_shader_cache.find(key);
+  if (it != g_shader_cache.end() && it->second.glsl == glsl && !it->second.failed &&
+      it->second.shader != nullptr && it->second.target_count == target_count &&
+      it->second.image_count == image_count && it->second.pass_input_count == pass_input_count)
+  {
+    it->second.last_use = ++g_cache_tick;
+    r_shader_hit = true;
+    return &it->second;
+  }
+  if (it != g_shader_cache.end() && it->second.failed && it->second.glsl == glsl) {
+    r_fallback = TEX_EVAL_FALLBACK_COMPILE_ERROR;
+    r_error = "GPU shader compilation failed previously";
+    return nullptr;
+  }
+
+  const double t_compile_start = now_seconds();
+  static const std::vector<std::string> kOutputNames = [] {
+    std::vector<std::string> names;
+    for (int i = 0; i < 64; i++) {
+      names.push_back("img_output" + std::to_string(i));
+    }
+    return names;
+  }();
+  static const std::vector<std::string> kSourceNames = [] {
+    std::vector<std::string> names;
+    for (int i = 0; i < 64; i++) {
+      names.push_back("img_src" + std::to_string(i));
+    }
+    return names;
+  }();
+  static const std::vector<std::string> kPassNames = [] {
+    std::vector<std::string> names;
+    for (int i = 0; i < 64; i++) {
+      names.push_back("img_pass" + std::to_string(i));
+    }
+    return names;
+  }();
+  gpu::shader::ShaderCreateInfo info("pyGPU_Shader");
+  info.storage_buf(0, gpu::shader::Qualifier::read, "float", "params[]");
+  if (rw_extents_ssbo) {
+    info.storage_buf(1, gpu::shader::Qualifier::read_write, "uint", "ff_extents[]");
+  }
+  for (int t = 0; t < target_count && t < 64; t++) {
+    info.image(t,
+               gpu::TextureFormat::SFLOAT_32_32_32_32,
+               gpu::shader::Qualifier::write,
+               gpu::shader::ImageReadWriteType::image2D,
+               kOutputNames[t].c_str());
+  }
+  for (int i = 0; i < image_count && i < 64; i++) {
+    info.sampler(i, gpu::shader::ImageType::Float2D, kSourceNames[i].c_str());
+  }
+  for (int i = 0; i < pass_input_count && i < 64; i++) {
+    info.sampler(image_count + i, gpu::shader::ImageType::Float2D, kPassNames[i].c_str());
+  }
+  info.local_group_size(8, 8, 1);
+  info.compute_source_generated = glsl;
+
+  gpu::Shader *shader = GPU_shader_create_from_info_python(
+      reinterpret_cast<const GPUShaderCreateInfo *>(&info));
+  const double t_compile_end = now_seconds();
+  stats.compile_ms += t_compile_end - t_compile_start;
+  r_shader_hit = false;
+
+  if (shader == nullptr) {
+    ShaderCacheEntry failed_entry;
+    failed_entry.glsl = glsl;
+    failed_entry.failed = true;
+    failed_entry.target_count = target_count;
+    failed_entry.image_count = image_count;
+    failed_entry.pass_input_count = pass_input_count;
+    g_shader_cache[key] = std::move(failed_entry);
+    fprintf(stderr, "[Texture GPU] Shader compilation failed (%s)\n", r_error.c_str());
+    r_fallback = TEX_EVAL_FALLBACK_COMPILE_ERROR;
+    r_error = "GPU shader compilation failed";
+    return nullptr;
+  }
+
+  ShaderCacheEntry new_entry;
+  new_entry.shader = shader;
+  new_entry.glsl = glsl;
+  new_entry.target_count = target_count;
+  new_entry.image_count = image_count;
+  new_entry.pass_input_count = pass_input_count;
+  new_entry.ssbo_binding = GPU_shader_get_ssbo_binding(shader, "params");
+  if (rw_extents_ssbo) {
+    new_entry.ext_ssbo_binding = GPU_shader_get_ssbo_binding(shader, "ff_extents");
+    if (new_entry.ext_ssbo_binding < 0) {
+      GPU_shader_free(shader);
+      r_fallback = TEX_EVAL_FALLBACK_COMPILE_ERROR;
+      r_error = "Flood Fill Gradient extents SSBO binding missing";
+      return nullptr;
+    }
+  }
+  new_entry.image_bindings.resize(target_count);
+  for (int t = 0; t < target_count && t < 64; t++) {
+    new_entry.image_bindings[t] = GPU_shader_get_sampler_binding(shader, kOutputNames[t].c_str());
+  }
+  new_entry.sampler_bindings.resize(image_count);
+  for (int i = 0; i < image_count && i < 64; i++) {
+    new_entry.sampler_bindings[i] = GPU_shader_get_sampler_binding(shader, kSourceNames[i].c_str());
+  }
+  new_entry.pass_sampler_bindings.resize(pass_input_count);
+  for (int i = 0; i < pass_input_count && i < 64; i++) {
+    new_entry.pass_sampler_bindings[i] = GPU_shader_get_sampler_binding(shader, kPassNames[i].c_str());
+  }
+  new_entry.last_use = ++g_cache_tick;
+
+  if (g_shader_cache.size() >= TEX_GPU_CACHE_MAX_ENTRIES) {
+    auto victim = g_shader_cache.begin();
+    for (auto it2 = g_shader_cache.begin(); it2 != g_shader_cache.end(); ++it2) {
+      if (it2->second.last_use < victim->second.last_use) {
+        victim = it2;
+      }
+    }
+    if (victim->second.shader != nullptr) {
+      free_entry_resources(victim->second);
+    }
+    g_shader_cache.erase(victim);
+  }
+  auto res = g_shader_cache.emplace(key, std::move(new_entry));
+  return &res.first->second;
+}
+
+gpu::Texture *create_source_image_texture(const GImageSource &src, bool &r_success)
+{
+  r_success = true;
+  const float zero_pixel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  ImBuf *ibuf = nullptr;
+  if (src.ima != nullptr) {
+    ibuf = BKE_image_acquire_ibuf(src.ima, const_cast<ImageUser *>(&src.iuser), nullptr);
+    if (ibuf != nullptr && ibuf->float_data() == nullptr) {
+      BLI_thread_lock(LOCK_IMAGE);
+      if (ibuf->float_data() == nullptr) {
+        IMB_float_from_byte(ibuf);
+      }
+      BLI_thread_unlock(LOCK_IMAGE);
+    }
+  }
+  const float *data = (ibuf != nullptr) ? ibuf->float_data() : nullptr;
+  gpu::Texture *texture = nullptr;
+  if (data != nullptr && ibuf->x > 0 && ibuf->y > 0) {
+    texture = GPU_texture_create_2d("tex_gpu_image",
+                                    uint(ibuf->x),
+                                    uint(ibuf->y),
+                                    1,
+                                    gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                    GPU_TEXTURE_USAGE_SHADER_READ,
+                                    data);
+  }
+  if (ibuf != nullptr) {
+    BKE_image_release_ibuf(src.ima, ibuf, nullptr);
+  }
+  if (texture == nullptr) {
+    texture = GPU_texture_create_2d("tex_gpu_image_empty",
+                                    1,
+                                    1,
+                                    1,
+                                    gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                    GPU_TEXTURE_USAGE_SHADER_READ,
+                                    zero_pixel);
+  }
+  if (texture == nullptr) {
+    r_success = false;
+  }
+  return texture;
+}
+
+bool dispatch_fast_pointwise(bNodeTree &ntree,
+                             Span<TexEvalTarget> targets,
+                             const TexEvalOptions &options,
+                             float *const *r_rects,
+                             Span<TargetCacheMeta> metas,
+                             const tex_gpu_graph::RevisionTable &table,
+                             TexEvalStats &stats,
+                             bool &r_shader_hits,
+                             std::string &r_error,
+                             int &r_fallback)
+{
+  ProgramBuilder builder(ntree);
+  if (!builder.build(targets)) {
+    r_fallback = builder.fallback;
+    r_error = builder.error;
+    return false;
+  }
+  CodeGenerator gen(builder);
+  const std::string glsl = gen.generate_compute();
+  stats.nodes_evaluated = int(builder.nodes.size());
+
+  bool shader_hit = false;
+  ShaderCacheEntry *entry = acquire_shader(
+      glsl, int(targets.size()), int(builder.images.size()), 0, stats, shader_hit, r_fallback, r_error);
+  if (entry == nullptr) {
+    return false;
+  }
+  r_shader_hits = shader_hit;
+
+  std::vector<float> buffer;
+  fill_param_buffer(options, builder.params, buffer);
+  gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(
+      buffer.size() * sizeof(float), buffer.data(), GPU_USAGE_STATIC, "tex_gpu_params");
+  if (ssbo == nullptr) {
+    r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+    r_error = "Failed to create GPU parameter buffer";
+    return false;
+  }
+
+  std::vector<tex_gpu_pool::AcquiredTexture> leases(size_t(targets.size()));
+  std::vector<gpu::Texture *> source_textures(builder.images.size(), nullptr);
+  bool success = true;
+  double peak_bytes = 0.0;
+  const double t_eval_start = now_seconds();
+  for (int t = 0; t < targets.size(); t++) {
+    const tex_gpu_graph::ImageContract &contract = metas[t].contract;
+    tex_gpu_pool::TextureExtent extent;
+    std::string extent_err;
+    if (!tex_gpu_pool::image_storage_extent(contract, &extent, &extent_err)) {
+      success = false;
+      break;
+    }
+    const tex_gpu_pool::GpuFormat format = tex_gpu_pool::gpu_format_from_contract(contract);
+    tex_gpu_pool::PoolStatus status;
+    const std::string dbg = "tex_gpu_target_" + std::to_string(t);
+    if (!g_texture_pool->acquire(format,
+                                 extent.width,
+                                 extent.height,
+                                 dbg.c_str(),
+                                 &leases[size_t(t)],
+                                 &status))
+    {
+      r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+      r_error = "GPU texture pool: " + status.message;
+      success = false;
+      break;
+    }
+    peak_bytes += double(leases[size_t(t)].bytes);
+  }
+  if (success) {
+    for (int i = 0; i < builder.images.size(); i++) {
+      source_textures[size_t(i)] = create_source_image_texture(builder.images[i], success);
+      if (!success) {
+        break;
+      }
+    }
+  }
+
+  if (success) {
+    GPU_shader_bind(entry->shader);
+    GPU_storagebuf_bind(ssbo, entry->ssbo_binding);
+    for (int t = 0; t < targets.size(); t++) {
+      GPU_texture_image_bind(static_cast<gpu::Texture *>(leases[size_t(t)].backend_handle),
+                             entry->image_bindings[t]);
+    }
+    for (int i = 0; i < builder.images.size(); i++) {
+      GPU_texture_bind(source_textures[size_t(i)], entry->sampler_bindings[i]);
+    }
+    const uint groups_x = (uint(options.width) + 7) / 8;
+    const uint groups_y = (uint(options.height) + 7) / 8;
+    GPU_compute_dispatch(entry->shader, groups_x, groups_y, 1);
+    GPU_shader_unbind();
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                       GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+    GPU_finish();
+    stats.eval_ms = now_seconds() - t_eval_start;
+
+    const size_t pixel_count = size_t(options.width) * size_t(options.height);
+    const double t_transfer_start = now_seconds();
+    for (int t = 0; t < targets.size(); t++) {
+      gpu::Texture *texture = static_cast<gpu::Texture *>(leases[size_t(t)].backend_handle);
+      float *data = static_cast<float *>(GPU_texture_read(texture, GPU_DATA_FLOAT, 0));
+      if (data == nullptr) {
+        success = false;
+        break;
+      }
+      memcpy(r_rects[t], data, pixel_count * 4 * sizeof(float));
+      MEM_delete(data);
+    }
+    stats.transfer_ms += now_seconds() - t_transfer_start;
+  }
+
+  GPU_storagebuf_unbind(ssbo);
+  for (int i = 0; i < builder.images.size(); i++) {
+    if (source_textures[size_t(i)] != nullptr) {
+      GPU_texture_unbind(source_textures[size_t(i)]);
+      GPU_texture_free(source_textures[size_t(i)]);
+    }
+  }
+  GPU_storagebuf_free(ssbo);
+
+  if (success) {
+    bool r_ok = true;
+    for (int t = 0; t < targets.size(); t++) {
+      if (!leases[size_t(t)].valid()) {
+        continue;
+      }
+      if (metas[t].cacheable && !metas[t].revision.empty()) {
+        const uint64_t pid = store_cache_payload(
+            metas[t].identity, table, metas[t].contract, leases[size_t(t)]);
+        if (pid != 0) {
+          leases[size_t(t)] = tex_gpu_pool::AcquiredTexture{};
+        }
+        else {
+          g_texture_pool->release(leases[size_t(t)].id, nullptr);
+          leases[size_t(t)] = tex_gpu_pool::AcquiredTexture{};
+        }
+      }
+      else {
+        g_texture_pool->release(leases[size_t(t)].id, nullptr);
+        leases[size_t(t)] = tex_gpu_pool::AcquiredTexture{};
+      }
+    }
+    (void)r_ok;
+  }
+  else {
+    for (auto &lease : leases) {
+      if (lease.valid()) {
+        g_texture_pool->release(lease.id, nullptr);
+      }
+    }
+    r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+    if (r_error.empty()) {
+      r_error = "GPU evaluation failed";
+    }
+    return false;
+  }
+  stats.vram_mb = float(peak_bytes / (1024.0 * 1024.0));
+  return true;
+}
+
+bool dispatch_multipass_plan(bNodeTree &ntree,
+                             const tex_gpu_graph::Plan &plan,
+                             const std::vector<const bNode *> &plan_nodes,
+                             const TexEvalOptions &options,
+                             float *const *r_rects,
+                             Span<TargetCacheMeta> metas,
+                             const tex_gpu_graph::RevisionTable &table,
+                             TexEvalStats &stats,
+                             bool &r_shader_hits,
+                             std::string &r_error,
+                             int &r_fallback)
+{
+  if (std::getenv("TEXTURE_GPU_DEBUG_PLAN") != nullptr) {
+    fprintf(stderr, "[Texture GPU] plan:\n%s", tex_gpu_graph::plan_to_string(plan).c_str());
+  }
+  bool any_allocation_failure = false;
+  int attempts = 2;
+  for (int attempt = 0; attempt < attempts; attempt++) {
+    any_allocation_failure = false;
+    stats.eval_ms = 0.0;
+    stats.transfer_ms = 0.0;
+    stats.vram_mb = 0.0f;
+    r_shader_hits = true;
+    bool compiled_any = false;
+
+    if (attempt > 0) {
+      evict_cache_payloads(0);
+      if (g_texture_pool) {
+        g_texture_pool->trim_cache();
+      }
+    }
+    tex_gpu_pool::PlanTextureAllocator allocator;
+    tex_gpu_pool::PoolStatus pool_status;
+    if (!allocator.init(plan, *g_texture_pool, &pool_status)) {
+      if (pool_status.code == tex_gpu_pool::PoolError::BudgetExceeded ||
+          pool_status.code == tex_gpu_pool::PoolError::AllocationFailed)
+      {
+        any_allocation_failure = true;
+        continue;
+      }
+      r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+      r_error = "Plan allocator init: " + pool_status.message;
+      return false;
+    }
+
+    const double t_eval_start = now_seconds();
+    bool success = true;
+    for (int pass_index = 0; pass_index < int(plan.passes.size()) && success; pass_index++) {
+      if (!allocator.begin_pass(pass_index, &pool_status)) {
+        r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+        r_error = "Pass texture allocation: " + pool_status.message;
+        if (pool_status.code == tex_gpu_pool::PoolError::BudgetExceeded ||
+            pool_status.code == tex_gpu_pool::PoolError::AllocationFailed)
+        {
+          any_allocation_failure = true;
+        }
+        allocator.abort();
+        success = false;
+        break;
+      }
+      const tex_gpu_graph::Pass &pass = plan.passes[size_t(pass_index)];
+      if (pass.outputs.empty()) {
+        allocator.end_pass(pass_index, nullptr);
+        continue;
+      }
+      if (std::getenv("TEXTURE_GPU_DEBUG_PLAN") != nullptr) {
+        for (const int image_id : pass.outputs) {
+          const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+          fprintf(stderr,
+                  "[Texture GPU] pass %d image %d extent %dx%d\n",
+                  pass_index,
+                  image_id,
+                  tex ? tex->width : -1,
+                  tex ? tex->height : -1);
+        }
+      }
+      const tex_gpu_graph::ImageContract &first_contract =
+          plan.images[size_t(pass.outputs[0])].contract;
+      ProgramBuilder builder(ntree);
+      builder.set_pass_contract_size(first_contract.width, first_contract.height);
+      if (!builder.build_pass(plan, pass_index, plan_nodes)) {
+        r_fallback = builder.fallback;
+        r_error = builder.error;
+        allocator.abort();
+        success = false;
+        break;
+      }
+
+      std::vector<PassOutputSpec> outputs;
+      outputs.reserve(pass.outputs.size());
+      for (const int image_id : pass.outputs) {
+        const tex_gpu_graph::ImageHandle &handle = plan.images[size_t(image_id)];
+        const int local = builder.local_node_index_for_plan_request(handle.node);
+        if (local < 0 || handle.node < 0 || handle.node >= int(plan_nodes.size())) {
+          r_fallback = TEX_EVAL_FALLBACK_UNSUPPORTED_NODE;
+          r_error = "Pass output node was not compiled";
+          allocator.abort();
+          success = false;
+          break;
+        }
+        const bNode *producer = plan_nodes[size_t(handle.node)];
+        VType source_type = VType::Color;
+        int out_i = 0;
+        for (const bNodeSocket &sock : producer->outputs) {
+          if (out_i == handle.socket) {
+            if (!vtype_from_socket(sock.type, source_type)) {
+              source_type = VType::Color;
+            }
+            break;
+          }
+          out_i++;
+        }
+        PassOutputSpec spec;
+        spec.plan_image = image_id;
+        spec.local_node = local;
+        spec.out_socket = handle.socket;
+        spec.halo = handle.contract.halo;
+        spec.source_type = source_type;
+        spec.is_target = handle.is_target;
+        if (handle.is_target) {
+          for (int j = 0; j < int(plan.targets.size()); j++) {
+            if (plan.targets[size_t(j)] == image_id && j < int(metas.size())) {
+              spec.target_channel = metas[j].target_channel;
+              break;
+            }
+          }
+        }
+        outputs.push_back(spec);
+      }
+      if (!success) {
+        break;
+      }
+
+      if (std::getenv("TEXTURE_GPU_DEBUG_PLAN") != nullptr) {
+        fprintf(stderr,
+                "[Texture GPU] pass %d kind=%d outputs=%zu pass_inputs=%zu\n",
+                pass_index,
+                int(pass.kind),
+                outputs.size(),
+                builder.pass_inputs.size());
+        for (const PassOutputSpec &spec : outputs) {
+          fprintf(stderr,
+                  "  out image=%d local=%d sock=%d halo=%d src_type=%d target=%d\n",
+                  spec.plan_image,
+                  spec.local_node,
+                  spec.out_socket,
+                  spec.halo,
+                  int(spec.source_type),
+                  int(spec.is_target));
+        }
+        for (int pi = 0; pi < builder.pass_inputs.size(); pi++) {
+          const GPassInput &pin = builder.pass_inputs[pi];
+          fprintf(stderr,
+                  "  in %d image=%d halo=%d read=%d interp=%d ext=%d src_type=%d\n",
+                  pi,
+                  pin.plan_image,
+                  pin.halo,
+                  pin.read,
+                  pin.interpolation,
+                  pin.ext_x,
+                  int(pin.source_type));
+        }
+      }
+      const bool al_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
+                           pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
+                           pass.nodes[0] < int(plan_nodes.size()) &&
+                           plan_nodes[size_t(pass.nodes[0])] != nullptr &&
+                           plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+                               TEX_NODE_AUTO_LEVELS;
+      if (al_pass) {
+        /* Auto Levels (MSK04): three compute stages inside one Global pass.
+         * Stage 1 reduces 8x8 blocks into two scratch textures (min/max RGB);
+         * stage 2 reduces all blocks into two 1x1 global textures;
+         * stage 3 normalizes every input pixel and writes every pass output. */
+        const bNode *al_node = plan_nodes[size_t(pass.nodes[0])];
+        const bool al_luminance = (al_node->custom1 & 1) == 0;
+        const bool al_clamp = (al_node->custom2 & 1) != 0;
+        CodeGenerator gen1(builder);
+        const std::string glsl1 = gen1.generate_auto_levels_reduce(al_luminance);
+        CodeGenerator gen2(builder);
+        const std::string glsl2 = gen2.generate_auto_levels_finalize();
+        CodeGenerator gen3(builder);
+        const std::string glsl3 = gen3.generate_auto_levels_apply(outputs,
+                                                                  al_luminance,
+                                                                  al_clamp);
+        stats.nodes_evaluated += int(builder.nodes.size());
+        bool hit1 = false;
+        bool hit2 = false;
+        bool hit3 = false;
+        ShaderCacheEntry *entry1 = acquire_shader(glsl1,
+                                                  2,
+                                                  0,
+                                                  int(builder.pass_inputs.size()),
+                                                  stats,
+                                                  hit1,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry1 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry2 = acquire_shader(glsl2,
+                                                  2,
+                                                  0,
+                                                  2,
+                                                  stats,
+                                                  hit2,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry2 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry3 = acquire_shader(glsl3,
+                                                  int(outputs.size()),
+                                                  0,
+                                                  int(builder.pass_inputs.size()) + 2,
+                                                  stats,
+                                                  hit3,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry3 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!hit1 || !hit2 || !hit3) {
+          compiled_any = true;
+        }
+        std::vector<float> buffer;
+        fill_param_buffer(options, builder.params, buffer);
+        gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(buffer.size() * sizeof(float),
+                                                          buffer.data(),
+                                                          GPU_USAGE_STATIC,
+                                                          "tex_auto_levels_params");
+        if (ssbo == nullptr) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Failed to create GPU parameter buffer";
+          allocator.abort();
+          success = false;
+          break;
+        }
+        const int al_w = std::max(options.width, 1);
+        const int al_h = std::max(options.height, 1);
+        const int al_bw = (al_w + 7) / 8;
+        const int al_bh = (al_h + 7) / 8;
+        gpu::Texture *scratch_min = GPU_texture_create_2d("tex_auto_levels_min",
+                                                          uint(al_bw),
+                                                          uint(al_bh),
+                                                          1,
+                                                          gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                          GPU_TEXTURE_USAGE_GENERAL,
+                                                          nullptr);
+        gpu::Texture *scratch_max = GPU_texture_create_2d("tex_auto_levels_max",
+                                                          uint(al_bw),
+                                                          uint(al_bh),
+                                                          1,
+                                                          gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                          GPU_TEXTURE_USAGE_GENERAL,
+                                                          nullptr);
+        gpu::Texture *global_min = GPU_texture_create_2d("tex_auto_levels_gmin",
+                                                         1,
+                                                         1,
+                                                         1,
+                                                         gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                         GPU_TEXTURE_USAGE_GENERAL,
+                                                         nullptr);
+        gpu::Texture *global_max = GPU_texture_create_2d("tex_auto_levels_gmax",
+                                                         1,
+                                                         1,
+                                                         1,
+                                                         gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                         GPU_TEXTURE_USAGE_GENERAL,
+                                                         nullptr);
+        bool al_ok = scratch_min != nullptr && scratch_max != nullptr && global_min != nullptr &&
+                     global_max != nullptr;
+        if (!al_ok) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Auto Levels scratch texture allocation failed";
+        }
+        if (al_ok) {
+          const uint groups_bx = (uint(al_bw) + 7) / 8;
+          const uint groups_by = (uint(al_bh) + 7) / 8;
+          GPU_shader_bind(entry1->shader);
+          GPU_storagebuf_bind(ssbo, entry1->ssbo_binding);
+          GPU_texture_image_bind(scratch_min, entry1->image_bindings[0]);
+          GPU_texture_image_bind(scratch_max, entry1->image_bindings[1]);
+          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
+            const int image_id = builder.pass_inputs[int(i)].plan_image;
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+            if (tex == nullptr) {
+              al_ok = false;
+              break;
+            }
+            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                             entry1->pass_sampler_bindings[int(i)]);
+          }
+          if (al_ok) {
+            GPU_compute_dispatch(entry1->shader, groups_bx, groups_by, 1);
+          }
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        if (al_ok) {
+          GPU_shader_bind(entry2->shader);
+          GPU_storagebuf_bind(ssbo, entry2->ssbo_binding);
+          GPU_texture_bind(scratch_min, entry2->pass_sampler_bindings[0]);
+          GPU_texture_bind(scratch_max, entry2->pass_sampler_bindings[1]);
+          GPU_texture_image_bind(global_min, entry2->image_bindings[0]);
+          GPU_texture_image_bind(global_max, entry2->image_bindings[1]);
+          GPU_compute_dispatch(entry2->shader, 1, 1, 1);
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        if (al_ok) {
+          const uint groups_x = (uint(al_w) + 7) / 8;
+          const uint groups_y = (uint(al_h) + 7) / 8;
+          GPU_shader_bind(entry3->shader);
+          GPU_storagebuf_bind(ssbo, entry3->ssbo_binding);
+          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
+            const int image_id = builder.pass_inputs[int(i)].plan_image;
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+            if (tex == nullptr) {
+              al_ok = false;
+              break;
+            }
+            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                             entry3->pass_sampler_bindings[int(i)]);
+          }
+          if (al_ok) {
+            GPU_texture_bind(global_min,
+                             entry3->pass_sampler_bindings[builder.pass_inputs.size()]);
+            GPU_texture_bind(global_max,
+                             entry3->pass_sampler_bindings[builder.pass_inputs.size() + 1]);
+          }
+          for (size_t k = 0; k < pass.outputs.size() && al_ok; k++) {
+            const tex_gpu_pool::AcquiredTexture *tex =
+                allocator.image_texture(pass.outputs[k]);
+            if (tex == nullptr) {
+              al_ok = false;
+              break;
+            }
+            GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                                   entry3->image_bindings[int(k)]);
+          }
+          if (al_ok) {
+            GPU_compute_dispatch(entry3->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        for (gpu::Texture *tex : {scratch_min, scratch_max, global_min, global_max}) {
+          if (tex != nullptr) {
+            GPU_texture_unbind(tex);
+            GPU_texture_free(tex);
+          }
+        }
+        GPU_storagebuf_unbind(ssbo);
+        GPU_storagebuf_free(ssbo);
+        if (!al_ok) {
+          if (r_error.empty()) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Auto Levels GPU dispatch failed";
+          }
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!allocator.end_pass(pass_index, &pool_status)) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Pass end: " + pool_status.message;
+          allocator.abort();
+          success = false;
+          break;
+        }
+        continue;
+      }
+      const bool dt_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
+                           pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
+                           pass.nodes[0] < int(plan_nodes.size()) &&
+                           plan_nodes[size_t(pass.nodes[0])] != nullptr &&
+                           plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+                               TEX_NODE_DISTANCE_TRANSFORM;
+      if (dt_pass) {
+        /* Distance Transform (DST01): two compute stages inside one Global pass.
+         * Stage 1 writes the horizontal squared distance per pixel to a scratch texture;
+         * stage 2 combines all rows into the exact Euclidean distance and writes every
+         * pass output (normalization, target channel conversion included). */
+        CodeGenerator gen1(builder);
+        const std::string glsl1 = gen1.generate_distance_transform_stage1();
+        CodeGenerator gen2(builder);
+        const std::string glsl2 = gen2.generate_distance_transform_stage2(outputs);
+        stats.nodes_evaluated += int(builder.nodes.size());
+        bool hit1 = false;
+        bool hit2 = false;
+        ShaderCacheEntry *entry1 = acquire_shader(glsl1,
+                                                  1,
+                                                  0,
+                                                  int(builder.pass_inputs.size()),
+                                                  stats,
+                                                  hit1,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry1 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry2 = acquire_shader(glsl2,
+                                                  int(outputs.size()),
+                                                  0,
+                                                  1,
+                                                  stats,
+                                                  hit2,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry2 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!hit1 || !hit2) {
+          compiled_any = true;
+        }
+        std::vector<float> buffer;
+        fill_param_buffer(options, builder.params, buffer);
+        gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(
+            buffer.size() * sizeof(float), buffer.data(), GPU_USAGE_STATIC, "tex_dst_params");
+        if (ssbo == nullptr) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Failed to create GPU parameter buffer";
+          allocator.abort();
+          success = false;
+          break;
+        }
+        const int dt_w = std::max(options.width, 1);
+        const int dt_h = std::max(options.height, 1);
+        gpu::Texture *scratch = GPU_texture_create_2d("tex_dst_scratch",
+                                                       uint(dt_w),
+                                                       uint(dt_h),
+                                                       1,
+                                                       gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                       GPU_TEXTURE_USAGE_GENERAL,
+                                                       nullptr);
+        bool dt_ok = scratch != nullptr;
+        if (!dt_ok) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Distance Transform scratch texture allocation failed";
+        }
+        const uint groups_x = (uint(dt_w) + 7) / 8;
+        const uint groups_y = (uint(dt_h) + 7) / 8;
+        if (dt_ok) {
+          GPU_shader_bind(entry1->shader);
+          GPU_storagebuf_bind(ssbo, entry1->ssbo_binding);
+          GPU_texture_image_bind(scratch, entry1->image_bindings[0]);
+          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
+            const int image_id = builder.pass_inputs[int(i)].plan_image;
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+            if (tex == nullptr) {
+              dt_ok = false;
+              break;
+            }
+            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                             entry1->pass_sampler_bindings[int(i)]);
+          }
+          if (dt_ok) {
+            GPU_compute_dispatch(entry1->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        if (dt_ok) {
+          GPU_shader_bind(entry2->shader);
+          GPU_storagebuf_bind(ssbo, entry2->ssbo_binding);
+          GPU_texture_bind(scratch, entry2->pass_sampler_bindings[0]);
+          for (size_t k = 0; k < pass.outputs.size(); k++) {
+            const tex_gpu_pool::AcquiredTexture *tex =
+                allocator.image_texture(pass.outputs[k]);
+            if (tex == nullptr) {
+              dt_ok = false;
+              break;
+            }
+            GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                                   entry2->image_bindings[int(k)]);
+          }
+          if (dt_ok) {
+            GPU_compute_dispatch(entry2->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        if (scratch != nullptr) {
+          GPU_texture_unbind(scratch);
+          GPU_texture_free(scratch);
+        }
+        GPU_storagebuf_unbind(ssbo);
+        GPU_storagebuf_free(ssbo);
+        if (!dt_ok) {
+          if (r_error.empty()) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Distance Transform GPU dispatch failed";
+          }
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!allocator.end_pass(pass_index, &pool_status)) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Pass end: " + pool_status.message;
+          allocator.abort();
+          success = false;
+          break;
+        }
+        continue;
+      }
+      const bool bv_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
+                           pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
+                           pass.nodes[0] < int(plan_nodes.size()) &&
+                           plan_nodes[size_t(pass.nodes[0])] != nullptr &&
+                           plan_nodes[size_t(pass.nodes[0])]->type_legacy == TEX_NODE_BEVEL;
+      if (bv_pass) {
+        CodeGenerator gen1(builder);
+        const std::string glsl1 = gen1.generate_bevel_stage1();
+        CodeGenerator gen2(builder);
+        const std::string glsl2 = gen2.generate_bevel_stage2(outputs);
+        stats.nodes_evaluated += int(builder.nodes.size());
+        bool hit1 = false;
+        bool hit2 = false;
+        ShaderCacheEntry *entry1 = acquire_shader(glsl1,
+                                                  1,
+                                                  0,
+                                                  int(builder.pass_inputs.size()),
+                                                  stats,
+                                                  hit1,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry1 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry2 = acquire_shader(glsl2,
+                                                  int(outputs.size()),
+                                                  0,
+                                                  1,
+                                                  stats,
+                                                  hit2,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry2 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!hit1 || !hit2) {
+          compiled_any = true;
+        }
+        std::vector<float> buffer;
+        fill_param_buffer(options, builder.params, buffer);
+        gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(buffer.size() * sizeof(float),
+                                                          buffer.data(),
+                                                          GPU_USAGE_STATIC,
+                                                          "tex_bevel_params");
+        if (ssbo == nullptr) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Failed to create GPU parameter buffer";
+          allocator.abort();
+          success = false;
+          break;
+        }
+        const int bv_w = std::max(options.width, 1);
+        const int bv_h = std::max(options.height, 1);
+        gpu::Texture *scratch = GPU_texture_create_2d("tex_bevel_scratch",
+                                                       uint(bv_w),
+                                                       uint(bv_h),
+                                                       1,
+                                                       gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                       GPU_TEXTURE_USAGE_GENERAL,
+                                                       nullptr);
+        bool bv_ok = scratch != nullptr;
+        if (!bv_ok) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Bevel scratch texture allocation failed";
+        }
+        const uint groups_x = (uint(bv_w) + 7) / 8;
+        const uint groups_y = (uint(bv_h) + 7) / 8;
+        if (bv_ok) {
+          GPU_shader_bind(entry1->shader);
+          GPU_storagebuf_bind(ssbo, entry1->ssbo_binding);
+          GPU_texture_image_bind(scratch, entry1->image_bindings[0]);
+          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
+            const int image_id = builder.pass_inputs[int(i)].plan_image;
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+            if (tex == nullptr) {
+              bv_ok = false;
+              break;
+            }
+            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                             entry1->pass_sampler_bindings[int(i)]);
+          }
+          if (bv_ok) {
+            GPU_compute_dispatch(entry1->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        if (bv_ok) {
+          GPU_shader_bind(entry2->shader);
+          GPU_storagebuf_bind(ssbo, entry2->ssbo_binding);
+          GPU_texture_bind(scratch, entry2->pass_sampler_bindings[0]);
+          for (size_t k = 0; k < pass.outputs.size(); k++) {
+            const tex_gpu_pool::AcquiredTexture *tex =
+                allocator.image_texture(pass.outputs[k]);
+            if (tex == nullptr) {
+              bv_ok = false;
+              break;
+            }
+            GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                                   entry2->image_bindings[int(k)]);
+          }
+          if (bv_ok) {
+            GPU_compute_dispatch(entry2->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        if (scratch != nullptr) {
+          GPU_texture_unbind(scratch);
+          GPU_texture_free(scratch);
+        }
+        GPU_storagebuf_unbind(ssbo);
+        GPU_storagebuf_free(ssbo);
+        if (!bv_ok) {
+          if (r_error.empty()) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Bevel GPU dispatch failed";
+          }
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!allocator.end_pass(pass_index, &pool_status)) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Pass end: " + pool_status.message;
+          allocator.abort();
+          success = false;
+          break;
+        }
+        continue;
+      }
+      const bool ed_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
+                           pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
+                           pass.nodes[0] < int(plan_nodes.size()) &&
+                           plan_nodes[size_t(pass.nodes[0])] != nullptr &&
+                           plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+                               TEX_NODE_EDGE_DETECT;
+      if (ed_pass) {
+        /* Shrink regions by gap/2 + radius, then restore only the radius. */
+        CodeGenerator gen1(builder);
+        const std::string glsl1 = gen1.generate_edge_detect_stage1();
+        CodeGenerator gen2(builder);
+        const std::string glsl2 = gen2.generate_edge_detect_stage2(outputs);
+        stats.nodes_evaluated += int(builder.nodes.size());
+        bool hit1 = false;
+        bool hit2 = false;
+        ShaderCacheEntry *entry1 = acquire_shader(glsl1,
+                                                  1,
+                                                  0,
+                                                  int(builder.pass_inputs.size()),
+                                                  stats,
+                                                  hit1,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry1 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry2 = acquire_shader(glsl2,
+                                                  int(outputs.size()),
+                                                  0,
+                                                  1,
+                                                  stats,
+                                                  hit2,
+                                                  r_fallback,
+                                                  r_error);
+        if (entry2 == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!hit1 || !hit2) {
+          compiled_any = true;
+        }
+        std::vector<float> buffer;
+        fill_param_buffer(options, builder.params, buffer);
+        gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(
+            buffer.size() * sizeof(float), buffer.data(), GPU_USAGE_STATIC, "tex_edge_params");
+        if (ssbo == nullptr) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Failed to create GPU parameter buffer";
+          allocator.abort();
+          success = false;
+          break;
+        }
+        const int ed_w = std::max(options.width, 1);
+        const int ed_h = std::max(options.height, 1);
+        gpu::Texture *scratch = GPU_texture_create_2d("tex_edge_detect_scratch",
+                                                       uint(ed_w),
+                                                       uint(ed_h),
+                                                       1,
+                                                       gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                       GPU_TEXTURE_USAGE_GENERAL,
+                                                       nullptr);
+        bool ed_ok = scratch != nullptr;
+        if (!ed_ok) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Edge Detect scratch texture allocation failed";
+        }
+        const uint groups_x = (uint(ed_w) + 7) / 8;
+        const uint groups_y = (uint(ed_h) + 7) / 8;
+        if (ed_ok) {
+          GPU_shader_bind(entry1->shader);
+          GPU_storagebuf_bind(ssbo, entry1->ssbo_binding);
+          GPU_texture_image_bind(scratch, entry1->image_bindings[0]);
+          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
+            const int image_id = builder.pass_inputs[int(i)].plan_image;
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+            if (tex == nullptr) {
+              ed_ok = false;
+              break;
+            }
+            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                             entry1->pass_sampler_bindings[int(i)]);
+          }
+          if (ed_ok) {
+            GPU_compute_dispatch(entry1->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        if (ed_ok) {
+          GPU_shader_bind(entry2->shader);
+          GPU_storagebuf_bind(ssbo, entry2->ssbo_binding);
+          GPU_texture_bind(scratch, entry2->pass_sampler_bindings[0]);
+          for (size_t k = 0; k < pass.outputs.size(); k++) {
+            const tex_gpu_pool::AcquiredTexture *tex =
+                allocator.image_texture(pass.outputs[k]);
+            if (tex == nullptr) {
+              ed_ok = false;
+              break;
+            }
+            GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                                   entry2->image_bindings[int(k)]);
+          }
+          if (ed_ok) {
+            GPU_compute_dispatch(entry2->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        }
+        if (scratch != nullptr) {
+          GPU_texture_unbind(scratch);
+          GPU_texture_free(scratch);
+        }
+        GPU_storagebuf_unbind(ssbo);
+        GPU_storagebuf_free(ssbo);
+        if (!ed_ok) {
+          if (r_error.empty()) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Edge Detect GPU dispatch failed";
+          }
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!allocator.end_pass(pass_index, &pool_status)) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Pass end: " + pool_status.message;
+          allocator.abort();
+          success = false;
+          break;
+        }
+        continue;
+      }
+      const bool ff_any_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
+                               pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
+                               pass.nodes[0] < int(plan_nodes.size()) &&
+                               plan_nodes[size_t(pass.nodes[0])] != nullptr &&
+                               (plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+                                    TEX_NODE_FLOOD_FILL ||
+                                plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+                                    TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
+                                plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+                                    TEX_NODE_FLOOD_FILL_GRADIENT);
+      if (ff_any_pass) {
+        /* Flood Fill (REG01) and Flood Fill to Random Color (REG02): init + iterative label
+         * propagation with pointer jumping until the convergence flag clears, then a final
+         * stage copies the labels (REG01) or maps them to deterministic colors (REG02) for
+         * every pass output (target channel conversion included). */
+        const bool frc_pass =
+            plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+            TEX_NODE_FLOOD_FILL_RANDOM_COLOR;
+        const bool frg_pass =
+            plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+            TEX_NODE_FLOOD_FILL_GRADIENT;
+        CodeGenerator gen_init(builder);
+        const std::string glsl_init = gen_init.generate_flood_fill_init();
+        CodeGenerator gen_hook(builder);
+        const std::string glsl_hook = gen_hook.generate_flood_fill_hook();
+        CodeGenerator gen_jump(builder);
+        const std::string glsl_jump = gen_jump.generate_flood_fill_jump();
+        CodeGenerator gen_out(builder);
+        const std::string glsl_out =
+            frg_pass ? gen_out.generate_flood_fill_gradient_output(outputs) :
+            frc_pass ? gen_out.generate_flood_fill_random_color_output(outputs) :
+                       gen_out.generate_flood_fill_output(outputs);
+        CodeGenerator gen_ext(builder);
+        const std::string glsl_ext =
+            frg_pass ? gen_ext.generate_flood_fill_gradient_extents() : std::string();
+        if (const char *dump_dir = std::getenv("TEXTURE_GPU_DUMP_GLSL")) {
+          char path[512];
+          SNPRINTF(path, "%spass_%d_ff_init.glsl", dump_dir, pass_index);
+          if (FILE *dump_file = fopen(path, "wb")) {
+            fwrite(glsl_init.data(), 1, glsl_init.size(), dump_file);
+            fclose(dump_file);
+          }
+          SNPRINTF(path, "%spass_%d_ff_hook.glsl", dump_dir, pass_index);
+          if (FILE *dump_file = fopen(path, "wb")) {
+            fwrite(glsl_hook.data(), 1, glsl_hook.size(), dump_file);
+            fclose(dump_file);
+          }
+          SNPRINTF(path, "%spass_%d_ff_jump.glsl", dump_dir, pass_index);
+          if (FILE *dump_file = fopen(path, "wb")) {
+            fwrite(glsl_jump.data(), 1, glsl_jump.size(), dump_file);
+            fclose(dump_file);
+          }
+          SNPRINTF(path, "%spass_%d_ff_out.glsl", dump_dir, pass_index);
+          if (FILE *dump_file = fopen(path, "wb")) {
+            fwrite(glsl_out.data(), 1, glsl_out.size(), dump_file);
+            fclose(dump_file);
+          }
+        }
+        stats.nodes_evaluated += int(builder.nodes.size());
+        bool hit_init = false;
+        bool hit_hook = false;
+        bool hit_jump = false;
+        bool hit_out = false;
+        bool hit_ext = true;
+        ShaderCacheEntry *entry_init = acquire_shader(glsl_init,
+                                                      1,
+                                                      0,
+                                                      int(builder.pass_inputs.size()),
+                                                      stats,
+                                                      hit_init,
+                                                      r_fallback,
+                                                      r_error);
+        if (entry_init == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry_hook = acquire_shader(
+            glsl_hook, 1, 0, 1, stats, hit_hook, r_fallback, r_error);
+        if (entry_hook == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry_jump = acquire_shader(
+            glsl_jump, 2, 0, 2, stats, hit_jump, r_fallback, r_error);
+        if (entry_jump == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry_out = acquire_shader(
+            glsl_out,
+            int(outputs.size()),
+            0,
+            (frc_pass || frg_pass) ? int(1 + builder.pass_inputs.size()) : 1,
+            stats,
+            hit_out,
+            r_fallback,
+            r_error,
+            frg_pass);
+        if (entry_out == nullptr) {
+          allocator.abort();
+          success = false;
+          break;
+        }
+        ShaderCacheEntry *entry_ext = nullptr;
+        if (frg_pass) {
+          entry_ext = acquire_shader(glsl_ext,
+                                     0,
+                                     0,
+                                     int(1 + builder.pass_inputs.size()),
+                                     stats,
+                                     hit_ext,
+                                     r_fallback,
+                                     r_error,
+                                     true);
+          if (entry_ext == nullptr) {
+            allocator.abort();
+            success = false;
+            break;
+          }
+        }
+        if (!hit_init || !hit_hook || !hit_jump || !hit_out || !hit_ext) {
+          compiled_any = true;
+        }
+        std::vector<float> buffer;
+        fill_param_buffer(options, builder.params, buffer);
+        gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(
+            buffer.size() * sizeof(float), buffer.data(), GPU_USAGE_STATIC, "tex_ff_params");
+        bool ff_ok = ssbo != nullptr;
+        if (!ff_ok) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Failed to create GPU parameter buffer";
+        }
+        const int ff_w = std::max(options.width, 1);
+        const int ff_h = std::max(options.height, 1);
+        const uint groups_x = (uint(ff_w) + 7) / 8;
+        const uint groups_y = (uint(ff_h) + 7) / 8;
+        gpu::Texture *labels[3] = {nullptr, nullptr, nullptr};
+        gpu::Texture *flags = nullptr;
+        gpu::StorageBuf *ext_ssbo = nullptr;
+        if (ff_ok && frg_pass) {
+          const size_t ext_count = size_t(ff_w) * size_t(ff_h) * 2;
+          std::vector<uint32_t> ext_init(ext_count, 0u);
+          for (size_t i = 0; i < size_t(ff_w) * size_t(ff_h); i++) {
+            ext_init[i * 2] = 0xFFFFFFFFu;
+          }
+          ext_ssbo = GPU_storagebuf_create_ex(ext_init.size() * sizeof(uint32_t),
+                                              ext_init.data(),
+                                              GPU_USAGE_STATIC,
+                                              "tex_ff_gradient_extents");
+          if (ext_ssbo == nullptr) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Flood Fill Gradient extents buffer allocation failed";
+            ff_ok = false;
+          }
+        }
+        if (ff_ok) {
+          for (int i = 0; i < 3; i++) {
+            labels[i] = GPU_texture_create_2d("tex_ff_labels",
+                                              uint(ff_w),
+                                              uint(ff_h),
+                                              1,
+                                              gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                              GPU_TEXTURE_USAGE_GENERAL,
+                                              nullptr);
+          }
+          flags = GPU_texture_create_2d("tex_ff_flags",
+                                        uint(ff_w),
+                                        uint(ff_h),
+                                        1,
+                                        gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                        GPU_TEXTURE_USAGE_GENERAL,
+                                        nullptr);
+          if (labels[0] == nullptr || labels[1] == nullptr || labels[2] == nullptr ||
+              flags == nullptr)
+          {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Flood Fill scratch texture allocation failed";
+            ff_ok = false;
+          }
+        }
+        auto ff_barrier = []() {
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_finish();
+        };
+        if (ff_ok) {
+          GPU_shader_bind(entry_init->shader);
+          GPU_storagebuf_bind(ssbo, entry_init->ssbo_binding);
+          GPU_texture_image_bind(labels[0], entry_init->image_bindings[0]);
+          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
+            const int image_id = builder.pass_inputs[int(i)].plan_image;
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+            if (tex == nullptr) {
+              r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+              r_error = "Flood Fill pass input texture missing";
+              ff_ok = false;
+              break;
+            }
+            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                             entry_init->pass_sampler_bindings[int(i)]);
+          }
+          if (ff_ok) {
+            GPU_compute_dispatch(entry_init->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          if (ff_ok) {
+            ff_barrier();
+          }
+        }
+        int cur = 0;
+        int mid = 1;
+        int nxt = 2;
+        gpu::Texture *final_tex = labels[0];
+        const int max_rounds = std::max(2, ff_w * ff_h + 1);
+        for (int round = 0; round < max_rounds && ff_ok; round++) {
+          GPU_shader_bind(entry_hook->shader);
+          GPU_storagebuf_bind(ssbo, entry_hook->ssbo_binding);
+          GPU_texture_image_bind(labels[mid], entry_hook->image_bindings[0]);
+          GPU_texture_bind(labels[cur], entry_hook->pass_sampler_bindings[0]);
+          GPU_compute_dispatch(entry_hook->shader, groups_x, groups_y, 1);
+          GPU_shader_unbind();
+          ff_barrier();
+
+          GPU_shader_bind(entry_jump->shader);
+          GPU_storagebuf_bind(ssbo, entry_jump->ssbo_binding);
+          GPU_texture_image_bind(labels[nxt], entry_jump->image_bindings[0]);
+          GPU_texture_image_bind(flags, entry_jump->image_bindings[1]);
+          GPU_texture_bind(labels[mid], entry_jump->pass_sampler_bindings[0]);
+          GPU_texture_bind(labels[cur], entry_jump->pass_sampler_bindings[1]);
+          GPU_compute_dispatch(entry_jump->shader, groups_x, groups_y, 1);
+          GPU_shader_unbind();
+          ff_barrier();
+
+          final_tex = labels[nxt];
+          float *flag_data = static_cast<float *>(GPU_texture_read(flags, GPU_DATA_FLOAT, 0));
+          if (flag_data == nullptr) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Flood Fill convergence readback failed";
+            ff_ok = false;
+            break;
+          }
+          bool changed = false;
+          const size_t flag_count = size_t(ff_w) * size_t(ff_h);
+          for (size_t i = 0; i < flag_count; i++) {
+            if (flag_data[i * 4] > 0.5f) {
+              changed = true;
+              break;
+            }
+          }
+          MEM_delete(flag_data);
+          if (!changed) {
+            break;
+          }
+          std::swap(cur, nxt);
+        }
+        if (ff_ok && frg_pass) {
+          GPU_shader_bind(entry_ext->shader);
+          GPU_storagebuf_bind(ssbo, entry_ext->ssbo_binding);
+          GPU_storagebuf_bind(ext_ssbo, entry_ext->ext_ssbo_binding);
+          GPU_texture_bind(final_tex, entry_ext->pass_sampler_bindings[0]);
+          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
+            const int image_id = builder.pass_inputs[int(i)].plan_image;
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+            if (tex == nullptr) {
+              r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+              r_error = "Flood Fill Gradient pass input texture missing";
+              ff_ok = false;
+              break;
+            }
+            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                             entry_ext->pass_sampler_bindings[int(1 + i)]);
+          }
+          if (ff_ok) {
+            GPU_compute_dispatch(entry_ext->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          if (ff_ok) {
+            ff_barrier();
+          }
+        }
+        if (ff_ok) {
+          GPU_shader_bind(entry_out->shader);
+          GPU_storagebuf_bind(ssbo, entry_out->ssbo_binding);
+          if (frg_pass) {
+            GPU_storagebuf_bind(ext_ssbo, entry_out->ext_ssbo_binding);
+          }
+          GPU_texture_bind(final_tex, entry_out->pass_sampler_bindings[0]);
+          if (frc_pass || frg_pass) {
+            for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
+              const int image_id = builder.pass_inputs[int(i)].plan_image;
+              const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+              if (tex == nullptr) {
+                r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+                r_error = "Flood Fill pass input texture missing";
+                ff_ok = false;
+                break;
+              }
+              GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                               entry_out->pass_sampler_bindings[int(1 + i)]);
+            }
+          }
+          for (size_t k = 0; k < pass.outputs.size() && ff_ok; k++) {
+            const tex_gpu_pool::AcquiredTexture *tex =
+                allocator.image_texture(pass.outputs[k]);
+            if (tex == nullptr) {
+              ff_ok = false;
+              break;
+            }
+            GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                                   entry_out->image_bindings[int(k)]);
+          }
+          if (ff_ok) {
+            GPU_compute_dispatch(entry_out->shader, groups_x, groups_y, 1);
+          }
+          GPU_shader_unbind();
+          if (ff_ok) {
+            ff_barrier();
+          }
+        }
+        for (int i = 0; i < 3; i++) {
+          if (labels[i] != nullptr) {
+            GPU_texture_unbind(labels[i]);
+            GPU_texture_free(labels[i]);
+          }
+        }
+        if (flags != nullptr) {
+          GPU_texture_unbind(flags);
+          GPU_texture_free(flags);
+        }
+        if (ext_ssbo != nullptr) {
+          GPU_storagebuf_unbind(ext_ssbo);
+          GPU_storagebuf_free(ext_ssbo);
+        }
+        if (ssbo != nullptr) {
+          GPU_storagebuf_unbind(ssbo);
+          GPU_storagebuf_free(ssbo);
+        }
+        if (!ff_ok) {
+          if (r_error.empty()) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Flood Fill GPU dispatch failed";
+          }
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!allocator.end_pass(pass_index, &pool_status)) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Pass end: " + pool_status.message;
+          allocator.abort();
+          success = false;
+          break;
+        }
+        continue;
+      }
+      CodeGenerator gen(builder);
+      const std::string glsl = gen.generate_pass_compute(outputs);
+      if (const char *dump_dir = std::getenv("TEXTURE_GPU_DUMP_GLSL")) {
+        char path[512];
+        SNPRINTF(path, "%spass_%d.glsl", dump_dir, pass_index);
+        if (FILE *dump_file = fopen(path, "wb")) {
+          fwrite(glsl.data(), 1, glsl.size(), dump_file);
+          fclose(dump_file);
+        }
+      }
+      stats.nodes_evaluated += int(builder.nodes.size());
+      bool shader_hit = false;
+      ShaderCacheEntry *entry = acquire_shader(glsl,
+                                                int(outputs.size()),
+                                                int(builder.images.size()),
+                                                int(builder.pass_inputs.size()),
+                                                stats,
+                                                shader_hit,
+                                                r_fallback,
+                                                r_error);
+      if (entry == nullptr) {
+        allocator.abort();
+        success = false;
+        break;
+      }
+      if (!shader_hit) {
+        compiled_any = true;
+      }
+
+      std::vector<float> buffer;
+      fill_param_buffer(options, builder.params, buffer);
+      gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(
+          buffer.size() * sizeof(float), buffer.data(), GPU_USAGE_STATIC, "tex_gpu_params");
+      if (ssbo == nullptr) {
+        r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+        r_error = "Failed to create GPU parameter buffer";
+        allocator.abort();
+        success = false;
+        break;
+      }
+
+      std::vector<gpu::Texture *> source_textures(builder.images.size(), nullptr);
+      bool pass_ok = true;
+      for (int i = 0; i < builder.images.size(); i++) {
+        source_textures[size_t(i)] = create_source_image_texture(builder.images[size_t(i)], pass_ok);
+        if (!pass_ok) {
+          break;
+        }
+      }
+
+      if (pass_ok) {
+        GPU_shader_bind(entry->shader);
+        GPU_storagebuf_bind(ssbo, entry->ssbo_binding);
+        int max_stored_w = 1;
+        int max_stored_h = 1;
+        for (size_t k = 0; k < pass.outputs.size(); k++) {
+          const int image_id = pass.outputs[k];
+          const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+          if (tex == nullptr) {
+            pass_ok = false;
+            break;
+          }
+          GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                                 entry->image_bindings[int(k)]);
+          const int halo = std::max(plan.images[size_t(image_id)].contract.halo, 0);
+          max_stored_w = std::max(max_stored_w, plan.images[size_t(image_id)].contract.width + 2 * halo);
+          max_stored_h = std::max(max_stored_h, plan.images[size_t(image_id)].contract.height + 2 * halo);
+        }
+        for (size_t i = 0; i < builder.pass_inputs.size() && pass_ok; i++) {
+          const int image_id = builder.pass_inputs[int(i)].plan_image;
+          const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+          if (tex == nullptr) {
+            pass_ok = false;
+            break;
+          }
+          GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                           entry->pass_sampler_bindings[int(i)]);
+        }
+        for (int i = 0; i < builder.images.size() && pass_ok; i++) {
+          GPU_texture_bind(source_textures[size_t(i)], entry->sampler_bindings[i]);
+        }
+        if (pass_ok) {
+          const uint groups_x = (uint(max_stored_w) + 7) / 8;
+          const uint groups_y = (uint(max_stored_h) + 7) / 8;
+          GPU_compute_dispatch(entry->shader, groups_x, groups_y, 1);
+        }
+        GPU_shader_unbind();
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                           GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+        /* Keep per-pass SSBO and source textures alive until the GPU finished the pass.
+         * Passes still share the same queue; the barrier orders image writes before the next
+         * pass sampling reads. */
+        GPU_finish();
+      }
+
+      for (int i = 0; i < builder.images.size(); i++) {
+        if (source_textures[size_t(i)] != nullptr) {
+          GPU_texture_unbind(source_textures[size_t(i)]);
+          GPU_texture_free(source_textures[size_t(i)]);
+        }
+      }
+      GPU_storagebuf_unbind(ssbo);
+      GPU_storagebuf_free(ssbo);
+
+      if (!pass_ok) {
+        r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+        r_error = "GPU multipass dispatch failed";
+        allocator.abort();
+        success = false;
+        break;
+      }
+      if (!allocator.end_pass(pass_index, &pool_status)) {
+        r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+        r_error = "Pass end: " + pool_status.message;
+        allocator.abort();
+        success = false;
+        break;
+      }
+    }
+
+    if (!success) {
+      if (any_allocation_failure && attempt + 1 < attempts) {
+        continue;
+      }
+      return false;
+    }
+
+    GPU_finish();
+    stats.eval_ms = now_seconds() - t_eval_start;
+    if (compiled_any) {
+      r_shader_hits = false;
+    }
+
+    const double t_transfer_start = now_seconds();
+    float *target_data[16] = {nullptr};
+    std::vector<float *> data_ptrs(plan.targets.size(), nullptr);
+    for (int j = 0; j < int(plan.targets.size()); j++) {
+      const tex_gpu_pool::AcquiredTexture *tex = allocator.target_texture(j);
+      if (tex == nullptr) {
+        r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+        r_error = "Missing target texture after plan execution";
+        allocator.abort();
+        return false;
+      }
+      const tex_gpu_graph::ImageContract &contract = plan.images[size_t(plan.targets[size_t(j)])].contract;
+      const size_t pixel_count = size_t(contract.width) * size_t(contract.height);
+      float *data = static_cast<float *>(
+          GPU_texture_read(static_cast<gpu::Texture *>(tex->backend_handle), GPU_DATA_FLOAT, 0));
+      if (data == nullptr) {
+        r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+        r_error = "GPU target readback failed";
+        allocator.abort();
+        return false;
+      }
+      memcpy(r_rects[j], data, pixel_count * 4 * sizeof(float));
+      MEM_delete(data);
+      data_ptrs[size_t(j)] = r_rects[j];
+      stats.vram_mb += float(double(contract.width) * double(contract.height) * 16.0 /
+                            (1024.0 * 1024.0));
+    }
+    (void)target_data;
+    stats.transfer_ms += now_seconds() - t_transfer_start;
+
+    /* Transfer target leases into the persistent output cache. */
+    std::map<int, uint64_t> image_payload;
+    std::map<int, uint64_t> image_payload_bytes;
+    std::vector<uint64_t> target_payload(plan.targets.size(), 0);
+    for (int j = 0; j < int(plan.targets.size()); j++) {
+      const bool cacheable = j < int(metas.size()) && metas[j].cacheable &&
+                             !metas[j].revision.empty();
+      if (!cacheable) {
+        allocator.release_target(j, nullptr);
+        continue;
+      }
+      tex_gpu_pool::AcquiredTexture lease;
+      tex_gpu_pool::PoolStatus detach_status;
+      if (!allocator.detach_target(j, &lease, &detach_status)) {
+        allocator.release_target(j, nullptr);
+        continue;
+      }
+      if (lease.valid()) {
+        const uint64_t pid = store_cache_payload(
+            metas[j].identity, table, metas[j].contract, lease);
+        if (pid != 0) {
+          image_payload[plan.targets[size_t(j)]] = pid;
+          image_payload_bytes[plan.targets[size_t(j)]] = lease.bytes;
+          target_payload[size_t(j)] = pid;
+        }
+        else {
+          g_texture_pool->release(lease.id, nullptr);
+        }
+      }
+    }
+    for (int j = 0; j < int(plan.targets.size()); j++) {
+      if (target_payload[size_t(j)] != 0) {
+        continue;
+      }
+      const int image_id = plan.targets[size_t(j)];
+      auto it = image_payload.find(image_id);
+      if (it != image_payload.end() && j < int(metas.size()) && metas[j].cacheable &&
+          !metas[j].revision.empty())
+      {
+        target_payload[size_t(j)] = store_cache_payload_alias(metas[j].identity,
+                                                              table,
+                                                              metas[j].contract,
+                                                              it->second,
+                                                              image_payload_bytes[image_id]);
+      }
+    }
+    allocator.release_all_targets();
+    return true;
+  }
+  r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+  r_error = "GPU multipass execution failed after retries";
+  return false;
+}
+
+bool node_is_tileable(const bNode &node)
+{
+  if (node.type_legacy >= TEX_NODE_PROC && node.type_legacy < TEX_NODE_PROC_MAX &&
+      node.storage != nullptr)
+  {
+    const Tex &tex = *static_cast<const Tex *>(node.storage);
+    return (tex.tile_flags & TEX_TILE_ON) != 0 &&
+           ((tex.tile_flags & (TEX_TILE_X_OFF | TEX_TILE_Y_OFF)) !=
+            (TEX_TILE_X_OFF | TEX_TILE_Y_OFF));
+  }
+  if (node.type_legacy >= TEX_NODE_MODERN_FIRST &&
+      node.type_legacy < TEX_NODE_MODERN_MAX)
+  {
+    if (node.type_legacy == TEX_NODE_MODERN_WHITE_NOISE) {
+      return (node.custom2 & TEX_TILE_ON) != 0;
+    }
+    if (node.storage != nullptr) {
+      const NodeTexBase &base = *static_cast<const NodeTexBase *>(node.storage);
+      return (int(base.tile_flags) & TEX_TILE_ON) != 0;
+    }
+  }
+  if (node.type_legacy == TEX_NODE_GPU_TEST) {
+    return (node.custom1 & 1) != 0;
+  }
+  if (node.type_legacy == TEX_NODE_BLUR || node.type_legacy == TEX_NODE_BILATERAL_BLUR ||
+      node.type_legacy == TEX_NODE_DILATE_ERODE || node.type_legacy == TEX_NODE_FILTER ||
+      node.type_legacy == TEX_NODE_WARP || node.type_legacy == TEX_NODE_DIRECTIONAL_WARP ||
+      node.type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP ||
+      node.type_legacy == TEX_NODE_SLOPE_BLUR ||
+      node.type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
+      node.type_legacy == TEX_NODE_BEVEL ||
+      node.type_legacy == TEX_NODE_EDGE_DETECT ||
+      node.type_legacy == TEX_NODE_DIRT ||
+      node.type_legacy == TEX_NODE_EDGE_WEAR ||
+      node.type_legacy == TEX_NODE_FLOOD_FILL ||
+      node.type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
+      node.type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT ||
+      node.type_legacy == TEX_NODE_SCATTER)
+  {
+    /* Tileable flag stored in `custom2` with the same bit layout as the modern nodes. */
+    return (node.custom2 & TEX_TILE_ON) != 0;
+  }
+  return false;
+}
+
+int fallback_reason_from_plan(const tex_gpu_graph::Plan &plan)
+{
+  for (const tex_gpu_graph::Problem &problem : plan.problems) {
+    if (problem.kind == tex_gpu_graph::ProblemKind::Cycle) {
+      return TEX_EVAL_FALLBACK_CYCLES;
+    }
+    if (problem.kind == tex_gpu_graph::ProblemKind::InvalidContract ||
+        problem.kind == tex_gpu_graph::ProblemKind::EmptyRequest)
+    {
+      return TEX_EVAL_FALLBACK_INVALID_TARGET;
+    }
+  }
+  return TEX_EVAL_FALLBACK_UNSUPPORTED_NODE;
+}
+
+}  // namespace
+
+bool tex_gpu_evaluate(bNodeTree *ntree,
+                      Span<TexEvalTarget> targets,
+                      const TexEvalOptions &options,
+                      float *const *r_rects,
+                      TexEvalStats *r_stats,
+                      char *r_error,
+                      size_t error_size)
+{
+  TexEvalStats stats;
+  if (r_error && error_size > 0) {
+    r_error[0] = '\0';
+  }
+  if (r_stats != nullptr) {
+    *r_stats = stats;
+  }
+  auto fail = [&](const int reason, const char *msg) {
+    stats.fallback_reason = reason;
+    stats.backend_used = TEX_EVAL_USED_NONE;
+    if (r_stats != nullptr) {
+      *r_stats = stats;
+    }
+    if (r_error && error_size > 0) {
+      BLI_strncpy(r_error, msg, error_size);
+    }
+    if (std::getenv("TEXTURE_GPU_DEBUG") != nullptr) {
+      fprintf(stderr, "[Texture GPU] fallback reason=%d: %s\n", reason, msg ? msg : "");
+    }
+    return false;
+  };
+
+  if (ntree == nullptr || targets.is_empty() || targets.size() > TEX_GPU_MAX_TARGETS ||
+      options.width <= 0 || options.height <= 0)
+  {
+    return fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Invalid GPU evaluation request");
+  }
+  for (int i = 0; i < targets.size(); i++) {
+    if (r_rects == nullptr || r_rects[i] == nullptr) {
+      return fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Missing output buffer");
+    }
+  }
+
+  const bool tileable = tree_is_tileable(*ntree);
+
+  tex_gpu_graph::PlanRequest request;
+  std::vector<const bNode *> plan_nodes;
+  std::vector<std::string> node_keys;
+  std::string build_error;
+  if (!tex_gpu_integration::build_plan_request(*ntree,
+                                              targets,
+                                              options,
+                                              tileable,
+                                              &request,
+                                              &plan_nodes,
+                                              &build_error,
+                                              &node_keys))
+  {
+    return fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, build_error.c_str());
+  }
+  const tex_gpu_graph::Plan full_plan = tex_gpu_graph::plan_passes(request);
+  if (!full_plan.ok) {
+    std::string messages;
+    for (const tex_gpu_graph::Problem &problem : full_plan.problems) {
+      if (!messages.empty()) {
+        messages += "; ";
+      }
+      messages += problem.message;
+    }
+    return fail(fallback_reason_from_plan(full_plan), messages.c_str());
+  }
+
+  tex_gpu_graph::CacheRequest cache_request;
+  if (!tex_gpu_integration::build_cache_request(*ntree, targets, &cache_request, &build_error)) {
+    return fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, build_error.c_str());
+  }
+  const tex_gpu_graph::EvalContext eval_context = tex_gpu_integration::eval_context_from_options(
+      options, tileable, tex_gpu_integration::current_gpu_context_key());
+  const tex_gpu_graph::RevisionTable revision_table =
+      tex_gpu_graph::compute_revisions(cache_request, eval_context);
+  if (!revision_table.ok) {
+    return fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, revision_table.error.c_str());
+  }
+
+  std::vector<TargetCacheMeta> metas(size_t(targets.size()));
+  for (int i = 0; i < int(targets.size()); i++) {
+    TargetCacheMeta &meta = metas[size_t(i)];
+    const tex_gpu_graph::OutputRequest &out = request.outputs[size_t(i)];
+    if (out.node < 0 || out.node >= int(node_keys.size())) {
+      return fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Target producer is outside the planned graph");
+    }
+    const bNode &target_node = *targets[i].node;
+    meta.identity.node = tex_gpu_integration::tree_scope_key(*ntree) + ":" +
+                         std::to_string(target_node.identifier);
+    /* Match the cache request key format. */
+    meta.identity.node = tex_gpu_integration::tree_scope_key(*ntree);
+    {
+      const std::string scope = tex_gpu_integration::tree_scope_key(*ntree);
+      if (target_node.identifier > 0) {
+        meta.identity.node = scope + ":" + std::to_string(target_node.identifier);
+      }
+      else {
+        meta.identity.node = scope + ":node:" + target_node.name;
+      }
+    }
+    meta.identity.socket = targets[i].color_input_index;
+    meta.revision = revision_table.revision(meta.identity.node, meta.identity.socket);
+    meta.contract = out.contract;
+    meta.cacheable = !meta.revision.empty();
+
+    VType channel = VType::Color;
+    int color_i = 0;
+    for (const bNodeSocket &sock : target_node.inputs) {
+      if (color_i == targets[i].color_input_index) {
+        if (!vtype_from_socket(sock.type, channel)) {
+          channel = VType::Color;
+        }
+        break;
+      }
+      color_i++;
+    }
+    if (targets[i].color_input_index == 0 && target_node.type_legacy == TEX_NODE_OUTPUT) {
+      const TextureChannel tchan = TextureChannel(target_node.custom2);
+      if (tchan == TextureChannel::Float) {
+        channel = VType::Float;
+      }
+      else if (tchan == TextureChannel::Vector) {
+        channel = VType::Vector;
+      }
+      else {
+        channel = VType::Color;
+      }
+    }
+    meta.target_channel = channel;
+  }
+
+  const std::string scope = tex_gpu_integration::tree_scope_key(*ntree);
+
+  std::lock_guard<std::recursive_mutex> lock(g_eval_mutex);
+  if (!g_context_created) {
+    if (!tex_gpu_ensure_context()) {
+      return fail(TEX_EVAL_FALLBACK_NO_CONTEXT, "GPU context is not available");
+    }
+  }
+  if (!g_context_created) {
+    return fail(TEX_EVAL_FALLBACK_NO_CONTEXT, "GPU context is not available");
+  }
+  SecondaryContextScope scope_guard;
+  ensure_gpu_runtime();
+  prune_tree_cache_entries(*ntree, scope, revision_table);
+
+  std::vector<int> misses;
+  size_t hit_count = 0;
+  double hit_transfer_ms = 0.0;
+  for (int i = 0; i < int(targets.size()); i++) {
+    TargetCacheMeta &meta = metas[size_t(i)];
+    if (!meta.cacheable) {
+      misses.push_back(i);
+      continue;
+    }
+    const tex_gpu_graph::LookupResult lookup =
+        g_output_cache->lookup(meta.identity, meta.revision);
+    bool hit = false;
+    if (lookup.status == tex_gpu_graph::LookupStatus::Hit && lookup.payload_id != 0) {
+      auto pit = g_cache_payloads.find(lookup.payload_id);
+      if (pit != g_cache_payloads.end() && g_texture_pool->has_live(pit->second.texture_id) &&
+          pit->second.contract == meta.contract)
+      {
+        const double t_start = now_seconds();
+        const size_t pixel_count = size_t(options.width) * size_t(options.height);
+        float *data = static_cast<float *>(
+            GPU_texture_read(pit->second.texture, GPU_DATA_FLOAT, 0));
+        if (data != nullptr) {
+          memcpy(r_rects[i], data, pixel_count * 4 * sizeof(float));
+          MEM_delete(data);
+          pit->second.last_used = ++g_payload_clock;
+          hit_transfer_ms += now_seconds() - t_start;
+          hit = true;
+          hit_count++;
+        }
+      }
+      else if (pit != g_cache_payloads.end()) {
+        const tex_gpu_graph::InvalidationResult inv =
+            g_output_cache->invalidate_output(meta.identity);
+        release_invalidated_payloads(inv.released_payloads);
+      }
+    }
+    if (!hit) {
+      misses.push_back(i);
+    }
+  }
+  stats.transfer_ms += hit_transfer_ms;
+
+  if (misses.empty()) {
+    stats.backend_used = TEX_EVAL_USED_GPU;
+    stats.fallback_reason = TEX_EVAL_FALLBACK_NONE;
+    stats.cache_hit = true;
+    stats.nodes_evaluated = int(request.nodes.size());
+    if (std::getenv("TEXTURE_GPU_DEBUG") != nullptr) {
+      const tex_gpu_graph::CacheStats cs = g_output_cache->stats();
+      const tex_gpu_pool::PoolStats ps = g_texture_pool->stats();
+      fprintf(stderr,
+              "[Texture GPU] eval %dx%d targets=%d cache=1 hits=%zu misses=%zu result_hit=1 "
+              "passes=0 eval=0.00ms transfer=%.2fms pool_live=%zuKB pool_peak=%zuKB\n",
+              options.width,
+              options.height,
+              int(targets.size()),
+              size_t(hit_count),
+              size_t(cs.misses),
+              stats.transfer_ms,
+              ps.live_bytes / 1024,
+              ps.peak_live_bytes / 1024);
+    }
+    if (r_stats != nullptr) {
+      *r_stats = stats;
+    }
+    return true;
+  }
+
+  /* Plan only the missed targets; hits keep their cached textures. */
+  std::vector<TexEvalTarget> sub_targets_specs;
+  sub_targets_specs.reserve(misses.size());
+  std::vector<float *> sub_rects(misses.size());
+  std::vector<TargetCacheMeta> sub_metas;
+  sub_metas.reserve(misses.size());
+  for (size_t k = 0; k < misses.size(); k++) {
+    sub_targets_specs.push_back(targets[misses[k]]);
+    sub_rects[k] = r_rects[misses[k]];
+    sub_metas.push_back(metas[size_t(misses[k])]);
+  }
+
+  tex_gpu_graph::PlanRequest sub_request;
+  std::vector<const bNode *> sub_nodes;
+  std::vector<std::string> sub_keys;
+  if (!tex_gpu_integration::build_plan_request(*ntree,
+                                              Span<TexEvalTarget>(sub_targets_specs),
+                                              options,
+                                              tileable,
+                                              &sub_request,
+                                              &sub_nodes,
+                                              &build_error,
+                                              &sub_keys))
+  {
+    return fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, build_error.c_str());
+  }
+  const tex_gpu_graph::Plan sub_plan = tex_gpu_graph::plan_passes(sub_request);
+  if (!sub_plan.ok) {
+    return fail(fallback_reason_from_plan(sub_plan), "Sub-plan for missed targets failed");
+  }
+
+  for (size_t k = 0; k < sub_targets_specs.size(); k++) {
+    if (sub_targets_specs[k].alpha_input_index >= 0) {
+      if (sub_plan.passes.size() != 1 ||
+          sub_plan.passes[0].kind != tex_gpu_graph::OpClass::Pointwise)
+      {
+        return fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE,
+                    "Explicit alpha input requires the single-pass pointwise path");
+      }
+    }
+  }
+
+  bool shader_hits = true;
+  std::string dispatch_error;
+  int dispatch_fallback = TEX_EVAL_FALLBACK_NONE;
+  bool ok = false;
+  const double t_dispatch_start = now_seconds();
+  if (sub_plan.passes.size() == 1 &&
+      sub_plan.passes[0].kind == tex_gpu_graph::OpClass::Pointwise)
+  {
+    ok = dispatch_fast_pointwise(*ntree,
+                                 Span<TexEvalTarget>(sub_targets_specs),
+                                 options,
+                                 sub_rects.data(),
+                                 Span<TargetCacheMeta>(sub_metas),
+                                 revision_table,
+                                 stats,
+                                 shader_hits,
+                                 dispatch_error,
+                                 dispatch_fallback);
+  }
+  else {
+    for (const tex_gpu_graph::Pass &pass : sub_plan.passes) {
+      if (pass.kind == tex_gpu_graph::OpClass::Global) {
+        /* Blur (COM01), Bilateral Blur (COM02) and Dilate/Erode (COM03) are the registered
+         * Global pass operations. Their passes read their inputs whole through the GPU04 sampler
+         * and write one output per pixel. */
+        bool supported = true;
+        for (const int node_i : pass.nodes) {
+          if (node_i < 0 || node_i >= int(sub_nodes.size()) || sub_nodes[size_t(node_i)] == nullptr ||
+              (sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_BLUR &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_BILATERAL_BLUR &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DILATE_ERODE &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_WARP &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DIRECTIONAL_WARP &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_MULTI_DIRECTIONAL_WARP &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_SLOPE_BLUR &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DISTANCE_TRANSFORM &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_BEVEL &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_DETECT &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DIRT &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_WEAR &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL_RANDOM_COLOR &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL_GRADIENT &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_AUTO_LEVELS &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_SCATTER))
+          {
+            supported = false;
+            break;
+          }
+        }
+        if (!supported) {
+          dispatch_fallback = TEX_EVAL_FALLBACK_UNSUPPORTED_NODE;
+          dispatch_error = "Global image operations are not implemented yet";
+          ok = false;
+          break;
+        }
+      }
+      if (pass.kind == tex_gpu_graph::OpClass::Neighborhood) {
+        /* TextureNodeGPUTest (validation) and TextureNodeFilter (COM04, fixed 3x3) are the
+         * registered Neighborhood pass operations. */
+        bool supported = false;
+        for (const int node_i : pass.nodes) {
+          if (node_i >= 0 && node_i < int(sub_nodes.size()) &&
+              (sub_nodes[size_t(node_i)]->type_legacy == TEX_NODE_GPU_TEST ||
+               sub_nodes[size_t(node_i)]->type_legacy == TEX_NODE_FILTER))
+          {
+            supported = true;
+          }
+          else {
+            supported = false;
+            break;
+          }
+        }
+        if (!supported) {
+          dispatch_fallback = TEX_EVAL_FALLBACK_UNSUPPORTED_NODE;
+          dispatch_error = "Neighborhood operation is not registered in the GPU dispatcher";
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (dispatch_fallback == TEX_EVAL_FALLBACK_NONE) {
+      ok = dispatch_multipass_plan(*ntree,
+                                   sub_plan,
+                                   sub_nodes,
+                                   options,
+                                   sub_rects.data(),
+                                   Span<TargetCacheMeta>(sub_metas),
+                                   revision_table,
+                                   stats,
+                                   shader_hits,
+                                   dispatch_error,
+                                   dispatch_fallback);
+    }
+  }
+  const double dispatch_ms = now_seconds() - t_dispatch_start;
+  if (!ok) {
+    return fail(dispatch_fallback != TEX_EVAL_FALLBACK_NONE ? dispatch_fallback :
+                                                                TEX_EVAL_FALLBACK_EXEC_ERROR,
+                dispatch_error.empty() ? "GPU dispatch failed" : dispatch_error.c_str());
+  }
+
+  stats.backend_used = TEX_EVAL_USED_GPU;
+  stats.fallback_reason = TEX_EVAL_FALLBACK_NONE;
+  stats.cache_hit = (hit_count > 0) ? true : shader_hits;
+  if (hit_count == 0 && !shader_hits) {
+    stats.cache_hit = false;
+  }
+  if (std::getenv("TEXTURE_GPU_DEBUG") != nullptr) {
+    const tex_gpu_graph::CacheStats cs = g_output_cache->stats();
+    const tex_gpu_pool::PoolStats ps = g_texture_pool->stats();
+    fprintf(stderr,
+            "[Texture GPU] eval %dx%d targets=%d cache=%d hits=%zu misses=%zu passes=%zu "
+            "images=%zu pool_live=%zuKB pool_cached=%zuKB pool_peak=%zuKB allocs=%llu "
+            "reuse=%llu compile=%.2fms eval=%.2fms dispatch=%.2fms transfer=%.2fms "
+            "vram=%.2fMB\n",
+            options.width,
+            options.height,
+            int(targets.size()),
+            int(stats.cache_hit),
+            size_t(hit_count),
+            size_t(cs.misses),
+            sub_plan.passes.size(),
+            sub_plan.images.size(),
+            ps.live_bytes / 1024,
+            ps.cached_bytes / 1024,
+            ps.peak_live_bytes / 1024,
+            (unsigned long long)ps.allocation_calls,
+            (unsigned long long)ps.cache_reuses,
+            stats.compile_ms,
+            stats.eval_ms,
+            dispatch_ms,
+            stats.transfer_ms,
+            stats.vram_mb);
+  }
+  if (r_stats != nullptr) {
+    *r_stats = stats;
+  }
+  return true;
+}
+
+void tex_gpu_shutdown()
+{
+  std::lock_guard<std::recursive_mutex> lock(g_eval_mutex);
+  if (!g_context_created) {
+    g_shader_cache.clear();
+    tex_material_cache_clear();
+    return;
+  }
+  if (GPU_is_init()) {
+    gpu::GPUSecondaryContextSavedState prev{};
+    gpu::GPU_secondary_context_activate_saved(g_secondary_context, &prev);
+    for (auto &item : g_shader_cache) {
+      free_entry_resources(item.second);
+    }
+    clear_output_cache_runtime();
+    g_texture_pool.reset();
+    g_output_cache.reset();
+    gpu::GPU_secondary_context_restore_saved(g_secondary_context, prev);
+  }
+  g_shader_cache.clear();
+  tex_material_cache_clear();
+  g_cache_payloads.clear();
+  if (GPU_is_init()) {
+    gpu::GPU_destroy_secondary_context(g_secondary_context);
+  }
+  g_secondary_context = {};
+  g_context_created = false;
+}
+
+}  // namespace blender

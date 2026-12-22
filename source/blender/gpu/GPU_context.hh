@@ -169,6 +169,19 @@ GPUSecondaryContextData GPU_create_secondary_context();
 /** Activates the given secondary GPU context. */
 void GPU_activate_secondary_context(const GPUSecondaryContextData &data);
 
+/**
+ * Save the currently active contexts (if any), then activate \a data.
+ * Use GPU_secondary_context_restore_state() to switch back afterwards.
+ */
+struct GPUSecondaryContextSavedState {
+  void *ghost_context;
+  void *gpu_context;
+};
+void GPU_secondary_context_activate_saved(const GPUSecondaryContextData &data,
+                                          GPUSecondaryContextSavedState *r_prev);
+void GPU_secondary_context_restore_saved(const GPUSecondaryContextData &data,
+                                         const GPUSecondaryContextSavedState &prev);
+
 /** Deactivates the given secondary GPU context. */
 void GPU_deactivate_secondary_context(const GPUSecondaryContextData &data);
 

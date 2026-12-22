@@ -33,6 +33,11 @@ void BKE_texture_mtex_foreach_id(struct LibraryForeachIDData *data, struct MTex 
 
 void BKE_texture_default(struct Tex *tex);
 struct Tex *BKE_texture_add(struct Main *bmain, const char *name);
+/**
+ * Create the default embedded node tree for a Texture Nodes texture when it has none.
+ * Does not replace an existing tree.
+ */
+void BKE_texture_nodetree_ensure(struct Tex *tex);
 void BKE_texture_type_set(struct Tex *tex, eTex_Type type);
 
 void BKE_texture_mtex_default(struct MTex *mtex);
@@ -67,6 +72,12 @@ bool BKE_texture_dependsOnTime(const struct Tex *texture);
  * \returns true if this texture can use its #Texture.ima (even if its NULL).
  */
 bool BKE_texture_is_image_user(const struct Tex *tex);
+
+/** Shared material bindings. Socket zero is reserved for Vector. */
+enum class TextureChannel : short { Color, Float, Vector };
+
+/** Selected classic Output of the texture, or the default Output when unset/invalid. */
+const struct bNode *BKE_texture_selected_output_node(const struct Tex *texture);
 
 void BKE_texture_get_value_ex(struct Tex *texture,
                               const float *tex_co,

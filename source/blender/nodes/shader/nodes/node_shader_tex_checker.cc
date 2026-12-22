@@ -9,13 +9,20 @@
 #include "node_shader_util.hh"
 #include "node_util.hh"
 
+#include "DNA_texture_types.h"
+
 #include "BKE_texture.h"
+
+#include "BLI_math_base.hh"
+#include "BLI_noise_periodic.hh"
 
 #include "NOD_multi_function.hh"
 
 namespace blender {
 
 namespace nodes::node_shader_tex_checker_cc {
+
+NODE_STORAGE_FUNCS(NodeTexChecker)
 
 static void sh_node_tex_checker_declare(NodeDeclarationBuilder &b)
 {
@@ -66,12 +73,18 @@ static int node_shader_gpu_tex_checker(GPUMaterial *mat,
   node_shader_gpu_default_tex_coord(mat, node, &in[0].link);
   node_shader_gpu_tex_mapping(mat, node, in, out);
 
-  return GPU_stack_link(mat, node, "node_tex_checker", in, out);
+  const NodeTexChecker *tex = static_cast<const NodeTexChecker *>(node->storage);
+  const int flags = tex ? int(tex->base.tile_flags) : 0;
+  float tile_axes = float((flags & TEX_TILE_ON) ? ((~flags >> 1) & 7) : 0);
+  return GPU_stack_link(mat, node, "node_tex_checker", in, out, GPU_constant(&tile_axes));
 }
 
-class NodeTexChecker : public mf::MultiFunction {
+class CheckerFunction : public mf::MultiFunction {
+ private:
+  int tile_axes_;
+
  public:
-  NodeTexChecker()
+  CheckerFunction(int tile_axes) : tile_axes_(tile_axes)
   {
     static const mf::Signature signature = []() {
       mf::Signature signature;
@@ -100,8 +113,24 @@ class NodeTexChecker : public mf::MultiFunction {
     MutableSpan<float> r_fac = params.uninitialized_single_output<float>(5, "Fac");
 
     mask.foreach_index([&](const int64_t i) {
-      /* Avoid precision issues on unit coordinates. */
-      const float3 p = (vector[i] * scale[i] + 0.000001f) * 0.999999f;
+      const float s = scale[i];
+      float3 p;
+      if (tile_axes_ != 0 && s != 0.0f) {
+        const float abs_s = fabsf(s);
+        const float snapped = copysignf(fmaxf(1.0f, floorf(abs_s + 0.5f)), s);
+        const float3 v = vector[i];
+        auto axis_p = [&](const int axis, const float coord) {
+          if ((tile_axes_ & (1 << axis)) != 0) {
+            return snapped * noise::periodic::wrap_period(coord) + 0.000001f;
+          }
+          return (s * coord + 0.000001f) * 0.999999f;
+        };
+        p = float3(axis_p(0, v.x), axis_p(1, v.y), axis_p(2, v.z));
+      }
+      else {
+        /* Avoid precision issues on unit coordinates. */
+        p = (vector[i] * s + 0.000001f) * 0.999999f;
+      }
 
       const int xi = abs(int(floorf(p.x)));
       const int yi = abs(int(floorf(p.y)));
@@ -115,12 +144,21 @@ class NodeTexChecker : public mf::MultiFunction {
           [&](const int64_t i) { r_color[i] = (r_fac[i] == 1.0f) ? color1[i] : color2[i]; });
     }
   }
+
+  void hash_unique(UniqueHashBytes &hash) const override
+  {
+    static constexpr int8_t id = 0;
+    hash.add(&id);
+    hash.add(tile_axes_);
+  }
 };
 
 static void sh_node_tex_checker_build_multi_function(NodeMultiFunctionBuilder &builder)
 {
-  static NodeTexChecker fn;
-  builder.set_matching_fn(fn);
+  const NodeTexChecker &storage = node_storage(builder.node());
+  const int flags = int(storage.base.tile_flags);
+  const int axes = (flags & TEX_TILE_ON) ? ((~flags >> 1) & 7) : 0;
+  builder.construct_and_set_matching_fn<CheckerFunction>(axes);
 }
 
 NODE_SHADER_MATERIALX_BEGIN

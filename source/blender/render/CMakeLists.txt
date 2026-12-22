@@ -33,6 +33,7 @@ set(SRC
   intern/render_types.cc
   intern/texture_image.cc
   intern/texture_margin.cc
+  intern/texture_periodic.cc
   intern/texture_procedural.cc
   intern/tile_highlight.cc
   intern/zbuf.cc

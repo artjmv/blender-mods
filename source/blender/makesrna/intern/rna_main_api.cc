@@ -48,6 +48,7 @@
 #  include "BKE_mesh.hh"
 #  include "BKE_movieclip.hh"
 #  include "BKE_node.hh"
+#  include "BKE_node_tree_update.hh"
 #  include "BKE_object.hh"
 #  include "BKE_paint.hh"
 #  include "BKE_particle.h"
@@ -554,6 +555,10 @@ static Tex *rna_Main_textures_new(Main *bmain, const char *name, int type)
 
   Tex *tex = BKE_texture_add(bmain, safe_name);
   BKE_texture_type_set(tex, eTex_Type(type));
+  if (tex->nodetree != nullptr) {
+    BKE_ntree_update_tag_all(tex->nodetree);
+    BKE_main_ensure_invariants(*bmain, tex->nodetree->id);
+  }
   id_us_min(&tex->id);
 
   WM_main_add_notifier(NC_ID | NA_ADDED, nullptr);
