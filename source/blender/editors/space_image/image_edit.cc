@@ -23,6 +23,7 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_rect.hh"
+#include "BLI_time.hh"
 
 #include "BKE_attribute.hh"
 #include "BKE_colortools.hh"
@@ -437,6 +438,16 @@ static void image_viewer_startjob(void *customdata, wmJobWorkerStatus *worker_st
   if (job->tex_copy == nullptr) {
     return;
   }
+  /* Coalesce rapid edits before submitting a large, non-cancellable GPU dispatch.
+   * Only the worker waits. Inline previews continue to update at interactive size. */
+  if (int64_t(job->width) * job->height >= 2048 * 2048) {
+    for (int i = 0; i < 8; i++) {
+      BLI_time_sleep_ms(10);
+      if (worker_status->stop) {
+        return;
+      }
+    }
+  }
   ImBuf *ibuf = IMB_allocImBuf(uint(job->width), uint(job->height), ImBufFlags::FloatData);
   if (ibuf == nullptr) {
     return;
@@ -636,6 +647,20 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
   rt.texture_viewer_target_kind = target != nullptr ? target_kind : 0;
   rt.texture_viewer_target_id = target != nullptr ? target->identifier : 0;
 
+  /* Resolve the display transform of the value being shown from its semantics and from the display
+   * preference of this editor. This is the single place where the Texture Viewer decides how the
+   * value is presented; the draw paths only apply the stored transform. */
+  {
+    const TexOutputSemantic semantic = (ntree != nullptr && target != nullptr) ?
+                                           tex_output_semantic_get(ntree, target) :
+                                           TEX_OUTPUT_SEMANTIC_DATA;
+    const TexViewerTransform transform = tex_viewer_transform_resolve(sima->tex_viewer_display,
+                                                                     semantic);
+    if (rt.texture_viewer_transform != int(transform)) {
+      rt.texture_viewer_transform = int(transform);
+    }
+  }
+
   int width = 512, height = 512;
   ntreeTexOutputResolution(reference_output, width, height);
   const Scene *scene = CTX_data_scene(C);
@@ -645,7 +670,7 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
   key = texture_viewer_mix(key, uint64_t(source_uid));
   key = texture_viewer_mix(key, uint64_t(tex->use_nodes ? 1 : 0));
   if (ntree != nullptr) {
-    key = texture_viewer_mix(key, ntreeTexTreeState(ntree));
+    key = texture_viewer_mix(key, ntreeTexBranchState(ntree, target ? target->identifier : 0, true));
   }
   key = texture_viewer_mix(key, uint64_t(cfra));
   key = texture_viewer_mix(key, uint64_t(width));
@@ -658,6 +683,8 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
       rt.texture_viewer_width == width && rt.texture_viewer_height == height &&
       rt.texture_viewer_source_uid == source_uid)
   {
+    /* Returning to the displayed value supersedes any outstanding different result. */
+    rt.texture_viewer_pending_key = 0;
     rt.texture_viewer_dirty = false;
     return;
   }

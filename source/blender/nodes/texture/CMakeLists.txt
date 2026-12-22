@@ -77,6 +77,8 @@ set(SRC
   nodes/node_texture_valToNor.cc
   nodes/node_texture_valToRgb.cc
   nodes/node_texture_viewer.cc
+  nodes/node_texture_semantic.cc
+  nodes/node_texture_viewer_display.cc
 
   node_texture_gpu.cc
   node_texture_gpu_cache.cc

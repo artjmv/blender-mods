@@ -218,7 +218,7 @@ void texture_viewer_preview_request(const bContext &C,
   const int cfra = scene != nullptr ? scene->r.cfra : 1;
   uint64_t key = 0;
   key = preview_mix(key, uint64_t(int(tex->id.session_uid)));
-  key = preview_mix(key, ntreeTexTreeState(&ntree));
+  key = preview_mix(key, ntreeTexBranchState(&ntree, node.identifier, true));
   key = preview_mix(key, uint64_t(ntree.id.session_uid));
   key = preview_mix(key, uint64_t(node.identifier));
   key = preview_mix(key, uint64_t(cfra));
@@ -242,7 +242,10 @@ void texture_viewer_preview_request(const bContext &C,
     entry->pending_key = 0;
     entry->tree_uid = tree_uid;
   }
-  if (entry->key != key) {
+  if (entry->key == key) {
+    entry->pending_key = 0;
+  }
+  else {
     if (entry->pending_key != key) {
       entry->pending_key = key;
       entry->request_width = width;
@@ -502,7 +505,22 @@ void texture_viewer_previews_draw(const bContext &C,
       preview = entry->ibuf;
     }
   }
-  node_draw_texture_viewer_preview(C, preview, rect);
+
+  /* The thumbnail of a Viewer shows the value linked into it with the display transform derived
+   * from that value's semantics and from the preference of this editor, exactly like the Texture
+   * Viewer of the Image Editor. */
+  TexViewerTransform transform = TEX_VIEWER_TRANSFORM_SRGB;
+  if (snode != nullptr) {
+    Tex *tex = texture_from_space_node(*snode, nullptr);
+    bNodeTree *ntree = tex != nullptr ? tex->nodetree : nullptr;
+    const bNode *viewer = ntree != nullptr ? ntree->node_by_id(node_id) : nullptr;
+    const TexOutputSemantic semantic = (viewer != nullptr) ?
+                                           tex_output_semantic_get(ntree, viewer) :
+                                           TEX_OUTPUT_SEMANTIC_COLOR;
+    transform = tex_viewer_transform_resolve(snode->tex_viewer_display, semantic);
+  }
+
+  node_draw_texture_viewer_preview(C, preview, rect, transform);
 }
 
 void texture_viewer_previews_free(wmWindowManager &wm, SpaceNode &snode)

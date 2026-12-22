@@ -445,7 +445,7 @@ bool tex_texture_result_get(const Tex &texture,
   const bNode *target = contract.node;
   r_result.contract = contract;
   r_result.output_node = target;
-  r_result.tree_state = ntreeTexGraphState(&ntree);
+  r_result.tree_state = ntreeTexBranchState(&ntree, target->identifier, false);
   r_result.width = width > 0 ? std::clamp(width, 1, 4096) : contract.width;
   r_result.height = height > 0 ? std::clamp(height, 1, 4096) : contract.height;
   r_result.cfra = cfra;

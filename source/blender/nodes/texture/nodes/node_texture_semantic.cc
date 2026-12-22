@@ -1,0 +1,343 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup texnodes
+ *
+ * Display policy of the Texture Viewer (Image Editor) and of the inline Texture Viewer node
+ * thumbnails (Texture Node Editor).
+ *
+ * The policy answers one question: given the value displayed by a texture node tree, which
+ * display transform must be used so that data maps are shown technically and color maps are shown
+ * with display encoding, independently of the scene color management.
+ *
+ * The answer is derived from the *semantics* of the value, not from its socket type alone, because
+ * texture trees carry data maps in RGBA sockets (channel packing, normal maps, random color IDs)
+ * as well as in Float and Vector sockets. The rules are:
+ *
+ * - Scalar sockets (Float/Int/Boolean) are data.
+ * - Vector sockets are coordinates/vectors and are shown as stored values.
+ * - Normal outputs are shown in their stored encoding, like a Non-Color normal map.
+ * - Image nodes follow the color space of their image: a data image (Non-Color) is data, any
+ *   other image is color.
+ * - Value sources that are inherently color (procedural patterns, random color IDs are data,
+ *   color adjustments with an unlinked input, ...) are color.
+ * - Every other node inherits the semantic of its first linked input, so filters, blends and
+ *   channel packing keep the semantic of what they process (a blurred height map is still data,
+ *   a mixed albedo is still color).
+ * - Documented fallback: an RGBA value whose node has no linked input and no explicit semantic is
+ *   treated as color, which matches the historical behavior of Blender for node outputs named
+ *   "Color". The user can always override the result with the editor's display preference
+ *   (#eTexViewerDisplay: Auto, Raw, sRGB, Scene).
+ *
+ * The policy only decides a draw-time transform. It never touches stored pixels, published
+ * values, baking or materialization.
+ */
+
+#include <cstring>
+
+#include "BLI_listbase_iterator.hh"
+
+#include "DNA_image_types.h"
+#include "DNA_node_types.h"
+#include "DNA_texture_types.h"
+
+#include "IMB_colormanagement.hh"
+
+#include "BKE_image.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
+
+#include "NOD_texture.h"
+
+namespace blender {
+
+namespace {
+
+/** Maximum depth of the semantic propagation through a node graph. */
+constexpr int TEX_SEMANTIC_MAX_DEPTH = 64;
+
+/** First input of \a node that is linked to an enabled link, in socket order. */
+const bNodeLink *first_linked_input(const bNode &node)
+{
+  for (const bNodeSocket &socket : node.inputs) {
+    for (const bNodeLink *link : socket.directly_linked_links()) {
+      if (link->fromsock != nullptr && !(link->flag & NODE_LINK_MUTED)) {
+        return link;
+      }
+    }
+  }
+  return nullptr;
+}
+
+/** Semantic of the image color space: data images are data, everything else is color. */
+TexOutputSemantic image_semantic(const Image *image)
+{
+  if (image == nullptr) {
+    return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+  if (IMB_colormanagement_space_name_is_data(image->colorspace_settings.name)) {
+    return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+  return TEX_OUTPUT_SEMANTIC_COLOR;
+}
+
+/** True when the node produces a color value from its own parameters (a color source). */
+bool node_is_color_source(const bNode &node)
+{
+  switch (node.type_legacy) {
+    case TEX_NODE_CHECKER:
+    case TEX_NODE_BRICKS:
+    case TEX_NODE_MIX_RGB:
+    case TEX_NODE_VALTORGB:
+    case TEX_NODE_CURVE_RGB:
+    case TEX_NODE_INVERT:
+    case TEX_NODE_HUE_SAT:
+    case TEX_NODE_ROTATE:
+    case TEX_NODE_TRANSLATE:
+    case TEX_NODE_SCALE:
+    case TEX_NODE_AT:
+    case TEX_NODE_GAMMA:
+    case TEX_NODE_BRIGHTCONTRAST:
+    case TEX_NODE_LEVELS:
+    case TEX_NODE_PROC:
+    case TEX_NODE_GPU_TEST:
+    case TEX_NODE_MODERN_NOISE:
+    case TEX_NODE_MODERN_VORONOI:
+    case TEX_NODE_MODERN_GABOR:
+    case TEX_NODE_MODERN_WHITE_NOISE:
+    case TEX_NODE_MODERN_WAVE:
+    case TEX_NODE_MODERN_GRADIENT:
+    case TEX_NODE_MODERN_MAGIC:
+    case TEX_NODE_MODERN_BRICK:
+    case TEX_NODE_MODERN_CHECKER:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** True when the node produces a value that is data regardless of its inputs. */
+bool node_is_data_source(const bNode &node)
+{
+  switch (node.type_legacy) {
+    /* Random color IDs per region: a data map stored in RGBA. */
+    case TEX_NODE_FLOOD_FILL_RANDOM_COLOR:
+      return true;
+    default:
+      return false;
+  }
+}
+
+TexOutputSemantic socket_semantic(const bNodeTree *ntree,
+                                  const bNodeSocket *socket,
+                                  const int depth);
+
+/** Semantic inherited from the first linked input of \a node, or the documented fallback. */
+TexOutputSemantic inherited_semantic(const bNodeTree *ntree, const bNode &node, const int depth)
+{
+  if (depth >= TEX_SEMANTIC_MAX_DEPTH) {
+    return TEX_OUTPUT_SEMANTIC_COLOR;
+  }
+  const bNodeLink *link = first_linked_input(node);
+  if (link == nullptr) {
+    return TEX_OUTPUT_SEMANTIC_COLOR;
+  }
+  return socket_semantic(ntree, link->fromsock, depth + 1);
+}
+
+TexOutputSemantic socket_semantic(const bNodeTree *ntree,
+                                  const bNodeSocket *socket,
+                                  const int depth)
+{
+  if (socket == nullptr) {
+    return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+
+  /* Scalar and vector values are data: show stored values. */
+  switch (socket->type) {
+    case SOCK_FLOAT:
+    case SOCK_INT:
+    case SOCK_BOOLEAN:
+      return TEX_OUTPUT_SEMANTIC_DATA;
+    case SOCK_VECTOR:
+    case SOCK_ROTATION:
+      return TEX_OUTPUT_SEMANTIC_VECTOR;
+    case SOCK_RGBA:
+      break;
+    default:
+      return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+
+  const bNode *node = &socket->owner_node();
+  if (node == nullptr) {
+    return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+
+  switch (node->type_legacy) {
+    /* Normal maps and normal math are stored in RGBA, in their own encoding. */
+    case TEX_NODE_NORMAL_COMBINE:
+    case TEX_NODE_NORMAL_BLEND:
+    case TEX_NODE_NORMAL_INTENSITY:
+      return TEX_OUTPUT_SEMANTIC_NORMAL;
+
+    /* Output and Viewer nodes publish whatever is linked into them. */
+    case TEX_NODE_OUTPUT:
+    case TEX_NODE_VIEWER:
+      return inherited_semantic(ntree, *node, depth);
+
+    /* Image data follows the color space of the image. */
+    case TEX_NODE_IMAGE:
+      return image_semantic(id_cast<Image *>(node->id));
+
+    /* Legacy texture data-block node. */
+    case TEX_NODE_TEXTURE:
+      return tex_texture_semantic_get(id_cast<Tex *>(node->id));
+
+    default:
+      break;
+  }
+
+  if (node_is_data_source(*node)) {
+    return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+
+  /* A node with a linked input keeps the semantic of what it processes (filters, blends, channel
+   * packing, adjustments). This is checked before the color-source table so that a gamma or mix
+   * node fed by a data map stays data. */
+  if (first_linked_input(*node) != nullptr) {
+    return inherited_semantic(ntree, *node, depth);
+  }
+
+  if (node_is_color_source(*node)) {
+    return TEX_OUTPUT_SEMANTIC_COLOR;
+  }
+
+  /* Documented fallback: an unlinked RGBA output without explicit semantic is color. */
+  return TEX_OUTPUT_SEMANTIC_COLOR;
+}
+
+}  // namespace
+
+TexOutputSemantic tex_socket_semantic_get(const bNodeTree *ntree, const bNodeSocket *socket)
+{
+  return socket_semantic(ntree, socket, 0);
+}
+
+TexOutputSemantic tex_output_semantic_get(const bNodeTree *ntree, const bNode *output)
+{
+  if (ntree == nullptr || output == nullptr) {
+    return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+
+  TexOutputContract contract;
+  char error[256] = "";
+  if (!tex_output_contract_get(ntree, output, contract, error, sizeof(error))) {
+    return inherited_semantic(ntree, *output, 0);
+  }
+
+  switch (contract.kind) {
+    case TEX_OUTPUT_KIND_VIEWER: {
+      /* The Viewer node displays the value linked into its Color input. */
+      const bNodeLink *link = first_linked_input(*output);
+      if (link == nullptr) {
+        return TEX_OUTPUT_SEMANTIC_COLOR;
+      }
+      return tex_socket_semantic_get(ntree, link->fromsock);
+    }
+    case TEX_OUTPUT_KIND_IMAGE_OUTPUT: {
+      /* The Image Output node declares the encoding of its published image. */
+      const TexNodeImageOutput *storage = static_cast<const TexNodeImageOutput *>(
+          output->storage);
+      if (storage != nullptr && storage->color_space != 0) {
+        return TEX_OUTPUT_SEMANTIC_DATA;
+      }
+      const bNodeLink *link = first_linked_input(*output);
+      if (link == nullptr) {
+        return TEX_OUTPUT_SEMANTIC_COLOR;
+      }
+      return tex_socket_semantic_get(ntree, link->fromsock);
+    }
+    case TEX_OUTPUT_KIND_OUTPUT:
+    default: {
+      /* Classic Output publishes the socket of its selected channel. */
+      switch (contract.target_type) {
+        case SOCK_FLOAT:
+          return TEX_OUTPUT_SEMANTIC_DATA;
+        case SOCK_VECTOR:
+          return TEX_OUTPUT_SEMANTIC_VECTOR;
+        default:
+          break;
+      }
+      const bNodeLink *link = first_linked_input(*output);
+      if (link == nullptr) {
+        return TEX_OUTPUT_SEMANTIC_COLOR;
+      }
+      return tex_socket_semantic_get(ntree, link->fromsock);
+    }
+  }
+}
+
+TexOutputSemantic tex_texture_semantic_get(const Tex *texture)
+{
+  if (texture == nullptr) {
+    return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+
+  if (texture->nodetree != nullptr) {
+    const bNode *output = tex_output_resolve_target(texture->nodetree, nullptr);
+    if (output != nullptr) {
+      return tex_output_semantic_get(texture->nodetree, output);
+    }
+  }
+
+  switch (texture->type) {
+    case TEX_IMAGE:
+      return image_semantic(texture->ima);
+    default:
+      /* Procedural legacy textures (blend, clouds, marble, ...) generate color. */
+      return TEX_OUTPUT_SEMANTIC_COLOR;
+  }
+}
+
+TexViewerTransform tex_viewer_transform_resolve(const eTexViewerDisplay display,
+                                               const TexOutputSemantic semantic)
+{
+  switch (display) {
+    case TEX_VIEWER_DISPLAY_RAW:
+      return TEX_VIEWER_TRANSFORM_RAW;
+    case TEX_VIEWER_DISPLAY_SRGB:
+      return TEX_VIEWER_TRANSFORM_SRGB;
+    case TEX_VIEWER_DISPLAY_SCENE:
+      return TEX_VIEWER_TRANSFORM_SCENE;
+    case TEX_VIEWER_DISPLAY_AUTO:
+    default:
+      break;
+  }
+
+  switch (semantic) {
+    case TEX_OUTPUT_SEMANTIC_DATA:
+    case TEX_OUTPUT_SEMANTIC_NORMAL:
+    case TEX_OUTPUT_SEMANTIC_VECTOR:
+      return TEX_VIEWER_TRANSFORM_RAW;
+    case TEX_OUTPUT_SEMANTIC_COLOR:
+    default:
+      return TEX_VIEWER_TRANSFORM_SRGB;
+  }
+}
+
+const char *tex_viewer_transform_name(const TexViewerTransform transform)
+{
+  switch (transform) {
+    case TEX_VIEWER_TRANSFORM_RAW:
+      return "RAW";
+    case TEX_VIEWER_TRANSFORM_SRGB:
+      return "SRGB";
+    case TEX_VIEWER_TRANSFORM_SCENE:
+    default:
+      return "SCENE";
+  }
+}
+
+}  // namespace blender

@@ -77,7 +77,7 @@ static uint64_t tex_state_mix_float(uint64_t hash, const float value)
 static void tex_state_collect_socket(const bNodeSocket &sock, uint64_t &hash)
 {
   hash = tex_state_mix(hash, uint64_t(sock.type));
-  hash = tex_state_mix(hash, uint64_t(sock.flag));
+  hash = tex_state_mix(hash, uint64_t(sock.flag & (SOCK_UNAVAIL | SOCK_MULTI_INPUT)));
   if (sock.default_value == nullptr) {
     return;
   }
@@ -200,7 +200,8 @@ static void tex_state_collect_storage(const bNode &node, uint64_t &hash)
 static void tex_tree_state_collect(const bNodeTree &ntree,
                                    uint64_t &hash,
                                    std::unordered_set<const bNodeTree *> &visited,
-                                   const bool include_refresh_state)
+                                   const bool include_refresh_state,
+                                   const std::unordered_set<const bNode *> *branch = nullptr)
 {
   if (!visited.insert(&ntree).second) {
     return;
@@ -213,15 +214,27 @@ static void tex_tree_state_collect(const bNodeTree &ntree,
    * callbacks, so the refresh counter alone does not change. Mix the evaluation-relevant
    * values here so the Viewer preview still invalidates after undo/redo. */
   for (const bNodeLink &link : ntree.links) {
+    if (branch && !branch->count(link.tonode)) {
+      continue;
+    }
     const bNode *from = link.fromnode;
     const bNode *to = link.tonode;
     hash = tex_state_mix(hash, uint64_t(uint32_t(from ? from->identifier : 0)));
     hash = tex_state_mix(hash, uint64_t(uint32_t(to ? to->identifier : 0)));
-    hash = tex_state_mix(hash, uint64_t(uint32_t(link.fromsock ? link.fromsock->identifier[0] : 0)));
-    hash = tex_state_mix(hash, uint64_t(uint32_t(link.tosock ? link.tosock->identifier[0] : 0)));
-    hash = tex_state_mix(hash, uint64_t(link.flag));
+    for (const bNodeSocket *socket : {link.fromsock, link.tosock}) {
+      if (socket) {
+        for (const char *c = socket->identifier; *c; c++) {
+          hash = tex_state_mix(hash, uint8_t(*c));
+        }
+      }
+      hash = tex_state_mix(hash, 0);
+    }
+    hash = tex_state_mix(hash, uint64_t(link.flag & (NODE_LINK_MUTED | NODE_LINK_VALID)));
   }
   for (const bNode &node : ntree.nodes) {
+    if (branch && !branch->count(&node)) {
+      continue;
+    }
     hash = tex_state_mix(hash, uint64_t(uint32_t(node.identifier)));
     hash = tex_state_mix(hash, uint64_t(uint16_t(node.type_legacy)));
     hash = tex_state_mix(hash, uint64_t(uint16_t(node.custom1)));
@@ -265,6 +278,45 @@ static uint64_t ntreeTexStateImpl(const bNodeTree *ntree, const bool include_ref
   }
   std::unordered_set<const bNodeTree *> visited;
   tex_tree_state_collect(*ntree, hash, visited, include_refresh_state);
+  return hash;
+}
+
+uint64_t ntreeTexBranchState(const bNodeTree *tree, int identifier, bool preview)
+{
+  std::unordered_multimap<const bNode *, const bNode *> sources;
+  std::vector<const bNode *> pending;
+  for (const bNode &node : tree->nodes) {
+    if (node.identifier == identifier) {
+      pending.push_back(&node);
+    }
+  }
+  if (pending.empty()) {
+    return ntreeTexStateImpl(tree, preview);
+  }
+  for (const bNodeLink &link : tree->links) {
+    if (link.fromnode && link.tonode) {
+      sources.emplace(link.tonode, link.fromnode);
+    }
+  }
+  std::unordered_set<const bNode *> branch;
+  while (!pending.empty()) {
+    const bNode *node = pending.back();
+    pending.pop_back();
+    if (!branch.insert(node).second) {
+      continue;
+    }
+    /* Keep refresh counters for external dependencies such as images and nested trees. */
+    if (preview && node->id) {
+      return ntreeTexStateImpl(tree, true);
+    }
+    auto range = sources.equal_range(node);
+    for (auto it = range.first; it != range.second; ++it) {
+      pending.push_back(it->second);
+    }
+  }
+  uint64_t hash = 0x6a09e667f3bcc909ULL;
+  std::unordered_set<const bNodeTree *> visited;
+  tex_tree_state_collect(*tree, hash, visited, false, &branch);
   return hash;
 }
 

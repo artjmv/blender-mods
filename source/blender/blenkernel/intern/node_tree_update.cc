@@ -1863,6 +1863,11 @@ class NodeTreeMainUpdater {
   {
     Vector<const bNodeSocket *> sockets;
     for (const bNode *node : tree.all_nodes()) {
+      /* Texture viewers use the original editor tree and their own branch keys. A
+       * viewer-only change must not re-evaluate geometry using a published output. */
+      if (tree.type == NTREE_TEXTURE && node->type_legacy == TEX_NODE_VIEWER) {
+        continue;
+      }
       if (!this->is_output_node(*node)) {
         continue;
       }

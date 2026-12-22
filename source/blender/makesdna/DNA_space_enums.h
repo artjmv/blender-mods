@@ -54,6 +54,28 @@ ENUM_OPERATORS(eSpaceInfo_RptMask)
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name Texture Node Editor / Texture Viewer
+ * \{ */
+
+/**
+ * How the Texture Viewer image (Image Editor) and the inline Texture Viewer node thumbnails
+ * (Texture Node Editor) are converted to display values. This is a local display preference of
+ * each editor, independent from the scene color management.
+ *
+ * AUTO picks the transform from the semantics of the displayed output (see
+ * #tex_output_semantic_get), RAW shows the values as stored, SRGB applies the display encoding
+ * without tone mapping, and SCENE uses the scene color management like the rest of Blender.
+ */
+enum eTexViewerDisplay : char {
+  TEX_VIEWER_DISPLAY_AUTO = 0,
+  TEX_VIEWER_DISPLAY_RAW = 1,
+  TEX_VIEWER_DISPLAY_SRGB = 2,
+  TEX_VIEWER_DISPLAY_SCENE = 3,
+};
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name Properties Editor
  * \{ */
 

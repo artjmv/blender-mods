@@ -340,6 +340,30 @@ const EnumPropertyItem rna_enum_space_image_mode_items[] = {
 #undef SI_ITEM_PAINT
 #undef SI_ITEM_MASK
 
+static const EnumPropertyItem rna_enum_tex_viewer_display_items[] = {
+    {TEX_VIEWER_DISPLAY_AUTO,
+     "AUTO",
+     0,
+     "Auto",
+     "Choose the display transform from the semantics of the displayed output"},
+    {TEX_VIEWER_DISPLAY_RAW,
+     "RAW",
+     0,
+     "Raw",
+     "Show stored values without color management (data maps)"},
+    {TEX_VIEWER_DISPLAY_SRGB,
+     "SRGB",
+     0,
+     "sRGB",
+     "Show with the display encoding and no tone mapping (color maps)"},
+    {TEX_VIEWER_DISPLAY_SCENE,
+     "SCENE",
+     0,
+     "Scene",
+     "Use the scene color management (view transform, look, exposure and gamma)"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
 #define V3D_S3D_CAMERA_LEFT {STEREO_LEFT_ID, "LEFT", ICON_RESTRICT_RENDER_OFF, "Left", ""},
 #define V3D_S3D_CAMERA_RIGHT {STEREO_RIGHT_ID, "RIGHT", ICON_RESTRICT_RENDER_OFF, "Right", ""},
 #define V3D_S3D_CAMERA_S3D {STEREO_3D_ID, "S3D", ICON_CAMERA_STEREO, "3D", ""},
@@ -2302,6 +2326,15 @@ static void rna_SpaceImageEditor_image_update(Main * /*bmain*/, Scene *scene, Po
   }
   else if (ima && ima->type == IMA_TYPE_TEXTURE_VIEWER) {
     BKE_image_texture_viewer_tag_dirty(ima);
+  }
+}
+
+static void rna_Space_tex_viewer_display_update(bContext *C, PointerRNA * /*ptr*/)
+{
+  /* Only the presentation of the Texture Viewer changed: redraw the editor, no re-evaluation. */
+  ScrArea *area = CTX_wm_area(C);
+  if (area != nullptr) {
+    ED_area_tag_redraw(area);
   }
 }
 
@@ -6557,6 +6590,16 @@ static void rna_def_space_image(BlenderRNA *brna)
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_IMAGE, "rna_SpaceImageEditor_scopes_update");
 
+  prop = RNA_def_property(srna, "tex_viewer_display", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "tex_viewer_display");
+  RNA_def_property_enum_items(prop, rna_enum_tex_viewer_display_items);
+  RNA_def_property_ui_text(prop,
+                           "Texture Viewer Display",
+                           "Display transform of the Texture Viewer image, independent from the "
+                           "scene color management");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_IMAGE, "rna_Space_tex_viewer_display_update");
+
   prop = RNA_def_property(srna, "use_image_pin", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "pin", 0);
   RNA_def_property_ui_text(
@@ -8785,6 +8828,16 @@ static void rna_def_space_node(BlenderRNA *brna)
   RNA_def_property_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "Texture", "Independent texture selected in this editor");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "tex_viewer_display", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "tex_viewer_display");
+  RNA_def_property_enum_items(prop, rna_enum_tex_viewer_display_items);
+  RNA_def_property_ui_text(prop,
+                           "Texture Viewer Display",
+                           "Display transform of the Texture Viewer node thumbnails, independent "
+                           "from the scene color management");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, "rna_Space_tex_viewer_display_update");
 
   prop = RNA_def_property(srna, "texture_type", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "texfrom");

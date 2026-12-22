@@ -23,6 +23,8 @@
 
 #include "ED_node_c.hh"
 
+#include "NOD_texture.h"
+
 #include "draw_color_management.hh"
 
 namespace blender::draw::color_management {
@@ -156,6 +158,27 @@ void viewport_color_management_set(GPUViewport &viewport, DRWContext &draw_ctx)
 {
   const Depsgraph *depsgraph = draw_ctx.depsgraph;
   Main *bmain = DEG_get_bmain(depsgraph);
+
+  /* The Texture Viewer image holds the evaluated texture value of the Texture Node Editor. It is
+   * displayed with the Texture Viewer display policy (raw for data maps, display encoding without
+   * tone mapping for color), independent from the scene color management. */
+  if (draw_ctx.space_data != nullptr && draw_ctx.space_data->spacetype == SPACE_IMAGE) {
+    const SpaceImage *sima = reinterpret_cast<const SpaceImage *>(draw_ctx.space_data);
+    const Image *image = sima->image;
+    if (image != nullptr && image->type == IMA_TYPE_TEXTURE_VIEWER && image->runtime != nullptr) {
+      ColorManagedViewSettings view_settings;
+      ColorManagedDisplaySettings display_settings;
+      tex_viewer_color_management_get(
+          TexViewerTransform(image->runtime->texture_viewer_transform),
+          &draw_ctx.scene->view_settings,
+          &draw_ctx.scene->display_settings,
+          &view_settings,
+          &display_settings);
+      /* No dithering: the Texture Viewer shows exact values. */
+      GPU_viewport_colorspace_set(&viewport, &view_settings, &display_settings, 0.0f);
+      return;
+    }
+  }
 
   const eDRWColorManagementType color_management_type = drw_color_management_type_get(
       bmain, *draw_ctx.scene, draw_ctx.v3d, draw_ctx.space_data);

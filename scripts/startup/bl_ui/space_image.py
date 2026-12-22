@@ -96,6 +96,11 @@ class IMAGE_MT_view(Menu):
 
         layout.menu("IMAGE_MT_view_zoom")
 
+        # Display transform of the Texture Viewer, independent from the scene color management.
+        if sima.image is not None and sima.image.type == 'TEXTURE_VIEWER':
+            layout.separator()
+            layout.prop(sima, "tex_viewer_display", text="Viewer Display")
+
         layout.separator()
 
         if show_render:

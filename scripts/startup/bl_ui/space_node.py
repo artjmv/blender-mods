@@ -457,6 +457,12 @@ class NODE_MT_view(Menu):
         layout.operator("node.view_selected")
         layout.operator("node.view_all")
 
+        # Display transform of the inline Texture Viewer node thumbnails, independent from the
+        # scene color management.
+        if snode.tree_type == 'TextureNodeTree':
+            layout.separator()
+            layout.prop(snode, "tex_viewer_display", text="Viewer Display")
+
         if context.space_data.show_backdrop:
             layout.separator()
 

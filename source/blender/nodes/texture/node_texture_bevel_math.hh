@@ -11,13 +11,33 @@
 
 namespace blender::texture_bevel {
 
-/* Bits 4-5 in custom2. Signed is zero so the tile flag alone selects Signed. */
+/* Bits 4-5 in custom2. */
 enum class Direction : short { Signed = 0, Inside = 16, Outside = 32, Both = 48 };
 
 inline Direction resolved_direction(int flags, float distance)
 {
   const Direction direction = Direction(flags & 48);
-  return direction == Direction::Signed ? (distance < 0 ? Direction::Inside : Direction::Outside) : direction;
+  if (direction == Direction::Signed) {
+    return distance < 0 ? Direction::Inside : Direction::Outside;
+  }
+  return direction;
+}
+
+/* Ramp profile evaluated on the normalized inside distance s in 0..1. */
+inline float profile_at(float s, int flags, int profile, float a, float b)
+{
+  const float t = std::clamp(s, 0.0f, 1.0f);
+  const float u = 1.0f - t;
+  if (flags & TEX_BEVEL_CURVE) {
+    return t * t * t + 3.0f * t * u * (u * a + t * b);
+  }
+  if (profile == TEX_BEVEL_PROFILE_ROUND) {
+    return std::sqrt(std::max(0.0f, 1.0f - u * u));
+  }
+  if (profile == TEX_BEVEL_PROFILE_SMOOTH) {
+    return t * t * (3.0f - 2.0f * t);
+  }
+  return t;
 }
 
 /* Find the closest opposite pixel in UV space. Stop at the ramp plateau. */
@@ -59,21 +79,15 @@ float height_at(int x,
       }
     }
   }
-  float t = std::min(1.0f, std::sqrt(best) / radius);
+  const float t = std::min(1.0f, std::sqrt(best) / radius);
   if (direction == Direction::Both) {
-    t = 0.5f + (fg ? 0.5f : -0.5f) * t;
+    const float ramp = profile_at(t, flags, profile, a, b);
+    return fg ? 0.5f + 0.5f * ramp : 0.5f - 0.5f * ramp;
   }
-  else if (!fg) {
-    t = 1 - t;
+  if (direction == Direction::Outside) {
+    return profile_at(1.0f - t, flags, profile, a, b);
   }
-  const float u = 1 - t;
-  if (flags & TEX_BEVEL_CURVE)
-    return t * t * t + 3 * t * u * (u * a + t * b);
-  if (profile == TEX_BEVEL_PROFILE_ROUND)
-    return std::sqrt(std::max(0.0f, 1 - u * u));
-  if (profile == TEX_BEVEL_PROFILE_SMOOTH)
-    return t * t * (3 - 2 * t);
-  return t;
+  return profile_at(t, flags, profile, a, b);
 }
 
 }  // namespace blender::texture_bevel

@@ -28,6 +28,7 @@
 #include "BKE_texture.h"
 
 #include "NOD_texture.h"
+#include "NOD_texture_publish.hh"
 
 #include "texture_common.h"
 #include "texture_periodic.hh"
@@ -725,10 +726,13 @@ static int multitex(Tex *tex,
       if (tex->nodetree == nullptr) {
         return 0;
       }
-      const float cfra = 1.0f; /* This was only set for Blender Internal render before. */
       const bNode *output = BKE_texture_selected_output_node(tex);
-      retval = ntreeTexExecTree(
-          tex->nodetree, texres, texvec, thread, output, cfra, texnode_preview, nullptr);
+      if (!output || !tex_output_sample(*tex, *output, texvec, texres->trgba)) {
+        return 0;
+      }
+      texres->tin = IMB_colormanagement_get_luminance(texres->trgba);
+      texres->talpha = true;
+      retval = TEX_RGB;
       break;
     }
     default: {

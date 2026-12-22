@@ -35,6 +35,8 @@ struct wmGizmoGroupType;
 struct wmKeyConfig;
 struct wmWindow;
 
+enum TexViewerTransform : int;
+
 /* Outside of blender namespace to avoid Python documentation build error with `ctypes`. */
 extern "C" {
 extern const char *node_context_dir[];
@@ -682,7 +684,8 @@ void NODE_OT_texture_image_bake(wmOperatorType *ot);
 /* `node_draw.cc` */
 void node_draw_texture_viewer_preview(const bContext &C,
                                       const ImBuf *preview,
-                                      const rcti &rect);
+                                      const rcti &rect,
+                                      TexViewerTransform transform);
 
 /* node_socket_tooltip.cc */
 

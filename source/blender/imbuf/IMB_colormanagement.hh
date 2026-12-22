@@ -476,6 +476,9 @@ const char *IMB_colormanagement_colorspace_get_family(const ColorSpace *colorspa
 const char *IMB_colormanagement_colorspace_get_description(const ColorSpace *colorspace);
 const char *IMB_colormanagement_view_get_default_name(const char *display_name);
 const char *IMB_colormanagement_view_get_raw_or_default_name(const char *display_name);
+/** Name of the view that applies the display encoding without tone mapping ("Standard" in the
+ * default config), falling back to the display's default view. */
+const char *IMB_colormanagement_view_get_untonemapped_name(const char *display_name);
 
 void IMB_colormanagement_colorspace_from_ibuf_ftype(
     ColorManagedColorspaceSettings *colorspace_settings, ImBuf *ibuf);

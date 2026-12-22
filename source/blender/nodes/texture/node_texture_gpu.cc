@@ -39,6 +39,7 @@
 #include "node_texture_dirt_math.hh"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -2371,7 +2372,7 @@ class CodeGenerator {
     out += node_src;
 
     out += "void main()\n{\n";
-    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, tex_row_offset);\n";
     for (size_t k = 0; k < outputs.size(); k++) {
       const PassOutputSpec &spec = outputs[k];
       const int halo = std::max(spec.halo, 0);
@@ -2770,15 +2771,14 @@ class CodeGenerator {
   {
     using namespace texture_bevel;
     const Direction direction = resolved_direction(node.custom2, node.custom3);
-    std::string out = "const float bv_dist=" + glsl_float(std::abs(node.custom3)) + ";\n";
+    std::string out = "#define bv_dist params[15]\n";
     out += direction == Direction::Both ? "const bool bv_both=true;\n" : "const bool bv_both=false;\n";
     out += direction == Direction::Outside ? "const bool bv_out=true;\n" : "const bool bv_out=false;\n";
     return out;
   }
 
-  /* Scratch stores horizontal UV distance squared to the opposite class in Both mode,
-   * or to the selected seed class in single-sided modes, followed by
-   * foreground membership and two cubic Bezier control heights. */
+  /* Each invocation handles a short row segment. Interior runs need only two linear
+   * sweeps. Only the two end runs can have a nearer seed outside the segment. */
   std::string generate_bevel_stage1()
   {
     const CNode &cn = prog_.nodes[0];
@@ -2796,29 +2796,93 @@ class CodeGenerator {
     else {
       out += "vec2 bv_curve(ivec2 p){return vec2(0.0);}\n";
     }
-    out += bevel_constants(*cn.node);
+    out += prog_.pass_inputs.is_empty() ? "const bool bv_uniform=true;\n" :
+                                         "const bool bv_uniform=false;\n";
     out += (cn.node->custom2 & TEX_TILE_ON) ? "const bool bv_tile=true;\n" :
                                               "const bool bv_tile=false;\n";
     out += R"GLSL(
 bool bv_fg(ivec2 p){return bv_mask(p)>bv_threshold(p);}
+int bv_run(ivec2 p, int step_x, int width, bool fg, int limit){
+  for(int i=1;i<limit;i++){
+    int x=p.x+i*step_x;
+    if(bv_tile) x=(x+width)%width;
+    else if(x<0 || x>=width) break;
+    if(bv_fg(ivec2(x,p.y))!=fg) return i;
+  }
+  return limit;
+}
+void main(){
+  ivec2 p=ivec2(gl_GlobalInvocationID.xy)*ivec2(16,1);
+  ivec2 n=ivec2(int(params[0]+0.5),int(params[1]+0.5));
+  if(any(greaterThanEqual(p,n))) return;
+  float radius=params[15];
+  if(radius==0.0){
+    for(int i=0;i<min(16,n.x-p.x);i++){
+      ivec2 q=p+ivec2(i,0);
+      imageStore(img_output0,q,vec4(0.0,bv_fg(q)?1.0:0.0,0.0,0.0));
+    }
+    return;
+  }
+  if(bv_uniform){
+    for(int i=0;i<min(16,n.x-p.x);i++){
+      ivec2 q=p+ivec2(i,0);
+      imageStore(img_output0,q,vec4(radius*radius,bv_fg(q)?1.0:0.0,bv_curve(q)));
+    }
+    return;
+  }
+  int limit=min(n.x,int(ceil(radius*float(n.x)))+1);
+  int count=min(16,n.x-p.x);
+  bool fg[16];
+  int left[16];
+  for(int i=0;i<count;i++){
+    fg[i]=bv_fg(p+ivec2(i,0));
+  }
+  left[0]=bv_run(p,-1,n.x,fg[0],limit);
+  for(int i=1;i<count;i++){
+    left[i]=fg[i]==fg[i-1]?left[i-1]+1:1;
+  }
+  int right=bv_run(p+ivec2(count-1,0),1,n.x,fg[count-1],limit);
+  for(int i=count-1;i>=0;i--){
+    if(i<count-1) right=fg[i]==fg[i+1]?right+1:1;
+    float dx=min(radius,float(min(left[i],right))/float(n.x));
+    ivec2 q=p+ivec2(i,0);
+    imageStore(img_output0,q,vec4(dx*dx,fg[i]?1.0:0.0,bv_curve(q)));
+  }
+}
+)GLSL";
+    return out;
+  }
+
+  /* The vertical reduction is independent of direction, profile and smoothing.
+   * Keep both classes so a sign change can reuse the complete field. */
+  std::string generate_bevel_field()
+  {
+    const bNode &node = *prog_.nodes[0].node;
+    std::string out;
+    out += (node.custom2 & TEX_TILE_ON) ?
+               "ivec2 resolve_bv(ivec2 p,ivec2 n){return (p+n)%n;}\n" :
+               "ivec2 resolve_bv(ivec2 p,ivec2 n){return clamp(p,ivec2(0),n-1);}\n";
+    out += (node.custom2 & TEX_BEVEL_ANGULAR) ?
+               "float metric_bv(float x,float y){return max(x,y);}\n" :
+               "float metric_bv(float x,float y){return x+y;}\n";
+    out += R"GLSL(
 void main(){
   ivec2 p=ivec2(gl_GlobalInvocationID.xy);
   ivec2 n=ivec2(int(params[0]+0.5),int(params[1]+0.5));
   if(any(greaterThanEqual(p,n))) return;
-  bool fg=bv_fg(p);
-  bool seed=bv_both ? !fg : bv_out;
-  float dx=fg==seed?0.0:abs(bv_dist);
-  for(int i=1;i<n.x;i++){
-    float u=float(i)/float(n.x);
-    if(u>=dx) break;
-    int l=p.x-i,r=p.x+i;
-    if(bv_tile){l=(l+n.x)%n.x;r=r%n.x;}
-    if((l>=0 && bv_fg(ivec2(l,p.y))==seed)||(r<n.x && bv_fg(ivec2(r,p.y))==seed)){
-      dx=u;
-      break;
-    }
+  vec4 row=texelFetch(img_pass0,p,0);
+  float best=row.x;
+  for(int i=1;i<n.y;i++){
+    float v=float(i)/float(n.y);
+    if(v*v>=best) break;
+    vec2 upper=texelFetch(img_pass0,resolve_bv(p+ivec2(0,i),n),0).xy;
+    vec2 lower=texelFetch(img_pass0,resolve_bv(p-ivec2(0,i),n),0).xy;
+    // A row already in the opposite class has zero horizontal offset.
+    float a=upper.y!=row.y ? 0.0 : upper.x;
+    float b=lower.y!=row.y ? 0.0 : lower.x;
+    best=min(best,metric_bv(min(a,b),v*v));
   }
-  imageStore(img_output0,p,vec4(dx*dx,fg?1.0:0.0,bv_curve(p)));
+  imageStore(img_output0,p,vec4(best,row.yzw));
 }
 )GLSL";
     return out;
@@ -2832,38 +2896,29 @@ void main(){
     out += (node.custom2 & TEX_TILE_ON) ?
                "ivec2 resolve_bv(ivec2 p,ivec2 n){return (p+n)%n;}\n" :
                "ivec2 resolve_bv(ivec2 p,ivec2 n){return clamp(p,ivec2(0),n-1);}\n";
-    out += (node.custom2 & TEX_BEVEL_ANGULAR) ?
-               "float metric_bv(float x,float y){return max(x,y);}\n" :
-               "float metric_bv(float x,float y){return x+y;}\n";
     out += R"GLSL(
 float bv_height(ivec2 p,ivec2 n,vec2 curve){
   p=resolve_bv(p,n);
   vec2 row=texelFetch(img_pass0,p,0).xy;
   if(bv_dist==0.0 || (!bv_both && (row.y>0.5)==bv_out)) return row.y;
-  float best=row.x;
-  for(int i=1;i<n.y;i++){
-    float v=float(i)/float(n.y);
-    if(v*v>=best) break;
-    vec2 upper=texelFetch(img_pass0,resolve_bv(p+ivec2(0,i),n),0).xy;
-    vec2 lower=texelFetch(img_pass0,resolve_bv(p-ivec2(0,i),n),0).xy;
-    // A row already in the opposite class has zero horizontal offset.
-    float a=bv_both && upper.y!=row.y ? 0.0 : upper.x;
-    float b=bv_both && lower.y!=row.y ? 0.0 : lower.x;
-    best=min(best,metric_bv(min(a,b),v*v));
-  }
+  float best=min(row.x,bv_dist*bv_dist);
   float t=min(1.0,sqrt(best)/abs(bv_dist));
-  if(bv_both) t=0.5+(row.y-0.5)*t;
-  else if(bv_out) t=1.0-t;
-  float u=1.0-t;
+  float s=bv_both?t:(bv_out?1.0-t:t);
+  float u=1.0-s;
+  float ramp_p;
 )GLSL";
     if (node.custom2 & TEX_BEVEL_CURVE)
-      out += "return t*t*t+3.0*t*u*dot(vec2(u,t),curve);}\n";
+      out += "ramp_p=s*s*s+3.0*s*u*dot(vec2(u,s),curve);\n";
     else if (node.custom1 == TEX_BEVEL_PROFILE_ROUND)
-      out += "return sqrt(max(0.0,1.0-u*u));}\n";
+      out += "ramp_p=sqrt(max(0.0,1.0-u*u));\n";
     else if (node.custom1 == TEX_BEVEL_PROFILE_SMOOTH)
-      out += "return t*t*(3.0-2.0*t);}\n";
+      out += "ramp_p=s*s*(3.0-2.0*s);\n";
     else
-      out += "return t;}\n";
+      out += "ramp_p=s;\n";
+    out += R"GLSL(  if(bv_both) return row.y>0.5?0.5+0.5*ramp_p:0.5-0.5*ramp_p;
+  return ramp_p;
+}
+)GLSL";
     out += R"GLSL(
 void main(){
   ivec2 gid=ivec2(gl_GlobalInvocationID.xy);
@@ -2958,7 +3013,7 @@ void main(){
     out += R"GLSL(
 void main()
 {
-  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, tex_row_offset);
   ivec2 dims = ivec2(params[0] + 0.5, params[1] + 0.5);
   if (any(greaterThanEqual(gid, dims))) { return; }
   float unit_scale = float(min(dims.x, dims.y)) / 512.0;
@@ -2990,7 +3045,7 @@ void main()
     std::string out = R"GLSL(
 void main()
 {
-  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, tex_row_offset);
   ivec2 dims = ivec2(params[0] + 0.5, params[1] + 0.5);
   if (any(greaterThanEqual(gid, dims))) { return; }
   vec4 own = texelFetch(img_pass0, gid, 0);
@@ -7632,7 +7687,7 @@ struct ShaderCacheEntry {
 };
 
 std::recursive_mutex g_eval_mutex;
-bool g_context_created = false;
+std::atomic<bool> g_context_created{false};
 gpu::GPUSecondaryContextData g_secondary_context{};
 std::unordered_map<uint64_t, ShaderCacheEntry> g_shader_cache;
 int g_cache_tick = 0;
@@ -7658,6 +7713,41 @@ uint64_t g_next_payload_id = 1;
 uint64_t g_payload_clock = 0;
 size_t g_pool_budget_bytes = 0;
 size_t g_cache_budget_bytes = 0;
+
+/* One radius-bounded, two-sided distance field owned by the secondary context, protected
+ * by g_eval_mutex. No node pointers survive an evaluation. */
+struct BevelField {
+  gpu::Texture *texture = nullptr;
+  std::vector<std::string> sources;
+  std::vector<float> params;
+  std::string shader;
+  float radius = 0;
+  void clear()
+  {
+    if (texture) {
+      GPU_texture_free(texture);
+    }
+    *this = {};
+  }
+};
+BevelField g_bevel_field;
+
+/* Keep at most one costly multipass input. Its revision includes upstream parameters,
+ * image content and evaluation domain. A requested output is never substituted here. */
+struct GlobalInputCache {
+  gpu::Texture *texture = nullptr;
+  tex_gpu_graph::ImageContract contract;
+  std::string revision;
+
+  void clear()
+  {
+    if (texture) {
+      GPU_texture_free(texture);
+    }
+    *this = {};
+  }
+};
+GlobalInputCache g_global_input;
 
 size_t texture_pool_budget_from_env()
 {
@@ -7701,6 +7791,11 @@ bool tex_gpu_is_available()
 
 bool tex_gpu_ensure_context()
 {
+  /* Scheduling a new preview from the UI must not wait for a previous dispatch.
+   * Only creation needs the lock here. Actual use remains serialized. */
+  if (g_context_created.load(std::memory_order_acquire)) {
+    return true;
+  }
   std::lock_guard<std::recursive_mutex> lock(g_eval_mutex);
   if (g_context_created) {
     return true;
@@ -8052,6 +8147,8 @@ void prune_tree_cache_entries(const bNodeTree &ntree,
 
 void clear_output_cache_runtime()
 {
+  g_bevel_field.clear();
+  g_global_input.clear();
   if (g_output_cache) {
     const tex_gpu_graph::InvalidationResult inv = g_output_cache->clear();
     release_invalidated_payloads(inv.released_payloads);
@@ -8213,6 +8310,9 @@ ShaderCacheEntry *acquire_shader(const std::string &glsl,
     info.sampler(image_count + i, gpu::shader::ImageType::Float2D, kPassNames[i].c_str());
   }
   info.local_group_size(8, 8, 1);
+  if (glsl.find("tex_row_offset") != std::string::npos) {
+    info.push_constant(gpu::shader::Type::int_t, "tex_row_offset");
+  }
   info.compute_source_generated = glsl;
 
   gpu::Shader *shader = GPU_shader_create_from_info_python(
@@ -8486,6 +8586,87 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
   return true;
 }
 
+struct BevelKey {
+  std::vector<std::string> sources;
+  std::vector<float> params;
+  std::string shader;
+  bool valid = false;
+
+  bool matches(const BevelField &rows, float radius) const
+  {
+    return valid && rows.texture && radius > 0 && rows.radius >= radius &&
+           rows.shader == shader && rows.params == params && rows.sources == sources;
+  }
+};
+
+static BevelKey bevel_key(const bNodeTree &tree,
+                          const tex_gpu_graph::Plan &plan,
+                          const std::vector<const bNode *> &nodes,
+                          const ProgramBuilder &builder,
+                          const tex_gpu_graph::RevisionTable &table,
+                          const TexEvalOptions &options,
+                          const std::string &shader)
+{
+  BevelKey key;
+  /* Avoid displacing a full-resolution field for every small inline thumbnail. */
+  const size_t bytes = size_t(options.width) * options.height * 16;
+  if (bytes > g_cache_budget_bytes / 2 || bytes < 1024 * 1024) {
+    return key;
+  }
+  for (const GPassInput &input : builder.pass_inputs) {
+    const auto &image = plan.images[size_t(input.plan_image)];
+    const bNode *source = nodes[size_t(image.node)];
+    if (!source || source->identifier <= 0) {
+      return key;
+    }
+    const std::string name = tex_gpu_integration::tree_scope_key(tree) + ":" +
+                             std::to_string(source->identifier);
+    key.sources.push_back(table.revision(name, image.socket));
+    if (key.sources.back().empty()) {
+      return key;
+    }
+  }
+  fill_param_buffer(options, builder.params, key.params);
+  key.shader = shader + CodeGenerator(builder).generate_bevel_field();
+  key.valid = true;
+  return key;
+}
+
+/* A single terminal Bevel reads only the retained field on a hit. In that case
+ * its producers have no other consumer outside the prefix. Keep lease lifetimes
+ * intact even when their dispatches are skipped. */
+static bool bevel_prefix_cached(bNodeTree &tree,
+                                const tex_gpu_graph::Plan &plan,
+                                const std::vector<const bNode *> &nodes,
+                                const tex_gpu_graph::RevisionTable &table,
+                                const TexEvalOptions &options)
+{
+  if (!g_bevel_field.texture || plan.targets.size() != 1 || plan.passes.size() < 2) {
+    return false;
+  }
+  const int last = int(plan.passes.size()) - 1;
+  const auto &pass = plan.passes.back();
+  const auto &target = plan.images[size_t(plan.targets.front())];
+  if (target.producer_pass != last || pass.nodes.size() != 1 ||
+      pass.kind != tex_gpu_graph::OpClass::Global)
+  {
+    return false;
+  }
+  const bNode *node = nodes[size_t(pass.nodes.front())];
+  if (!node || node->type_legacy != TEX_NODE_BEVEL) {
+    return false;
+  }
+  ProgramBuilder builder(tree);
+  builder.set_pass_contract_size(target.contract.width, target.contract.height);
+  if (!builder.build_pass(plan, last, nodes)) {
+    return false;
+  }
+  CodeGenerator generator(builder);
+  const BevelKey key = bevel_key(
+      tree, plan, nodes, builder, table, options, generator.generate_bevel_stage1());
+  return key.matches(g_bevel_field, std::abs(node->custom3));
+}
+
 bool dispatch_multipass_plan(bNodeTree &ntree,
                              const tex_gpu_graph::Plan &plan,
                              const std::vector<const bNode *> &plan_nodes,
@@ -8531,6 +8712,38 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
       return false;
     }
 
+    const bool reuse_field = bevel_prefix_cached(ntree, plan, plan_nodes, table, options);
+    const auto &last = plan.passes.back();
+    const int last_index = int(plan.passes.size()) - 1;
+    int input_id = -1;
+    std::string revision;
+    /* The last pass must be the sole sink. Multiple inputs or targets would require
+     * retaining the entire cut through the graph, not just one texture. */
+    if (!reuse_field && last_index >= 2 && last.kind == tex_gpu_graph::OpClass::Global &&
+        last.inputs.size() == 1 && plan.targets.size() == 1 &&
+        plan.images[size_t(plan.targets.front())].producer_pass == last_index)
+    {
+      const auto &image = plan.images[size_t(last.inputs.front().image)];
+      const auto &contract = image.contract;
+      const bNode *producer = plan_nodes[size_t(image.node)];
+      const size_t bytes = size_t(contract.width) * contract.height * 16;
+      if (producer && producer->identifier > 0 && contract.halo == 0 &&
+          contract.channels == tex_gpu_graph::Channels::RGBA &&
+          contract.precision == tex_gpu_graph::Precision::Float32 &&
+          bytes >= 1024 * 1024 && bytes <= g_cache_budget_bytes / 2)
+      {
+        const std::string key = tex_gpu_integration::tree_scope_key(ntree) + ":" +
+                                std::to_string(producer->identifier);
+        revision = table.revision(key, image.socket);
+        if (!revision.empty()) {
+          input_id = image.id;
+        }
+      }
+    }
+    const bool reuse_input = input_id >= 0 && g_global_input.texture &&
+                             g_global_input.revision == revision &&
+                             g_global_input.contract == plan.images[size_t(input_id)].contract;
+    const bool skip_prefix = reuse_input || reuse_field;
     const double t_eval_start = now_seconds();
     bool success = true;
     for (int pass_index = 0; pass_index < int(plan.passes.size()) && success; pass_index++) {
@@ -8547,9 +8760,44 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         break;
       }
       const tex_gpu_graph::Pass &pass = plan.passes[size_t(pass_index)];
-      if (pass.outputs.empty()) {
-        allocator.end_pass(pass_index, nullptr);
+      if (pass.outputs.empty() || (skip_prefix && pass_index + 1 < int(plan.passes.size()))) {
+        if (!allocator.end_pass(pass_index, &pool_status)) {
+          allocator.abort();
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = pool_status.message;
+          return false;
+        }
         continue;
+      }
+      if (input_id >= 0 && pass_index == last_index) {
+        const auto *lease = allocator.image_texture(input_id);
+        if (!lease) {
+          allocator.abort();
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Missing global pass input";
+          return false;
+        }
+        auto *input = static_cast<gpu::Texture *>(lease->backend_handle);
+        GlobalInputCache &cached = g_global_input;
+        if (reuse_input) {
+          GPU_texture_copy(input, cached.texture);
+        }
+        else {
+          cached.clear();
+          cached.contract = plan.images[size_t(input_id)].contract;
+          cached.texture = GPU_texture_create_2d("tex_global_input",
+                                                  uint(cached.contract.width),
+                                                  uint(cached.contract.height),
+                                                  1,
+                                                  gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                  GPU_TEXTURE_USAGE_GENERAL,
+                                                  nullptr);
+          if (cached.texture) {
+            GPU_texture_copy(cached.texture, input);
+            cached.revision = revision;
+          }
+        }
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
       }
       if (std::getenv("TEXTURE_GPU_DEBUG_PLAN") != nullptr) {
         for (const int image_id : pass.outputs) {
@@ -9057,6 +9305,32 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         std::vector<float> buffer;
         fill_param_buffer(options, builder.params, buffer);
+        const float radius = std::abs(plan_nodes[size_t(pass.nodes[0])]->custom3);
+        BevelField &rows = g_bevel_field;
+        const BevelKey key = bevel_key(ntree, plan, plan_nodes, builder, table, options, glsl1);
+        const bool reuse = key.matches(rows, radius);
+        const bool cacheable = radius > 0 && key.valid;
+        if (reuse_field && !reuse) {
+          allocator.abort();
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Bevel input revision changed during dispatch";
+          return false;
+        }
+        const bool reduce = !reuse && radius > 0 && !builder.pass_inputs.is_empty();
+        ShaderCacheEntry *vertical = nullptr;
+        if (reduce) {
+          bool hit = false;
+          vertical = acquire_shader(
+              gen1.generate_bevel_field(), 1, 0, 1, stats, hit, r_fallback, r_error);
+          if (!vertical) {
+            allocator.abort();
+            success = false;
+            break;
+          }
+          compiled_any |= !hit;
+        }
+        /* Slot 15 follows the three luminance coefficients and precedes the noise tables. */
+        buffer[15] = radius;
         gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(buffer.size() * sizeof(float),
                                                           buffer.data(),
                                                           GPU_USAGE_STATIC,
@@ -9070,24 +9344,36 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         const int bv_w = std::max(options.width, 1);
         const int bv_h = std::max(options.height, 1);
-        gpu::Texture *scratch = GPU_texture_create_2d("tex_bevel_scratch",
-                                                       uint(bv_w),
-                                                       uint(bv_h),
-                                                       1,
-                                                       gpu::TextureFormat::SFLOAT_32_32_32_32,
-                                                       GPU_TEXTURE_USAGE_GENERAL,
-                                                       nullptr);
-        bool bv_ok = scratch != nullptr;
+        if (!reuse && cacheable) {
+          rows.clear();
+        }
+        gpu::Texture *scratch = rows.texture;
+        if (!reuse) {
+          scratch = GPU_texture_create_2d("tex_bevel_scratch",
+                                          uint(bv_w),
+                                          uint(bv_h),
+                                          1,
+                                          gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                          GPU_TEXTURE_USAGE_GENERAL,
+                                          nullptr);
+        }
+        /* Borrow the destination for the horizontal pass. Its first actual output
+         * is written by the profile pass, so this needs no third 4K allocation. */
+        const auto *dest = allocator.image_texture(pass.outputs.front());
+        gpu::Texture *horizontal = reduce && dest ?
+                                       static_cast<gpu::Texture *>(dest->backend_handle) :
+                                       scratch;
+        bool bv_ok = scratch && dest;
         if (!bv_ok) {
           r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
           r_error = "Bevel scratch texture allocation failed";
         }
         const uint groups_x = (uint(bv_w) + 7) / 8;
         const uint groups_y = (uint(bv_h) + 7) / 8;
-        if (bv_ok) {
+        if (bv_ok && !reuse) {
           GPU_shader_bind(entry1->shader);
           GPU_storagebuf_bind(ssbo, entry1->ssbo_binding);
-          GPU_texture_image_bind(scratch, entry1->image_bindings[0]);
+          GPU_texture_image_bind(horizontal, entry1->image_bindings[0]);
           for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
             const int image_id = builder.pass_inputs[int(i)].plan_image;
             const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
@@ -9099,12 +9385,26 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                              entry1->pass_sampler_bindings[int(i)]);
           }
           if (bv_ok) {
-            GPU_compute_dispatch(entry1->shader, groups_x, groups_y, 1);
+            GPU_compute_dispatch(entry1->shader, (groups_x + 15) / 16, groups_y, 1);
           }
           GPU_shader_unbind();
           GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
                              GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
-          GPU_finish();
+        }
+        if (bv_ok && reduce) {
+          GPU_texture_image_unbind(horizontal);
+          GPU_shader_bind(vertical->shader);
+          GPU_storagebuf_bind(ssbo, vertical->ssbo_binding);
+          GPU_texture_bind(horizontal, vertical->pass_sampler_bindings[0]);
+          GPU_texture_image_bind(scratch, vertical->image_bindings[0]);
+          GPU_compute_dispatch(vertical->shader, groups_x, groups_y, 1);
+          GPU_shader_unbind();
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+          GPU_texture_unbind(horizontal);
+        }
+        if (bv_ok && !reuse) {
+          GPU_texture_image_unbind(scratch);
         }
         if (bv_ok) {
           GPU_shader_bind(entry2->shader);
@@ -9130,7 +9430,13 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         if (scratch != nullptr) {
           GPU_texture_unbind(scratch);
-          GPU_texture_free(scratch);
+          if (!reuse && bv_ok && cacheable) {
+            buffer[15] = 0;
+            rows = {scratch, key.sources, std::move(buffer), key.shader, radius};
+          }
+          else if (!reuse) {
+            GPU_texture_free(scratch);
+          }
         }
         GPU_storagebuf_unbind(ssbo);
         GPU_storagebuf_free(ssbo);
@@ -9152,6 +9458,17 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         continue;
       }
+      /* Limit long compute dispatches on the display GPU. Each invocation writes
+       * its own pixel and reads only the previous stage, including across strip edges. */
+      auto dispatch_rows = [](gpu::Shader *shader, uint x, uint y, uint batch) {
+        for (uint row = 0; row < y; row += batch) {
+          GPU_shader_uniform_1i(shader, "tex_row_offset", int(row * 8));
+          GPU_compute_dispatch(shader, x, std::min(batch, y - row), 1);
+          if (row + batch < y) {
+            GPU_finish();
+          }
+        }
+      };
       const bool ed_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
                            pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
                            pass.nodes[0] < int(plan_nodes.size()) &&
@@ -9238,7 +9555,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                              entry1->pass_sampler_bindings[int(i)]);
           }
           if (ed_ok) {
-            GPU_compute_dispatch(entry1->shader, groups_x, groups_y, 1);
+            dispatch_rows(entry1->shader, groups_x, groups_y, G.background ? groups_y : 2u);
           }
           GPU_shader_unbind();
           GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
@@ -9260,7 +9577,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                                    entry2->image_bindings[int(k)]);
           }
           if (ed_ok) {
-            GPU_compute_dispatch(entry2->shader, groups_x, groups_y, 1);
+            dispatch_rows(entry2->shader, groups_x, groups_y, G.background ? groups_y : 2u);
           }
           GPU_shader_unbind();
           GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
@@ -9733,7 +10050,15 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         if (pass_ok) {
           const uint groups_x = (uint(max_stored_w) + 7) / 8;
           const uint groups_y = (uint(max_stored_h) + 7) / 8;
-          GPU_compute_dispatch(entry->shader, groups_x, groups_y, 1);
+          /* Bound queue occupancy for expensive scatter passes on the display GPU. */
+          uint batch = groups_y;
+          for (const auto &cn : builder.nodes) {
+            if (cn.node && cn.node->type_legacy == TEX_NODE_SCATTER && !G.background) {
+              batch = 3;
+              break;
+            }
+          }
+          dispatch_rows(entry->shader, groups_x, groups_y, batch);
         }
         GPU_shader_unbind();
         GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |

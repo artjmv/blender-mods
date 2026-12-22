@@ -25,8 +25,8 @@ namespace texture_bevel_node {
 static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_FLOAT, N_("Mask"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
     {SOCK_FLOAT, N_("Threshold"), 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
-    {SOCK_FLOAT, N_("Curve Start"), 0.25f, 0, 0, 0, 0, 1, PROP_NONE},
-    {SOCK_FLOAT, N_("Curve End"), 0.75f, 0, 0, 0, 0, 1, PROP_NONE},
+    {SOCK_FLOAT, N_("Curve Start"), 0.0f, 0, 0, 0, 0, 1, PROP_NONE},
+    {SOCK_FLOAT, N_("Curve End"), 0.27f, 0, 0, 0, 0, 1, PROP_NONE},
     {-1, ""},
 };
 
@@ -41,7 +41,7 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
 
   const bool tileable = (node->custom2 & TEX_TILE_ON) != 0;
   const float threshold = tex_input_value(in[1], p, thread);
-  const bool curve = node->custom2 & TEX_BEVEL_CURVE;
+  const bool curve = node->custom3 != 0 && (node->custom2 & TEX_BEVEL_CURVE);
   const float a = curve ? std::clamp(tex_input_value(in[2], p, thread), 0.f, 1.f) : 0;
   const float b = curve ? std::clamp(tex_input_value(in[3], p, thread), 0.f, 1.f) : 0;
   const int width = texture_blur::grid_extent(p->resolution_x);
@@ -63,7 +63,99 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
     return rgba[0] > threshold;
   };
 
+  /* A materialization owns a fixed frame and grid. A linked threshold can vary per
+   * destination pixel, so retain the point sampler in that case and for arbitrary Z. */
+  TexBevelField *field = nullptr;
+  if (p->eval_cache && !in[1]->data && p->co[2] == 0 && !p->mtex && node->custom3 != 0 &&
+      std::isfinite(threshold))
+  {
+    std::lock_guard lock(p->eval_cache->mutex);
+    auto &fields = p->eval_cache->bevel_fields;
+    for (const auto &candidate : fields) {
+      if (candidate->node == node && candidate->width == width && candidate->height == height &&
+          candidate->threshold == threshold)
+      {
+        field = candidate.get();
+        break;
+      }
+    }
+    if (!field) {
+      fields.push_back(std::make_unique<TexBevelField>());
+      field = fields.back().get();
+      field->node = node;
+      field->width = width;
+      field->height = height;
+      field->threshold = threshold;
+      field->ready = std::make_unique<std::once_flag[]>(height);
+      field->offsets.resize(size_t(width) * height);
+    }
+  }
+
+  auto row_at = [&](int y) {
+    int *row = field->offsets.data() + size_t(y) * width;
+    std::call_once(field->ready[y], [&]() {
+      /* Rotate a wrapped row to a transition, so even a run crossing the seam
+       * has two ordinary endpoints. A uniform row has no horizontal seed. */
+      int start = 0;
+      for (int x = 0; x < width; x++) {
+        row[x] = sample_at(x, y) ? 1 : -1;
+        if (x > 0 && tileable && row[x] != row[x - 1]) {
+          start = x;
+        }
+      }
+      for (int i = 0; i < width;) {
+        int end = i + 1;
+        const int sign = row[(start + i) % width];
+        while (end < width && row[(start + end) % width] == sign) {
+          end++;
+        }
+        for (int k = i; k < end; k++) {
+          const bool wrap = tileable && end - i < width;
+          const int left = i > 0 || wrap ? k - i + 1 : width;
+          const int right = end < width || wrap ? end - k : width;
+          row[(start + k) % width] = sign * std::min(left, right);
+        }
+        i = end;
+      }
+    });
+    return row;
+  };
+
+  auto cached_height = [&](int x, int y) {
+    const int offset = row_at(y)[x];
+    const bool fg = offset > 0;
+    const Direction direction = resolved_direction(node->custom2, node->custom3);
+    if (direction != Direction::Both && fg == (direction == Direction::Outside)) {
+      return float(fg);
+    }
+    const float radius = std::abs(node->custom3);
+    const float dx = float(std::abs(offset)) / width;
+    float best = std::min(radius * radius, dx * dx);
+    for (int j = 1; j < height; j++) {
+      const float v = float(j) / height;
+      if (v * v >= best) {
+        break;
+      }
+      for (int sy : {-1, 1}) {
+        const int yy = texture_blur::grid_resolve(y + sy * j, height, tileable);
+        const int other = row_at(yy)[x];
+        const float u = (other > 0) == fg ? float(std::abs(other)) / width : 0.0f;
+        const float d = (node->custom2 & TEX_BEVEL_ANGULAR) ? std::max(u * u, v * v) :
+                                                              u * u + v * v;
+        best = std::min(best, d);
+      }
+    }
+    const float t = std::min(1.0f, std::sqrt(best) / radius);
+    const float value = profile_at(direction == Direction::Outside ? 1 - t : t,
+                                   node->custom2, node->custom1, a, b);
+    return direction == Direction::Both ? 0.5f + (fg ? 0.5f : -0.5f) * value : value;
+  };
+
   auto ramp = [&](int x, int y) {
+    if (field) {
+      return cached_height(texture_blur::grid_resolve(x, width, tileable),
+                           texture_blur::grid_resolve(y, height, tileable));
+    }
     return height_at(texture_blur::grid_resolve(x, width, tileable),
                      texture_blur::grid_resolve(y, height, tileable),
                      width,
@@ -104,9 +196,9 @@ static void exec(void *data,
 
 static void init(bNodeTree * /*ntree*/, bNode *node)
 {
-  node->custom1 = TEX_BEVEL_PROFILE_SMOOTH;
-  node->custom2 = TEX_TILE_ON;
-  node->custom3 = -0.01f;
+  node->custom1 = TEX_BEVEL_PROFILE_LINEAR;
+  node->custom2 = TEX_TILE_ON | TEX_BEVEL_NON_UNIFORM | TEX_BEVEL_CURVE;
+  node->custom3 = 0.2f;
   node->custom4 = 0;
 }
 

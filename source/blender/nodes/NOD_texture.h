@@ -18,10 +18,13 @@
 #include "BKE_node.hh"
 
 #include "DNA_texture_types.h"
+#include "DNA_space_enums.h"
 
 struct Main;
 struct Image;
 struct ImageUser;
+struct ColorManagedViewSettings;
+struct ColorManagedDisplaySettings;
 
 namespace blender {
 
@@ -70,6 +73,8 @@ void ntreeTexPreviewSize(const Tex *tex, int &width, int &height);
  * Monotonic-ish state token for a texture node tree and its referenced nested node trees.
  * Used by preview caches to invalidate only when the evaluated graph changes.
  */
+/** Hash dependencies of one output. Use the whole tree for an unknown target. */
+uint64_t ntreeTexBranchState(const bNodeTree *tree, int identifier, bool preview);
 uint64_t ntreeTexTreeState(const bNodeTree *ntree);
 /**
  * Like #ntreeTexTreeState, but excludes preview refresh counters so consumers that update an
@@ -272,6 +277,66 @@ bool tex_output_contract_get(const bNodeTree *ntree,
 
 /** Stable digest of the contract fields (used as part of published cache identities). */
 uint64_t tex_output_contract_digest(const TexOutputContract &contract);
+
+/* -------------------------------------------------------------------- */
+/** \name Viewer display policy
+ * One central place that decides how a texture value is converted to display values for the
+ * Texture Viewer (Image Editor) and the inline Texture Viewer node thumbnails (Texture Node
+ * Editor). The decision is made from the semantics of the value, never from the scene color
+ * management, and it is applied only at draw time: stored pixels and published values are never
+ * modified.
+ * \{ */
+
+/** Semantic of a texture value. Determines the default display transform. */
+enum TexOutputSemantic : int {
+  /** Scalar or channel-packed data map (height, mask, roughness, AO, ...): show stored values. */
+  TEX_OUTPUT_SEMANTIC_DATA = 0,
+  /** Color (albedo, tint, procedural color pattern): show with display encoding, no tone map. */
+  TEX_OUTPUT_SEMANTIC_COLOR = 1,
+  /** Normal vector, shown in its stored encoding (raw, like a Non-Color normal map). */
+  TEX_OUTPUT_SEMANTIC_NORMAL = 2,
+  /** Coordinate/vector value, shown as stored values (raw). */
+  TEX_OUTPUT_SEMANTIC_VECTOR = 3,
+};
+
+/** Display transform applied when drawing a texture value in the Texture Viewer. */
+enum TexViewerTransform : int {
+  /** Stored values shown as-is: no display encoding, no tone mapping, no exposure/gamma. */
+  TEX_VIEWER_TRANSFORM_RAW = 0,
+  /** Display encoding without tone mapping (sRGB "Standard"): color, unaffected by the scene. */
+  TEX_VIEWER_TRANSFORM_SRGB = 1,
+  /** The scene color management (view transform, look, exposure, gamma). */
+  TEX_VIEWER_TRANSFORM_SCENE = 2,
+};
+
+/** Semantic of the value published by an output \a socket of a texture node tree. */
+TexOutputSemantic tex_socket_semantic_get(const bNodeTree *ntree, const bNodeSocket *socket);
+
+/** Semantic of the value displayed by \a output (Viewer, Output or Image Output node). */
+TexOutputSemantic tex_output_semantic_get(const bNodeTree *ntree, const bNode *output);
+
+/** Semantic of a legacy (non-node) texture data-block. */
+TexOutputSemantic tex_texture_semantic_get(const Tex *texture);
+
+/** Resolve the display transform from the editor preference and the value semantics. */
+TexViewerTransform tex_viewer_transform_resolve(eTexViewerDisplay display,
+                                                TexOutputSemantic semantic);
+
+/** Stable identifier of a display transform (RNA enum identifier). */
+const char *tex_viewer_transform_name(TexViewerTransform transform);
+
+/**
+ * Build the color management settings used to draw a texture value with \a transform, from the
+ * scene settings (display device and emulation are kept). Shared by the Texture Viewer and the
+ * inline Texture Viewer node thumbnails.
+ */
+void tex_viewer_color_management_get(TexViewerTransform transform,
+                                     const ColorManagedViewSettings *scene_view,
+                                     const ColorManagedDisplaySettings *scene_display,
+                                     ColorManagedViewSettings *r_view,
+                                     ColorManagedDisplaySettings *r_display);
+
+/** \} */
 
 /**
  * One socket published by a texture resource to consumer nodes (Shader Editor and Geometry

@@ -12,12 +12,14 @@
 #include "BKE_idprop.hh"
 #include "MEM_guardedalloc.h"
 
+#include "DNA_color_types.h"
 #include "DNA_light_types.h"
 #include "DNA_linestyle_types.h"
 #include "DNA_material_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_node_types.h"
 #include "DNA_screen_types.h"
+#include "DNA_scene_types.h"
 #include "DNA_space_types.h"
 #include "DNA_text_types.h"
 #include "DNA_world_types.h"
@@ -99,6 +101,7 @@
 #include "NOD_node_declaration.hh"
 #include "NOD_node_extra_info.hh"
 #include "NOD_sync_sockets.hh"
+#include "NOD_texture.h"
 #include "NOD_trace_values.hh"
 
 #include "GEO_fillet_curves.hh"
@@ -1708,7 +1711,8 @@ static void node_draw_preview(const Scene *scene, const ImBuf *preview, const rc
 
 void node_draw_texture_viewer_preview(const bContext &C,
                                       const ImBuf *preview,
-                                      const rcti &rect)
+                                      const rcti &rect,
+                                      const TexViewerTransform transform)
 {
   rctf full_rect = {
       float(rect.xmin),
@@ -1746,13 +1750,19 @@ void node_draw_texture_viewer_preview(const bContext &C,
   if (scene == nullptr) {
     return;
   }
+  /* The Texture Viewer displays the evaluated value with its own display transform, independent
+   * from the scene color management (see #tex_viewer_transform_resolve). */
+  ColorManagedViewSettings view_settings;
+  ColorManagedDisplaySettings display_settings;
+  tex_viewer_color_management_get(
+      transform, &scene->view_settings, &scene->display_settings, &view_settings, &display_settings);
   GPU_blend(GPU_BLEND_ALPHA);
   ED_draw_imbuf(preview,
                 draw_rect.xmin,
                 draw_rect.ymin,
                 false,
-                &scene->view_settings,
-                &scene->display_settings,
+                &view_settings,
+                &display_settings,
                 scale,
                 scale);
   GPU_blend(GPU_BLEND_NONE);

@@ -41,6 +41,7 @@
 
 #include "PRF_profile.hh"
 
+#include "NOD_texture_publish.hh"
 #include "WM_api.hh"
 #include "WM_keymap.hh"
 #include "WM_message.hh"
@@ -650,6 +651,24 @@ void WM_main(bContext *C)
 
     /* Execute cached changes draw. */
     wm_draw_update(C);
+
+    /* Collect requests made by depsgraph workers and shader compilation on the main thread. */
+    static int publisher;
+    wmWindowManager *wm = CTX_wm_manager(C);
+    if (wm && !wm->windows.is_empty() &&
+        !WM_jobs_has_running(wm, &publisher, WM_JOB_TYPE_TEXTURE_NODE_PREVIEW))
+    {
+      if (void *data = tex_output_job_take()) {
+        wmJob *job = WM_jobs_get(wm, wm->windows.first(), &publisher, "Updating texture outputs",
+                                 WM_JOB_BACKGROUND, WM_JOB_TYPE_TEXTURE_NODE_PREVIEW);
+        WM_jobs_customdata_set(job, data, tex_output_job_free);
+        WM_jobs_timer(job, 0.05, 0, NC_TEXTURE | ND_NODES);
+        WM_jobs_callbacks_ex(job,
+                             [](void *data, wmJobWorkerStatus *) { tex_output_job_run(data); },
+                             nullptr, nullptr, nullptr, tex_output_job_publish, nullptr);
+        WM_jobs_start(wm, job);
+      }
+    }
 
     PRF_frame_mark;
   }

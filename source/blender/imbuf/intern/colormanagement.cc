@@ -2935,6 +2935,24 @@ const char *IMB_colormanagement_view_get_raw_or_default_name(const char *display
   return view->name().c_str();
 }
 
+const char *IMB_colormanagement_view_get_untonemapped_name(const char *display_name)
+{
+  const ocio::Display *display = g_config()->get_display_by_name(display_name);
+  if (!display) {
+    return "";
+  }
+
+  const ocio::View *view = display->get_untonemapped_view();
+  if (!view) {
+    view = display->get_default_view();
+  }
+  if (!view) {
+    return "";
+  }
+
+  return view->name().c_str();
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */

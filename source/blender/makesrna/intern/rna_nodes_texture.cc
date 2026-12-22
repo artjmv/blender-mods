@@ -630,7 +630,7 @@ static void def_tex_bevel(BlenderRNA * /*brna*/, StructRNA *srna)
   PropertyRNA *prop = RNA_def_property(srna, "profile", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, profile_items);
   RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_default(prop, TEX_BEVEL_PROFILE_SMOOTH);
+  RNA_def_property_enum_default(prop, TEX_BEVEL_PROFILE_LINEAR);
   RNA_def_property_ui_text(prop, "Profile", "Shape of the bevel ramp");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
@@ -642,10 +642,10 @@ static void def_tex_bevel(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
   /* Bits 4-5 of custom2, see texture_bevel::Direction. */
   static const EnumPropertyItem directions[] = {
-      {0, "SIGNED", 0, "Signed", "Use negative distance inside and positive distance outside"},
-      {16, "INSIDE", 0, "Inside", "Bevel inside the mask using the absolute distance"},
-      {32, "OUTSIDE", 0, "Outside", "Bevel outside the mask using the absolute distance"},
-      {48, "BOTH", 0, "Both", "Center the ramp on the edge with the full radius on each side"},
+      {0, "SIGNED", 0, "Signed", "Negative distance bevels inward and positive distance outward"},
+      {16, "INSIDE", 0, "Inside", "Bevel inward from the mask edge"},
+      {32, "OUTSIDE", 0, "Outside", "Bevel outward from the mask edge"},
+      {48, "BOTH", 0, "Both", "Center the ramp on the mask edge"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   prop = RNA_def_property(srna, "direction", PROP_ENUM, PROP_NONE);
@@ -657,10 +657,10 @@ static void def_tex_bevel(BlenderRNA * /*brna*/, StructRNA *srna)
 
   prop = RNA_def_property(srna, "distance", PROP_FLOAT, PROP_NONE);
   RNA_def_property_float_sdna(prop, nullptr, "custom3");
-  RNA_def_property_float_default(prop, -0.01f);
+  RNA_def_property_float_default(prop, 0.2f);
   RNA_def_property_range(prop, -1.0f, 1.0f);
-  RNA_def_property_ui_range(prop, -1.0f, 1.0f, 0.1f, 4);
-  RNA_def_property_ui_text(prop, "Distance", "UV radius per side, only Signed uses the sign, zero keeps the mask");
+  RNA_def_property_ui_range(prop, -0.5f, 0.5f, 0.01f, 4);
+  RNA_def_property_ui_text(prop, "Distance", "Width in UV units, only Signed uses the sign, zero keeps the mask");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   prop = RNA_def_property(srna, "smoothing", PROP_FLOAT, PROP_NONE);
@@ -683,11 +683,13 @@ static void def_tex_bevel(BlenderRNA * /*brna*/, StructRNA *srna)
 
   prop = RNA_def_property(srna, "use_non_uniform_blur", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "custom2", 4);
+  RNA_def_property_boolean_default(prop, true);
   RNA_def_property_ui_text(prop, "Use Non-Uniform Blur", "Concentrate smoothing on the bevel slope");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 
   prop = RNA_def_property(srna, "use_custom_curve", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "custom2", 8);
+  RNA_def_property_boolean_default(prop, true);
   RNA_def_property_ui_text(prop, "Use Custom Curve", "Shape the ramp with two cubic Bezier control heights");
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 

@@ -41,7 +41,17 @@ struct TexAutoLevelsEntry {
   float max_rgb[3] = {0.0f, 0.0f, 0.0f};
 };
 
+struct TexBevelField {
+  const bNode *node = nullptr;
+  int width = 0, height = 0;
+  float threshold = 0;
+  std::unique_ptr<std::once_flag[]> ready;
+  /* Signed horizontal offsets in pixels. Sign denotes foreground. */
+  std::vector<int> offsets;
+};
+
 struct TexEvalCache {
+  std::vector<std::unique_ptr<TexBevelField>> bevel_fields;
   std::mutex mutex;
   std::vector<TexAutoLevelsEntry> auto_levels;
 };

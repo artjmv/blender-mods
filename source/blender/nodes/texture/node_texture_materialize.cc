@@ -46,6 +46,9 @@
 #include "IMB_interp.hh"
 
 #include "NOD_texture.h"
+#include "NOD_texture_publish.hh"
+#include "BKE_global.hh"
+#include "DEG_depsgraph.hh"
 
 #include "node_exec.hh"
 #include "node_texture_gpu.hh"
@@ -82,13 +85,29 @@ struct MaterializeEntry {
   /* Diagnostics of the evaluation that produced the cached payload. */
   TexEvalStats eval_stats;
   uint64_t payload_bytes = 0;
+  TexOutputContract sampling;
+  bool dirty = false;
+};
+
+struct OutputRequest {
+  const Tex *texture;
+  int identifier;
+  uint64_t state;
+  int frame;
+  uint64_t serial;
 };
 
 struct MaterializeCache {
+  uint64_t serial = 0;
+  std::vector<OutputRequest> requests;
   std::recursive_mutex mutex;
   std::vector<MaterializeEntry *> entries;
   TexMaterializeCacheStats stats;
 };
+
+/* A localized preview owns its generated image until the pixels have been copied.
+ * Never hold the shared material mutex across an isolated worker evaluation. */
+static thread_local MaterializeCache *preview_cache = nullptr;
 
 static MaterializeCache &materialize_cache()
 {
@@ -209,7 +228,7 @@ static bool materialize_tree_depends_on_recursive(
 
 static void entry_discard_payload(MaterializeCache &cache, MaterializeEntry *entry)
 {
-  if (entry == nullptr || entry->image == nullptr || entry->payload_bytes == 0) {
+  if (entry == nullptr || entry->image == nullptr) {
     return;
   }
   BKE_image_free_gpu_texture_caches(entry->image);
@@ -465,7 +484,7 @@ bool tex_material_materialize_output(const Tex &texture,
   const bNodeTree *state_ntree = (cache_texture != nullptr && cache_texture->nodetree != nullptr) ?
                                      cache_texture->nodetree :
                                      texture.nodetree;
-  const uint64_t state = ntreeTexGraphState(state_ntree) ^
+  const uint64_t state = ntreeTexBranchState(state_ntree, target_node->identifier, false) ^
                         tex_output_contract_digest(contract) ^
                         materialize_image_dependency_state(*state_ntree);
   const int output_identifier = target_node->identifier;
@@ -474,7 +493,7 @@ bool tex_material_materialize_output(const Tex &texture,
    * effective backend reported to telemetry always matches what was asked for. */
   const int backend_setting = int(tex_eval_backend_setting(texture));
 
-  MaterializeCache &cache = materialize_cache();
+  MaterializeCache &cache = preview_cache ? *preview_cache : materialize_cache();
   std::lock_guard<std::recursive_mutex> lock(cache.mutex);
 
   /* One cache entry per (texture, output node). Changing frame, resolution or any other
@@ -494,7 +513,54 @@ bool tex_material_materialize_output(const Tex &texture,
                      entry->backend_setting == backend_setting && entry->width == width &&
                      entry->height == height && entry->cfra == cfra &&
                      entry->z_offset == z_offset;
+  if (!reuse && !preview_cache && !G.background && !G.is_rendering &&
+      target_node->type_legacy == TEX_NODE_OUTPUT && !(cache_texture->id.tag & ID_TAG_LOCALIZED) &&
+      width == contract.width && height == contract.height && z_offset == contract.z_offset)
+  {
+    const bool pending = std::any_of(cache.requests.begin(), cache.requests.end(),
+                                     [&](const OutputRequest &request) {
+      return request.texture == cache_texture && request.identifier == output_identifier &&
+             request.state == state && request.frame == cfra;
+    });
+    if (!pending) {
+      std::erase_if(cache.requests, [&](const OutputRequest &r) {
+        return r.texture == cache_texture && r.identifier == output_identifier;
+      });
+      cache.requests.push_back({cache_texture, output_identifier, state, cfra, ++cache.serial});
+    }
+    /* Keep a stable image binding during shader compilation. Until the first publication
+     * all consumers see zero. Subsequent edits keep the last complete image. */
+    if (!entry) {
+      ImBuf *empty = materialize_alloc_imbuf(contract, 1, 1);
+      if (!empty) {
+        return false;
+      }
+      entry = MEM_new<MaterializeEntry>("Pending texture output");
+      entry->texture = cache_texture;
+      entry->output_identifier = output_identifier;
+      entry->image = static_cast<Image *>(BKE_id_new_nomain(ID_IM, "TextureMaterialEval"));
+      entry->image->type = IMA_TYPE_IMAGE;
+      entry->image->source = IMA_SRC_GENERATED;
+      entry->image->alpha_mode = IMA_ALPHA_CHANNEL_PACKED;
+      entry->image_user = MEM_new<ImageUser>("TexMaterialImageUser");
+      *entry->image_user = {};
+      entry->image_user->frames = 1;
+      entry->image_user->framenr = cfra;
+      entry->width = entry->height = 1;
+      BKE_image_replace_imbuf(entry->image, empty);
+      IMB_freeImBuf(empty);
+      cache.entries.push_back(entry);
+      cache.stats.live_entries++;
+    }
+    r_result.image = entry->image;
+    r_result.image_user = entry->image_user;
+    r_result.width = entry->width;
+    r_result.height = entry->height;
+    r_result.backend_used = entry->backend_used;
+    return true;
+  }
   if (reuse) {
+    entry->dirty = false;
     cache.stats.reuses++;
   }
   else if (entry != nullptr) {
@@ -541,7 +607,8 @@ bool tex_material_materialize_output(const Tex &texture,
       TexEvalTarget spec;
       spec.node = target_node;
       spec.color_input_index = 0;
-      spec.alpha_input_index = alpha_socket != nullptr ? 1 : -1;
+      const bool constant_alpha = alpha_socket && !tex_socket_is_connected(alpha_socket);
+      spec.alpha_input_index = alpha_socket && !constant_alpha ? 1 : -1;
       TexEvalOptions opts;
       opts.width = width;
       opts.height = height;
@@ -559,6 +626,15 @@ bool tex_material_materialize_output(const Tex &texture,
                            gpu_error,
                            sizeof(gpu_error)))
       {
+        if (constant_alpha) {
+          const float alpha = std::clamp(
+              static_cast<const bNodeSocketValueFloat *>(alpha_socket->default_value)->value,
+              0.0f,
+              1.0f);
+          for (size_t i = 0; i < size_t(width) * height; i++) {
+            rect[4 * i + 3] = alpha;
+          }
+        }
         evaluated = true;
       }
       /* The fused target supports pointwise graphs only. Keep filter chains on the GPU
@@ -701,6 +777,9 @@ bool tex_material_materialize_output(const Tex &texture,
     /* #BKE_image_replace_imbuf stores the buffer in the image cache; drop our reference. */
     IMB_freeImBuf(ibuf);
     entry->image_user->framenr = cfra;
+    entry->sampling = contract;
+    entry->sampling.node = nullptr;
+    entry->dirty = false;
     entry->tree_state = state;
     entry->backend_setting = backend_setting;
     entry->width = width;
@@ -750,8 +829,26 @@ bool tex_texture_result_copy(const Tex &texture,
                              int height,
                              float *rgba)
 {
+  struct PreviewScope {
+    MaterializeCache local;
+    MaterializeCache *previous = preview_cache;
+    ~PreviewScope()
+    {
+      preview_cache = previous;
+      for (MaterializeEntry *entry : local.entries) {
+        entry_free(local, entry);
+      }
+    }
+  } scope;
+  if (texture.id.tag & ID_TAG_LOCALIZED) {
+    preview_cache = &scope.local;
+  }
   TexTextureResult result;
-  if (!tex_texture_result_get(texture, &output, cfra, 0, 0, 0.0f, result)) {
+  /* The viewer's caller knows the selected reference output and preview dimensions. */
+  const bool viewer = output.type_legacy == TEX_NODE_VIEWER;
+  if (!tex_texture_result_get(
+          texture, &output, cfra, viewer ? width : 0, viewer ? height : 0, 0.0f, result))
+  {
     return false;
   }
   void *lock = nullptr;
@@ -819,6 +916,7 @@ void tex_material_cache_release_texture(const Tex *texture)
 {
   MaterializeCache &cache = materialize_cache();
   std::lock_guard<std::recursive_mutex> lock(cache.mutex);
+  std::erase_if(cache.requests, [texture](const OutputRequest &r) { return r.texture == texture; });
   for (size_t i = 0; i < cache.entries.size();) {
     if (cache.entries[i]->texture == texture) {
       MaterializeEntry *entry = cache.entries[i];
@@ -839,6 +937,7 @@ void tex_material_cache_clear()
     entry_free(cache, entry);
   }
   cache.entries.clear();
+  cache.requests.clear();
 }
 
 static bool materialize_entry_state_current(const MaterializeEntry &entry, uint64_t &r_state)
@@ -863,7 +962,7 @@ static bool materialize_entry_state_current(const MaterializeEntry &entry, uint6
   if (!tex_output_contract_get(&tree, output_node, contract, nullptr, 0)) {
     return false;
   }
-  r_state = ntreeTexGraphState(&tree) ^ tex_output_contract_digest(contract) ^
+  r_state = ntreeTexBranchState(&tree, entry.output_identifier, false) ^ tex_output_contract_digest(contract) ^
             materialize_image_dependency_state(tree);
   return true;
 }
@@ -897,10 +996,197 @@ void tex_material_cache_invalidate_tree(const bNodeTree *ntree)
       continue;
     }
     if (entry->payload_bytes > 0 && current_state != entry->tree_state) {
-      entry_discard_payload(cache, entry);
+      entry->dirty = true;
     }
     i++;
   }
+}
+
+struct OutputJob {
+  OutputRequest request;
+  Vector<Tex *> copies;
+  MaterializeCache local;
+};
+
+void *tex_output_job_take()
+{
+  MaterializeCache &cache = materialize_cache();
+  std::unique_lock lock(cache.mutex, std::try_to_lock);
+  if (!lock || cache.requests.empty() || G.is_rendering) {
+    return nullptr;
+  }
+  OutputJob *job = MEM_new<OutputJob>(__func__);
+  job->request = cache.requests.front();
+  if (!ntreeTexPreviewSnapshot(job->request.texture, job->copies)) {
+    cache.requests.erase(cache.requests.begin());
+    MEM_delete(job);
+    return nullptr;
+  }
+  lock.unlock();
+  tex_gpu_ensure_context();
+  return job;
+}
+
+void tex_output_job_run(void *data)
+{
+  OutputJob &job = *static_cast<OutputJob *>(data);
+  Tex &snapshot = *job.copies.first();
+  for (const bNode &node : snapshot.nodetree->nodes) {
+    if (node.identifier == job.request.identifier) {
+      TexTextureResult result;
+      preview_cache = &job.local;
+      tex_texture_result_get(snapshot, &node, job.request.frame, 0, 0, 0, result);
+      preview_cache = nullptr;
+      break;
+    }
+  }
+}
+
+void tex_output_job_publish(void *data)
+{
+  OutputJob &job = *static_cast<OutputJob *>(data);
+  const OutputRequest &r = job.request;
+  MaterializeCache &cache = materialize_cache();
+  std::lock_guard lock(cache.mutex);
+  if (cache.requests.empty() || cache.requests.front().serial != r.serial ||
+      job.local.entries.empty()) {
+    return;
+  }
+  MaterializeEntry *src = job.local.entries.back();
+  src->texture = r.texture;
+  uint64_t current;
+  if (!materialize_entry_state_current(*src, current) || current != r.state ||
+      src->backend_setting != int(tex_eval_backend_setting(*r.texture))) {
+    cache.requests.erase(cache.requests.begin());
+    DEG_id_tag_update(const_cast<ID *>(&r.texture->id), 0);
+    return;
+  }
+  src->tree_state = current;
+  MaterializeEntry *dst = nullptr;
+  for (MaterializeEntry *candidate : cache.entries) {
+    if (candidate->texture == r.texture && candidate->output_identifier == r.identifier) {
+      dst = candidate;
+      break;
+    }
+  }
+  if (dst) {
+    void *lock_handle = nullptr;
+    ImBuf *buf = BKE_image_acquire_ibuf(src->image, src->image_user, &lock_handle);
+    if (!buf) {
+      return;
+    }
+    entry_discard_payload(cache, dst);
+    BKE_image_replace_imbuf(dst->image, buf);
+    BKE_image_release_ibuf(src->image, buf, lock_handle);
+    Image *image = dst->image;
+    ImageUser *user = dst->image_user;
+    *dst = *src;
+    dst->image = image;
+    dst->image_user = user;
+    *user = *src->image_user;
+  }
+  else {
+    cache.entries.push_back(src);
+    job.local.entries.pop_back();
+    cache.stats.live_entries++;
+  }
+  cache.stats.live_bytes += src->payload_bytes;
+  cache.stats.generations++;
+  tex_gpu_store_stats(const_cast<Tex *>(r.texture), src->eval_stats, src->backend_used);
+  cache.requests.erase(cache.requests.begin());
+  DEG_id_tag_update(const_cast<ID *>(&r.texture->id), 0);
+}
+
+void tex_output_job_free(void *data)
+{
+  OutputJob *job = static_cast<OutputJob *>(data);
+  MaterializeCache &cache = materialize_cache();
+  {
+    std::lock_guard lock(cache.mutex);
+    std::erase_if(cache.requests, [&](const OutputRequest &r) {
+      return r.serial == job->request.serial;
+    });
+  }
+  for (MaterializeEntry *entry : job->local.entries) {
+    entry_free(job->local, entry);
+  }
+  ntreeTexPreviewSnapshotFree(job->copies);
+  MEM_delete(job);
+}
+
+bool tex_output_sample(const Tex &texture, const bNode &output, const float co[3], float rgba[4])
+{
+  const Tex *owner = materialize_original_texture(texture);
+  MaterializeCache &cache = preview_cache ? *preview_cache : materialize_cache();
+  std::unique_lock lock(cache.mutex);
+  auto lookup = [&]() -> MaterializeEntry * {
+    for (MaterializeEntry *entry : cache.entries) {
+      if (entry->texture == owner && entry->output_identifier == output.identifier) {
+        return entry;
+      }
+    }
+    return nullptr;
+  };
+  MaterializeEntry *entry = lookup();
+  if (!entry || entry->dirty || !entry->payload_bytes) {
+    bool pending = false;
+    if (!G.background && !G.is_rendering) {
+      for (const OutputRequest &r : cache.requests) {
+        pending |= r.texture == owner && r.identifier == output.identifier;
+      }
+    }
+    if (!pending) {
+      TexTextureResult result;
+      tex_texture_result_get(texture, &output, 1, 0, 0, 0, result);
+      entry = lookup();
+    }
+    if (!entry || !entry->payload_bytes) {
+      return false;
+    }
+  }
+  const TexOutputContract &c = entry->sampling;
+  float u = (co[0] - c.x_min) / (c.x_max - c.x_min);
+  float v = (co[1] - c.y_min) / (c.y_max - c.y_min);
+  auto address = [](float &x, int edge) {
+    if (edge == TEX_OUTPUT_EDGE_REPEAT) {
+      x -= floorf(x);
+    }
+    if (edge == TEX_OUTPUT_EDGE_CLIP && (x < 0 || x > 1)) {
+      return false;
+    }
+    x = std::clamp(x, 0.0f, 1.0f);
+    return true;
+  };
+  if (!address(u, c.edge_x) || !address(v, c.edge_y)) {
+    return false;
+  }
+  void *handle = nullptr;
+  ImBuf *buf = BKE_image_acquire_ibuf(entry->image, entry->image_user, &handle);
+  if (!buf) {
+    return false;
+  }
+  u = std::clamp(u * buf->x - 0.5f, 0.0f, float(buf->x - 1));
+  v = std::clamp(v * buf->y - 0.5f, 0.0f, float(buf->y - 1));
+  if (c.interpolation == TEX_OUTPUT_INTERP_NEAREST) {
+    u = roundf(u);
+    v = roundf(v);
+  }
+  const bool cubic = c.interpolation == TEX_OUTPUT_INTERP_BICUBIC;
+  float4 pixel;
+  if (buf->float_data()) {
+    pixel = cubic ? imbuf::interpolate_cubic_bspline_fl(buf, u, v) :
+                    imbuf::interpolate_bilinear_fl(buf, u, v);
+  }
+  else {
+    pixel = float4(cubic ? imbuf::interpolate_cubic_bspline_byte(buf, u, v) :
+                           imbuf::interpolate_bilinear_byte(buf, u, v)) / 255.0f;
+    if (c.encode_srgb) {
+      srgb_to_linearrgb_v3_v3(pixel, pixel);
+    }
+  }
+  std::copy_n(&pixel.x, 4, rgba);
+  BKE_image_release_ibuf(entry->image, buf, handle);
+  return true;
 }
 
 void tex_material_cache_stats_get(TexMaterializeCacheStats *r_stats)

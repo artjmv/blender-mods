@@ -713,6 +713,10 @@ struct SpaceImage {
 
   MaskSpaceInfo mask_info;
   SpaceImageOverlay overlay;
+
+  /** Display transform of the Texture Viewer image, independent from the scene. */
+  eTexViewerDisplay tex_viewer_display = TEX_VIEWER_DISPLAY_AUTO;
+  char _pad_tex_viewer[7] = {};
 };
 
 /** \} */
@@ -916,6 +920,10 @@ struct SpaceNode {
   char _pad2[7] = {};
 
   SpaceNodeOverlay overlay;
+
+  /** Display transform of the inline Texture Viewer node thumbnails, independent from the scene. */
+  eTexViewerDisplay tex_viewer_display = TEX_VIEWER_DISPLAY_AUTO;
+  char _pad_tex_viewer[7] = {};
 
   ed::space_node::SpaceNode_Runtime *runtime = nullptr;
 };
