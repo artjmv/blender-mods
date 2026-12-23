@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "BLI_assert.hh"
-#include "BLI_string_ref.hh"
-#include "BLI_vector_set.hh"
 
 #include "DNA_node_types.h"
 
@@ -37,7 +35,7 @@ NodeOperation::NodeOperation(Context &context, const bNode &node) : Operation(co
       continue;
     }
 
-    populate_result(output->identifier, get_node_socket_result_type(output));
+    populate_result(output->identifier_ustr(), get_node_socket_result_type(output));
   }
 
   for (const bNodeSocket *input : this->node().input_sockets()) {
@@ -46,7 +44,7 @@ NodeOperation::NodeOperation(Context &context, const bNode &node) : Operation(co
     }
 
     const InputDescriptor input_descriptor = input_descriptor_from_input_socket(input);
-    declare_input_descriptor(input->identifier, input_descriptor);
+    declare_input_descriptor(input->identifier_ustr(), input_descriptor);
   }
 }
 
@@ -103,18 +101,6 @@ void NodeOperation::evaluate()
   }
 }
 
-void NodeOperation::compute_results_reference_counts(const Schedule &schedule)
-{
-  for (const bNodeSocket *output : this->node().output_sockets()) {
-    if (!is_socket_available(output)) {
-      continue;
-    }
-
-    const int reference_count = compute_output_reference_count(*output, schedule);
-    this->get_result(output->identifier).set_reference_count(reference_count);
-  }
-}
-
 void NodeOperation::set_compute_context(const ComputeContext &compute_context)
 {
   compute_context_ = &compute_context;
@@ -123,6 +109,11 @@ void NodeOperation::set_compute_context(const ComputeContext &compute_context)
 const ComputeContext &NodeOperation::get_compute_context() const
 {
   return *compute_context_;
+}
+
+const bNode &NodeOperation::node() const
+{
+  return node_;
 }
 
 void NodeOperation::add_warning(nodes::NodeWarningType type, std::string message)
@@ -155,12 +146,13 @@ void NodeOperation::log_data()
       continue;
     }
 
-    const InputDescriptor &input_descriptor = this->get_input_descriptor(input_socket->identifier);
+    const InputDescriptor &input_descriptor = this->get_input_descriptor(
+        input_socket->identifier_ustr());
     if (!input_socket->is_logically_linked() && !input_descriptor.implicit_input.has_value()) {
       continue;
     }
 
-    const Result &input = this->get_input(input_socket->identifier);
+    const Result &input = this->get_input(input_socket->identifier_ustr());
     log_result(this->context(), tree_logger, *input_socket, input);
   }
 
@@ -170,7 +162,7 @@ void NodeOperation::log_data()
       continue;
     }
 
-    const Result &result = this->get_result(output_socket->identifier);
+    const Result &result = this->get_result(output_socket->identifier_ustr());
     log_result(this->context(), tree_logger, *output_socket, result);
   }
 
@@ -192,12 +184,7 @@ bool NodeOperation::uses_asynchronous_execution() const
   return this->context().use_gpu();
 }
 
-const bNode &NodeOperation::node() const
-{
-  return node_;
-}
-
-Result *NodeOperation::get_preview_result()
+const Result *NodeOperation::get_preview_result() const
 {
   /* Find the first linked output. */
   for (const bNodeSocket *output : this->node().output_sockets()) {
@@ -205,9 +192,8 @@ Result *NodeOperation::get_preview_result()
       continue;
     }
 
-    Result &output_result = this->get_result(output->identifier);
-    if (output_result.should_compute()) {
-      return &output_result;
+    if (this->is_result_needed(output->identifier_ustr())) {
+      return &this->get_result(output->identifier_ustr());
     }
   }
 
@@ -222,7 +208,7 @@ Result *NodeOperation::get_preview_result()
       continue;
     }
 
-    Result &input_result = this->get_input(input->identifier);
+    const Result &input_result = this->get_input(input->identifier_ustr());
     if (input_result.is_allocated()) {
       return &input_result;
     }

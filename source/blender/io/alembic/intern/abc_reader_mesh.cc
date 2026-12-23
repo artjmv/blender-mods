@@ -16,12 +16,11 @@
 
 #include "DNA_object_types.h"
 
+#include "BLI_array.hh"
 #include "BLI_compiler_compat.hh"
 #include "BLI_listbase.hh"
-#include "BLI_map.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_offset_indices.hh"
-#include "BLI_ordered_edge.hh"
 #include "BLI_vector.hh"
 
 #include "BLT_translation.hh"
@@ -32,9 +31,12 @@
 #include "BKE_main.hh"
 #include "BKE_material.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_edges.hh"
 #include "BKE_modifier.hh"
 #include "BKE_object.hh"
 #include "BKE_subdiv.hh"
+
+#include "NOD_defaults.hh"
 
 #include "CLG_log.h"
 #include "IO_validate.hh"
@@ -125,6 +127,7 @@ static void assign_materials(Main *bmain, Object *ob, const IObject &object)
       assigned_mat = BKE_material_add(bmain, mat_name.c_str());
       id_us_min(&assigned_mat->id);
       matname_to_material[mat_name] = assigned_mat;
+      nodes::node_tree_shader_default(nullptr, bmain, &assigned_mat->id);
     }
     else {
       assigned_mat = mat_iter->second;
@@ -1096,31 +1099,23 @@ static void read_edge_creases(Mesh *mesh,
     return;
   }
 
-  const Span<int2> edges = mesh->edges_for_write();
-  Map<OrderedEdge, int> edge_hash;
-  edge_hash.reserve(edges.size());
-  for (const int i : edges.index_range()) {
-    edge_hash.add(edges[i], i);
-  }
+  const int64_t creases_num = std::min(int64_t(indices->size()) / 2, int64_t(sharpnesses->size()));
+  const Span<int2> vert_pairs = Span<int>(indices->get(), creases_num * 2).cast<int2>();
+  Array<int> crease_edges(creases_num);
+  bke::mesh::find_edge_indices(mesh->edges(), vert_pairs, crease_edges);
 
   bke::MutableAttributeAccessor attributes = mesh->attributes_for_write();
   bke::SpanAttributeWriter<float> creases = attributes.ensure_for_write_span<float>(
       "crease_edge", bke::AttrDomain::Edge);
 
-  const int64_t sharp_num = int64_t(sharpnesses->size());
-  const int64_t indices_num = int64_t(indices->size());
-  for (int64_t i = 0, s = 0; i + 1 < indices_num && s < sharp_num; i += 2, s++) {
-    int v1 = (*indices)[i];
-    int v2 = (*indices)[i + 1];
-    const int *index = edge_hash.lookup_ptr({v1, v2});
-    if (!index) {
+  for (const int64_t i : crease_edges.index_range()) {
+    if (crease_edges[i] == -1) {
       continue;
     }
-
     const float crease = settings->blender_archive_version_prior_44 ?
-                             (*sharpnesses)[s] :
-                             bke::subdiv::sharpness_to_crease((*sharpnesses)[s]);
-    creases.span[*index] = std::clamp(crease, 0.0f, 1.0f);
+                             (*sharpnesses)[i] :
+                             bke::subdiv::sharpness_to_crease((*sharpnesses)[i]);
+    creases.span[crease_edges[i]] = std::clamp(crease, 0.0f, 1.0f);
   }
 
   creases.finish();

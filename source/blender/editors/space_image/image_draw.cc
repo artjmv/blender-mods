@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "DNA_mask_types.h"
 #include "DNA_scene_types.h"
@@ -16,6 +17,7 @@
 #include "DNA_space_types.h"
 #include "DNA_view2d_types.h"
 
+#include "BLI_path_utils.hh"
 #include "BLI_rect.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_threads.hh"
@@ -27,7 +29,9 @@
 
 #include "BKE_context.hh"
 #include "BKE_image.hh"
+#include "BKE_image_render.hh"
 #include "BKE_paint.hh"
+#include "BKE_render_slots.hh"
 
 #include "BIF_glutil.hh"
 
@@ -41,7 +45,6 @@
 #include "ED_gpencil_legacy.hh"
 #include "ED_image.hh"
 #include "ED_mask.hh"
-#include "ED_render.hh"
 #include "ED_screen.hh"
 #include "ED_util.hh"
 
@@ -57,22 +60,27 @@
 namespace blender {
 
 static void draw_render_info(
-    const bContext *C, Scene *scene, Image *ima, ARegion *region, float zoomx, float zoomy)
+    Scene *scene, Image *ima, const ImageUser *iuser, ARegion *region, float zoomx, float zoomy)
 {
   Render *re = RE_GetSceneRender(scene);
-  Scene *stats_scene = ED_render_job_get_scene(C);
-  if (stats_scene == nullptr) {
-    stats_scene = scene;
+
+  const float fill_color[4] = {0.0f, 0.0f, 0.0f, 0.25f};
+  std::string filepath;
+  if (BKE_render_slot_source(
+          scene, BKE_render_slot_active_index(scene), scene->r.cfra, iuser, &filepath) ==
+      RenderSlotSource::OutputFile)
+  {
+    /* Show filename for animation output slot. */
+    ED_region_info_draw(region, BLI_path_basename(filepath.c_str()), fill_color, true);
   }
-
-  RenderResult *rr = BKE_image_acquire_renderresult(stats_scene, ima);
-
-  if (rr && rr->text) {
-    float fill_color[4] = {0.0f, 0.0f, 0.0f, 0.25f};
-    ED_region_info_draw(region, rr->text, fill_color, true);
+  else {
+    /* Show render stats. */
+    RenderResult *rr = BKE_image_acquire_render_result(ima);
+    if (rr && rr->text) {
+      ED_region_info_draw(region, rr->text, fill_color, true);
+    }
+    BKE_image_release_render_result(ima, rr);
   }
-
-  BKE_image_release_renderresult(stats_scene, ima, rr);
 
   if (re) {
     int total_tiles;
@@ -447,7 +455,7 @@ void draw_image_main_helpers(const bContext *C, ARegion *region)
   if (ima && show_render) {
     float zoomx, zoomy;
     ED_space_image_get_zoom(sima, region, &zoomx, &zoomy);
-    draw_render_info(C, sima->iuser.scene, ima, region, zoomx, zoomy);
+    draw_render_info(BKE_image_owner_scene(ima), ima, &sima->iuser, region, zoomx, zoomy);
   }
 
   if (sima->mode == SI_MODE_UV) {

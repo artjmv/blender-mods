@@ -406,6 +406,9 @@ struct ParallelSegmentsCollector {
 
 IndexMask IndexMask::complement(const IndexMask &universe, LinearAllocator<> &memory) const
 {
+  if (this->is_empty()) {
+    return universe;
+  }
   ExprBuilder builder;
   const Expr &expr = builder.subtract(&universe, {this});
   return evaluate_expression(expr, memory);
@@ -712,6 +715,12 @@ IndexMask IndexMask::from_ranges(OffsetIndices<T> offsets,
                                  const IndexMask &mask,
                                  LinearAllocator<> &memory)
 {
+  if (mask.is_empty()) {
+    return {};
+  }
+  if (const std::optional<IndexRange> range = mask.to_range()) {
+    return offsets[*range];
+  }
   Vector<IndexMaskSegment, 16> segments;
   mask.foreach_range([&](const IndexRange mask_range) {
     const IndexRange range = offsets[mask_range];

@@ -39,6 +39,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "RNA_access.hh"
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 
 #include "WM_api.hh"
@@ -465,6 +466,7 @@ bool TexturePaintStroke::test_start(wmOperator *op, const float2 mouse)
 struct TexturePaintData : public PaintModeData {
   std::unique_ptr<ImageData> image_data;
   std::unique_ptr<ImageData> mask_data;
+  std::optional<SourceTexture> clone_source;
   /**
    * Limit the opacity painted over the whole stroke, for brushes that don't accumulate. Set once
    * at the start of the stroke, see #brush_use_accumulate.
@@ -476,12 +478,16 @@ struct ExperimentalTexturePaintStroke final : public PaintStroke {
   Base *base_;
   ImagePaintSettings *settings_;
 
+  /* Needed for restore support. */
+  wmWindowManager *wm_;
+
   ExperimentalTexturePaintStroke(bContext *C, wmOperator *op, const wmEvent *event)
       : PaintStroke(C, op, event, PaintMode::Texture3D)
   {
     base_ = CTX_data_active_base(C);
     ToolSettings *tool_settings = CTX_data_tool_settings(C);
     settings_ = &tool_settings->imapaint;
+    wm_ = CTX_wm_manager(C);
 
     if (!G.background) {
       view3d_operator_needs_gpu(C);
@@ -561,6 +567,29 @@ bool ExperimentalTexturePaintStroke::test_start(wmOperator *op, float2 mouse)
   }
 
   SculptSession &ss = *this->object->runtime->sculpt_session;
+  std::optional<float2> clone_source_position;
+  if (this->brush->image_brush_type == IMAGE_PAINT_BRUSH_TYPE_CLONE) {
+    if (!ss.texture_paint.paint_clone_source_location &&
+        !ss.texture_paint.paint_clone_source_offset)
+    {
+      /* Clone brush needs a source to clone from. */
+      BKE_report(op->reports, RPT_WARNING, "Set a clone source before painting");
+      return false;
+    }
+    if (!ss.texture_paint.paint_clone_source_offset) {
+      const float3 location = math::transform_point(this->object->object_to_world(),
+                                                    *ss.texture_paint.paint_clone_source_location);
+      float2 position;
+      if (ED_view3d_project_float_global(
+              this->vc.region, location, position, V3D_PROJ_TEST_CLIP_NEAR) != V3D_PROJ_RET_OK)
+      {
+        BKE_report(op->reports, RPT_WARNING, "Clone source is not in view");
+        return false;
+      }
+      clone_source_position = position;
+    }
+  }
+
   StrokeCache &cache = *ss.cache;
   stroke_cache_common_init(this->vc, *this->paint, *this->brush, *this->object, mouse);
   cache.accum = true;
@@ -605,6 +634,11 @@ bool ExperimentalTexturePaintStroke::test_start(wmOperator *op, float2 mouse)
   }
 
   cursor_geometry_info_update(*this->depsgraph, *paint, nullptr, this->vc, base_, mouse, false);
+
+  if (clone_source_position) {
+    /* The picked source stays in place until the stroke starts, then follows the mouse. */
+    ss.texture_paint.paint_clone_source_offset = *clone_source_position - mouse;
+  }
 
   ED_image_undo_push_begin(op->type->name, PaintMode::Texture3D);
 
@@ -741,6 +775,19 @@ static void do_brush_action(const Depsgraph &depsgraph,
                               node_mask);
       break;
     }
+    case IMAGE_PAINT_BRUSH_TYPE_CLONE:
+      if (mode_data->clone_source) {
+        do_3d_image_clone_brush(depsgraph,
+                                image_paint_settings,
+                                brush,
+                                ob,
+                                *mode_data->image_data,
+                                mode_data->limit_stroke_opacity,
+                                mask_data,
+                                *mode_data->clone_source,
+                                node_mask);
+      }
+      break;
     default:
       /* TODO: Implement the rest of them... */
       BLI_assert(0);
@@ -753,6 +800,30 @@ static void do_brush_action(const Depsgraph &depsgraph,
   bke::paint::stroke_track_location(image_paint_settings.paint, world_location);
 }
 
+static void restore_from_undo_step_if_necessary(wmWindowManager &wm,
+                                                const Brush &brush,
+                                                TexturePaintData &mode_data)
+{
+  if (!ELEM(brush.stroke_method, BRUSH_STROKE_DRAG_DOT, BRUSH_STROKE_ANCHORED)) {
+    return;
+  }
+  if (!bke::brush::supports_restore_step(brush)) {
+    return;
+  }
+  UndoStack *ustack = wm.runtime->undo_stack;
+  if (!ustack) {
+    BLI_assert(G.background);
+    return;
+  }
+
+  ED_image_undo_restore(ustack->step_init);
+
+  mode_data.image_data->reset_after_restore();
+  if (mode_data.mask_data) {
+    mode_data.mask_data->reset_after_restore();
+  }
+}
+
 void ExperimentalTexturePaintStroke::update_step(wmOperator * /*op*/, const StrokeStep &step)
 {
   Object &object = *this->object;
@@ -762,16 +833,26 @@ void ExperimentalTexturePaintStroke::update_step(wmOperator * /*op*/, const Stro
 
   cache.stroke_distance = this->stroke_distance();
   stroke_cache_update(this->vc, *this->paint, object, step);
-
-  /* TODO: 'restore' support */
+  restore_from_undo_step_if_necessary(*wm_, *brush, mode_data);
 
   const bke::PaintRuntime &paint_runtime = *this->paint->runtime;
-  const float overlap = paint_runtime.overlap_factor;
+  const float overlap = (brush->flag & BRUSH_ACCUMULATE) ? paint_runtime.overlap_factor : 1.0f;
   const float pressure = BKE_brush_use_alpha_pressure(brush) ?
                              BKE_curvemapping_evaluateF(brush->curve_strength, 0, cache.pressure) :
                              1.0f;
   /* TODO: Remove hardcoded square pressure, this should be controlled by the user. */
   cache.base_brush_strength = pressure * pressure * overlap;
+
+  if (this->brush && this->brush->image_brush_type == IMAGE_PAINT_BRUSH_TYPE_CLONE &&
+      ss.texture_paint.paint_clone_source_offset)
+  {
+    mode_data.clone_source.reset();
+
+    ImageData &image_data = *mode_data.image_data;
+    bke::pbvh::build_pixels(
+        *this->depsgraph, object, *image_data.image, image_data.image_user_get());
+    mode_data.clone_source = sample_clone_source(*this->depsgraph, object, image_data);
+  }
 
   do_symmetrical_brush_actions_with_tiling_and_feathering(
       *this->depsgraph, *this->scene, *this->paint, object, do_brush_action, &mode_data);
@@ -985,13 +1066,12 @@ void PAINT_OT_image_paint(wmOperatorType *ot)
   ot->flag = OPTYPE_BLOCKING;
 
   paint_stroke_operator_properties(ot);
-  RNA_def_boolean(
-      ot->srna,
-      "override_location",
-      false,
-      "Override Location",
-      "Override the given \"location\" array by recalculating object space positions from the "
-      "provided \"mouse_event\" positions");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("override_location")
+      .label("Override Location")
+      .description(
+          "Override the given \"location\" array by recalculating object space positions from the "
+          "provided \"mouse_event\" positions");
 }
 
 }  // namespace blender

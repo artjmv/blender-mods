@@ -219,6 +219,7 @@ unset(CMAKE_CXX_CLANG_TIDY)
 
 set(SRC_RNA_INC
   ../RNA_access.hh
+  ../RNA_builder.hh
   ../RNA_define.hh
   ../RNA_documentation.hh
   ../RNA_enum_items.hh

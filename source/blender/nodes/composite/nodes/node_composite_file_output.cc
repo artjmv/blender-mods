@@ -464,7 +464,7 @@ class FileOutputOperation : public NodeOperation {
     for (const int i : IndexRange(storage.items_count)) {
       const NodeCompositorFileOutputItem &item = storage.items[i];
       const std::string identifier = FileOutputItemsAccessor::socket_identifier_for_item(item);
-      const Result &result = this->get_input(identifier);
+      const Result &result = this->get_input(UString(identifier));
       /* We only write images, not single values. */
       if (result.is_single_value()) {
         continue;
@@ -577,7 +577,7 @@ class FileOutputOperation : public NodeOperation {
     for (const int i : IndexRange(storage.items_count)) {
       const NodeCompositorFileOutputItem &item = storage.items[i];
       const std::string identifier = FileOutputItemsAccessor::socket_identifier_for_item(item);
-      const Result &input_result = this->get_input(identifier);
+      const Result &input_result = this->get_input(UString(identifier));
       this->add_pass_for_result(file_output, input_result, item.name, pass_view);
 
       this->add_meta_data_for_result(file_output, input_result, item.name);
@@ -604,7 +604,6 @@ class FileOutputOperation : public NodeOperation {
     else if (this->context().use_gpu()) {
       Result result_cpu = result.download_to_cpu();
       data.share_data(result_cpu);
-      result_cpu.release();
     }
     else {
       data.share_data(result);
@@ -655,8 +654,6 @@ class FileOutputOperation : public NodeOperation {
         BLI_assert_unreachable();
         break;
     }
-
-    data.release();
   }
 
   /* Read the data stored the given result and add a view of the given name and read buffer. */
@@ -666,7 +663,6 @@ class FileOutputOperation : public NodeOperation {
     if (this->context().use_gpu()) {
       Result result_cpu = result.download_to_cpu();
       data.share_data(result_cpu);
-      result_cpu.release();
     }
     else {
       data.share_data(result);
@@ -707,8 +703,6 @@ class FileOutputOperation : public NodeOperation {
         BLI_assert_unreachable();
         break;
     }
-
-    data.release();
   }
 
   /* Add Cryptomatte meta data to the file if they exist for the given result of the given layer

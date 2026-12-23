@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -51,10 +53,10 @@ enum PropertyFlagIntern : int16_t {
    */
   PROP_INTERN_PTR_OWNERSHIP_FORCED = (1 << 5),
   /**
-   * Indicates that #PROP_ID_REFCOUNT has been explicitly set (using `RNA_def_property_flag`) or
-   * cleared (using `RNA_def_property_clear_flag`) by property definition code, and should
-   * therefore not be automatically defined based on #STRUCT_ID_REFCOUNT of the property type (in
-   * #rna_auto_types or #RNA_def_property_struct_runtime).
+   * Indicates that #PROP_ID_REFCOUNT has been explicitly set (using builder `flag`) or cleared
+   * (using builder `clear_flag`) by property definition code, and should therefore not be
+   * automatically defined based on #STRUCT_ID_REFCOUNT of the property type (in #rna_auto_types
+   * or #rna::PointerPropertyBuilder::struct_type).
    */
   PROP_INTERN_PTR_ID_REFCOUNT_FORCED = (1 << 6),
   /**
@@ -64,6 +66,8 @@ enum PropertyFlagIntern : int16_t {
    * See also #StructFlag::STRUCT_RNA_DEFINITION for details.
    */
   PROP_INTERN_RNA_DEFINITION = (1 << 7),
+  /** Default array owned by the property, freed along with it. */
+  PROP_INTERN_FREE_DEFAULT_ARRAY = (1 << 8),
 };
 ENUM_OPERATORS(PropertyFlagIntern)
 
@@ -113,10 +117,10 @@ using PropStringLengthFunc = int (*)(PointerRNA *ptr);
 using PropStringSetFunc = void (*)(PointerRNA *ptr, const char *value);
 using PropEnumGetFunc = int (*)(PointerRNA *ptr);
 using PropEnumSetFunc = void (*)(PointerRNA *ptr, int value);
-using PropEnumItemFunc = const EnumPropertyItem *(*)(bContext * C,
-                                                     PointerRNA *ptr,
-                                                     PropertyRNA *prop,
-                                                     bool *r_free);
+using PropEnumItemFunc = Span<EnumPropertyItem> (*)(bContext *C,
+                                                    PointerRNA *ptr,
+                                                    PropertyRNA *prop,
+                                                    Vector<EnumPropertyItem> &r_items);
 using PropPointerGetFunc = PointerRNA (*)(PointerRNA *ptr);
 using PropPointerTypeFunc = StructRNA *(*)(PointerRNA * ptr);
 using PropPointerSetFunc = void (*)(PointerRNA *ptr, const PointerRNA value, ReportList *reports);
@@ -644,8 +648,8 @@ struct EnumPropertyRNA : public PropertyRNA {
 
   PropEnumGetFuncEx get_default = nullptr;
 
-  const EnumPropertyItem *item = nullptr;
-  int totitem = 0;
+  /** Static items, null data if not defined (only allowed with #item_fn). */
+  Span<EnumPropertyItem> items;
 
   int defaultvalue = 0;
   const char *native_enum_type = nullptr;
@@ -660,6 +664,8 @@ struct PointerPropertyRNA : public PropertyRNA {
 
   /** Default ID data-block UID, only for properties registered at runtime. */
   uint32_t id_default_session_uid = 0;
+  /** Creates a default value if this is e.g. a CurveMapping. */
+  std::unique_ptr<std::function<void *()>> struct_default_fn;
 
   StructRNA *pointer_type = nullptr;
 };
@@ -709,7 +715,7 @@ struct StructRNA {
    * Each StructRNA type can define its own tags which properties can set
    * (PropertyRNA.tags) for changed behavior based on struct-type.
    */
-  const EnumPropertyItem *prop_tag_defines = nullptr;
+  Span<EnumPropertyItem> prop_tag_defines;
 
   /** User readable name. */
   const char *name = nullptr;
