@@ -12,7 +12,6 @@
 #include "PRF_profile.hh"
 
 #include "BLI_map.hh"
-#include "BLI_string_ref.hh"
 
 #include "COM_context.hh"
 #include "COM_conversion_operation.hh"
@@ -37,34 +36,37 @@ void Operation::evaluate()
   this->evaluate_input_processors();
   this->execute();
   this->log_data();
-  this->release_inputs();
+  input_processors_.clear();
 }
 
-Result &Operation::get_input(StringRef identifier) const
+const Result &Operation::get_input(const UString identifier) const
 {
   return *results_mapped_to_inputs_.lookup(identifier);
 }
 
-Result &Operation::get_result(StringRef identifier)
+Result &Operation::get_result(const UString identifier)
 {
   return results_.lookup(identifier);
 }
 
-const Result &Operation::get_result(StringRef identifier) const
+const Result &Operation::get_result(const UString identifier) const
 {
   return results_.lookup(identifier);
 }
 
-void Operation::map_input_to_result(StringRef identifier, Result *result)
+bool Operation::is_result_needed(const UString identifier) const
+{
+  return are_results_needed_.lookup(identifier);
+}
+
+void Operation::set_is_result_needed(const UString identifier, const bool is_needed)
+{
+  are_results_needed_.lookup(identifier) = is_needed;
+}
+
+void Operation::map_input_to_result(const UString identifier, const Result *result)
 {
   results_mapped_to_inputs_.add_new(identifier, result);
-}
-
-void Operation::free_results()
-{
-  for (Result &result : results_.values()) {
-    result.free();
-  }
 }
 
 Context &Operation::context() const
@@ -81,9 +83,9 @@ Domain Operation::compute_domain()
 
   /* Go over the inputs and find the domain of the non single value input with the highest domain
    * priority. */
-  for (StringRef identifier : input_descriptors_.keys()) {
-    const Result &result = get_input(identifier);
-    const InputDescriptor &descriptor = get_input_descriptor(identifier);
+  for (const UString identifier : input_descriptors_.keys()) {
+    const Result &result = this->get_input(identifier);
+    const InputDescriptor &descriptor = this->get_input_descriptor(identifier);
 
     /* A single value input can't be a domain input. */
     if (result.is_single_value() || descriptor.expects_single_value) {
@@ -114,13 +116,13 @@ void Operation::evaluate_input_processors()
    * value of all inputs, so previous input processors for all inputs needs to be added and
    * evaluated first. */
 
-  for (const std::string &identifier : results_mapped_to_inputs_.keys()) {
+  for (const UString identifier : results_mapped_to_inputs_.keys()) {
     SimpleOperation *conversion = ConversionOperation::construct_if_needed(
         this->context(), this->get_input(identifier), this->get_input_descriptor(identifier));
     this->add_and_evaluate_input_processor(identifier, conversion);
   }
 
-  for (const std::string &identifier : results_mapped_to_inputs_.keys()) {
+  for (const UString identifier : results_mapped_to_inputs_.keys()) {
     SimpleOperation *realize_on_domain = RealizeOnDomainOperation::construct_if_needed(
         this->context(),
         this->get_input(identifier),
@@ -132,31 +134,35 @@ void Operation::evaluate_input_processors()
 
 void Operation::log_data() {};
 
-void Operation::populate_result(StringRef identifier, const ResultType type)
+void Operation::populate_result(const UString identifier, const ResultType type)
 {
   results_.add_new(identifier, this->context().create_result(type));
+  are_results_needed_.add_new(identifier, true);
 }
 
-void Operation::declare_input_descriptor(StringRef identifier, InputDescriptor descriptor)
+void Operation::declare_input_descriptor(const UString identifier, InputDescriptor descriptor)
 {
   input_descriptors_.add_new(identifier, descriptor);
 }
 
-InputDescriptor &Operation::get_input_descriptor(StringRef identifier)
+InputDescriptor &Operation::get_input_descriptor(const UString identifier)
 {
   return input_descriptors_.lookup(identifier);
 }
 
 void Operation::allocate_default_remaining_outputs()
 {
-  for (Result &result : results_.values()) {
-    if (result.should_compute() && !result.is_allocated()) {
+  for (const auto &item : results_.items()) {
+    const UString identifier = item.key;
+    Result &result = item.value;
+    if (this->is_result_needed(identifier) && !result.is_allocated()) {
       result.allocate_invalid();
     }
   }
 }
 
-void Operation::add_and_evaluate_input_processor(StringRef identifier, SimpleOperation *processor)
+void Operation::add_and_evaluate_input_processor(const UString identifier,
+                                                 SimpleOperation *processor)
 {
   /* Allow null inputs to facilitate construct_if_needed pattern of addition. For instance, see the
    * implementation of the evaluate_input_processors method. */
@@ -169,8 +175,9 @@ void Operation::add_and_evaluate_input_processor(StringRef identifier, SimpleOpe
   /* Get the result that should serve as the input for the processor. This is either the result
    * mapped to the input or the result of the last processor depending on whether this is the first
    * processor or not. */
-  Result &result = processors.is_empty() ? this->get_input(identifier) :
-                                           processors.last()->get_result();
+  const bool processor_exist_already = !processors.is_empty();
+  const Result &result = processor_exist_already ? processors.last()->get_result() :
+                                                   this->get_input(identifier);
 
   /* Map the input result of the processor and add it to the processors vector. */
   processor->map_input_to_result(&result);
@@ -180,12 +187,11 @@ void Operation::add_and_evaluate_input_processor(StringRef identifier, SimpleOpe
   results_mapped_to_inputs_.lookup(identifier) = &processor->get_result();
 
   processor->evaluate();
-}
 
-void Operation::release_inputs()
-{
-  for (Result *result : results_mapped_to_inputs_.values()) {
-    result->release();
+  /* The initial processor is no longer needed, so free it. The processors vector should just be
+   * refactored into a single value in the future. */
+  if (processor_exist_already) {
+    processors.remove(0);
   }
 }
 

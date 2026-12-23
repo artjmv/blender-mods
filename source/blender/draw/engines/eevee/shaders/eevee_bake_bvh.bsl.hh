@@ -5,7 +5,7 @@
 #pragma once
 
 #include "eevee_bake_shared.hh"
-#include "gpu_shader_codegen_lib.glsl"
+#include "gpu_shader_codegen_lib.bsl.hh"
 #include "gpu_shader_math_vector_reduce.bsl.hh"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 

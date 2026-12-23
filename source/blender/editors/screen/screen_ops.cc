@@ -82,6 +82,7 @@
 #include "ED_view3d.hh"
 
 #include "RNA_access.hh"
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 #include "RNA_enum_types.hh"
 #include "RNA_prototypes.hh"
@@ -1499,7 +1500,8 @@ static void SCREEN_OT_actionzone(wmOperatorType *ot)
   /* flags */
   ot->flag = OPTYPE_BLOCKING | OPTYPE_INTERNAL;
 
-  RNA_def_int(ot->srna, "modifier", 0, 0, 2, "Modifier", "Modifier state", 0, 2);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_int("modifier").label("Modifier").description("Modifier state").range(0, 2);
 }
 
 /** \} */
@@ -1693,8 +1695,8 @@ static void SCREEN_OT_area_swap(wmOperatorType *ot)
   ot->flag = OPTYPE_BLOCKING;
 
   /* rna */
-  RNA_def_int_vector(
-      ot->srna, "cursor", 2, nullptr, INT_MIN, INT_MAX, "Cursor", "", INT_MIN, INT_MAX);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_int_array("cursor", 2, PROP_XYZ).label("Cursor").range(INT_MIN, INT_MAX);
 }
 
 /** \} */
@@ -2607,8 +2609,6 @@ static wmOperatorStatus area_move_modal(bContext *C, wmOperator *op, const wmEve
 
 static void SCREEN_OT_area_move(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Move Area Edges";
   ot->description = "Move selected area edges";
@@ -2624,12 +2624,12 @@ static void SCREEN_OT_area_move(wmOperatorType *ot)
   ot->flag = OPTYPE_BLOCKING | OPTYPE_INTERNAL;
 
   /* rna */
-  RNA_def_int(ot->srna, "x", 0, INT_MIN, INT_MAX, "X", "", INT_MIN, INT_MAX);
-  RNA_def_int(ot->srna, "y", 0, INT_MIN, INT_MAX, "Y", "", INT_MIN, INT_MAX);
-  RNA_def_int(ot->srna, "delta", 0, INT_MIN, INT_MAX, "Delta", "", INT_MIN, INT_MAX);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_int("x").label("X").range(INT_MIN, INT_MAX);
+  srna.add_int("y").label("Y").range(INT_MIN, INT_MAX);
+  srna.add_int("delta").label("Delta").range(INT_MIN, INT_MAX);
 
-  prop = RNA_def_boolean(ot->srna, "snap", false, "Snapping", "Enable snapping");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  srna.add_bool("snap").label("Snapping").description("Enable snapping").skip_save();
 }
 
 /** \} */
@@ -2662,8 +2662,6 @@ static wmOperatorStatus area_edge_merge_exec(bContext *C, wmOperator *op)
 
 static void SCREEN_OT_edge_merge(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Merge Area Edge";
   ot->description = "Merge aligned area edges";
@@ -2675,9 +2673,8 @@ static void SCREEN_OT_edge_merge(wmOperatorType *ot)
   ot->flag = OPTYPE_INTERNAL;
 
   /* rna */
-  prop = RNA_def_int_vector(
-      ot->srna, "cursor", 2, nullptr, INT_MIN, INT_MAX, "Cursor", "", INT_MIN, INT_MAX);
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_int_array("cursor", 2, PROP_XYZ).label("Cursor").range(INT_MIN, INT_MAX).skip_save();
 }
 
 /** \} */
@@ -3244,7 +3241,6 @@ static wmOperatorStatus area_split_modal(bContext *C, wmOperator *op, const wmEv
 static const EnumPropertyItem prop_direction_items[] = {
     {SCREEN_AXIS_H, "HORIZONTAL", 0, "Horizontal", ""},
     {SCREEN_AXIS_V, "VERTICAL", 0, "Vertical", ""},
-    {0, nullptr, 0, nullptr, nullptr},
 };
 
 static void SCREEN_OT_area_split(wmOperatorType *ot)
@@ -3264,10 +3260,13 @@ static void SCREEN_OT_area_split(wmOperatorType *ot)
   ot->flag = OPTYPE_BLOCKING | OPTYPE_INTERNAL;
 
   /* rna */
-  RNA_def_enum(ot->srna, "direction", prop_direction_items, SCREEN_AXIS_H, "Direction", "");
-  RNA_def_float(ot->srna, "factor", 0.5f, 0.0, 1.0, "Factor", "", 0.0, 1.0);
-  RNA_def_int_vector(
-      ot->srna, "cursor", 2, nullptr, INT_MIN, INT_MAX, "Cursor", "", INT_MIN, INT_MAX);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("direction")
+      .label("Direction")
+      .items(prop_direction_items)
+      .default_value(SCREEN_AXIS_H);
+  srna.add_float("factor").label("Factor").default_value(0.5f).range(0.0, 1.0).step(1);
+  srna.add_int_array("cursor", 2, PROP_XYZ).label("Cursor").range(INT_MIN, INT_MAX);
 }
 
 /** \} */
@@ -3897,6 +3896,7 @@ static wmOperatorStatus frame_offset_exec(bContext *C, wmOperator *op)
   }
 
   int delta = RNA_int_get(op->ptr, "delta");
+  const bool should_stop_playback = RNA_boolean_get(op->ptr, "stop_playback");
 
   /* In order to jump from e.g. 1.5 to 1 the delta needs to be incremented by 1 since the sub-frame
    * is always zeroed. Otherwise it would jump to 0. */
@@ -3914,6 +3914,10 @@ static wmOperatorStatus frame_offset_exec(bContext *C, wmOperator *op)
     FRAMENUMBER_MIN_CLAMP(scene->r.cfra);
   }
   scene->r.subframe = 0.0f;
+
+  if (should_stop_playback) {
+    stop_playback(C);
+  }
 
   ED_areas_do_frame_follow(C, false);
 
@@ -3939,7 +3943,12 @@ static void SCREEN_OT_frame_offset(wmOperatorType *ot)
   ot->undo_group = "Frame Change";
 
   /* rna */
-  RNA_def_int(ot->srna, "delta", 0, INT_MIN, INT_MAX, "Delta", "", INT_MIN, INT_MAX);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_int("delta").label("Delta").range(INT_MIN, INT_MAX);
+  srna.add_bool("stop_playback")
+      .label("Stop Playback")
+      .description("Stop animation playback after changing the frame")
+      .skip_save();
 }
 
 /** \} */
@@ -4008,8 +4017,10 @@ static void SCREEN_OT_frame_jump(wmOperatorType *ot)
   ot->undo_group = "Frame Change";
 
   /* rna */
-  RNA_def_boolean(
-      ot->srna, "end", false, "Last Frame", "Jump to the last frame of the frame range");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("end")
+      .label("Last Frame")
+      .description("Jump to the last frame of the frame range");
 }
 
 /** \} */
@@ -4090,7 +4101,8 @@ static void SCREEN_OT_time_jump(wmOperatorType *ot)
   ot->undo_group = "Frame Change";
 
   /* rna */
-  RNA_def_boolean(ot->srna, "backward", false, "Backwards", "Jump backwards in time");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("backward").label("Backwards").description("Jump backwards in time");
 }
 
 /** \} */
@@ -4328,7 +4340,8 @@ static void SCREEN_OT_keyframe_jump(wmOperatorType *ot)
   ot->undo_group = "Frame Change";
 
   /* properties */
-  RNA_def_boolean(ot->srna, "next", true, "Next Keyframe", "");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("next").label("Next Keyframe").default_value(true);
 }
 
 /** \} */
@@ -4446,7 +4459,8 @@ static void SCREEN_OT_marker_jump(wmOperatorType *ot)
   ot->undo_group = "Frame Change";
 
   /* properties */
-  RNA_def_boolean(ot->srna, "next", true, "Next Marker", "");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("next").label("Next Marker").default_value(true);
 }
 
 /** \} */
@@ -4480,7 +4494,8 @@ static void SCREEN_OT_screen_set(wmOperatorType *ot)
   ot->poll = ED_operator_screenactive;
 
   /* rna */
-  RNA_def_int(ot->srna, "delta", 1, -1, 1, "Delta", "", -1, 1);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_int("delta").label("Delta").default_value(1).range(-1, 1);
 }
 
 /** \} */
@@ -4548,8 +4563,6 @@ static bool screen_maximize_area_poll(bContext *C)
 
 static void SCREEN_OT_screen_full_area(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   ot->name = "Toggle Maximize Area";
   ot->description = "Toggle display selected area as fullscreen/maximized";
   ot->idname = "SCREEN_OT_screen_full_area";
@@ -4558,9 +4571,11 @@ static void SCREEN_OT_screen_full_area(wmOperatorType *ot)
   ot->poll = screen_maximize_area_poll;
   ot->flag = 0;
 
-  prop = RNA_def_boolean(
-      ot->srna, "use_hide_panels", false, "Hide Panels", "Hide all the panels (Focus Mode)");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("use_hide_panels")
+      .label("Hide Panels")
+      .description("Hide all the panels (Focus Mode)")
+      .skip_save();
 }
 
 /** \} */
@@ -5541,26 +5556,9 @@ static void SCREEN_OT_area_join(wmOperatorType *ot)
   ot->flag = OPTYPE_BLOCKING;
 
   /* rna */
-  RNA_def_int_vector(ot->srna,
-                     "source_xy",
-                     2,
-                     nullptr,
-                     INT_MIN,
-                     INT_MAX,
-                     "Source location",
-                     "",
-                     INT_MIN,
-                     INT_MAX);
-  RNA_def_int_vector(ot->srna,
-                     "target_xy",
-                     2,
-                     nullptr,
-                     INT_MIN,
-                     INT_MAX,
-                     "Target location",
-                     "",
-                     INT_MIN,
-                     INT_MAX);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_int_array("source_xy", 2, PROP_XYZ).label("Source location").range(INT_MIN, INT_MAX);
+  srna.add_int_array("target_xy", 2, PROP_XYZ).label("Target location").range(INT_MIN, INT_MAX);
 }
 
 /** \} */
@@ -5829,7 +5827,8 @@ static void SCREEN_OT_repeat_history(wmOperatorType *ot)
   ot->exec = repeat_history_exec;
   ot->poll = repeat_history_poll;
 
-  RNA_def_int(ot->srna, "index", 0, 0, INT_MAX, "Index", "", 0, 1000);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_int("index").label("Index").range(0, INT_MAX).soft_range(0, 1000);
 }
 
 /** \} */
@@ -6088,12 +6087,11 @@ static void SCREEN_OT_region_toggle(wmOperatorType *ot)
   ot->poll = region_toggle_poll;
   ot->flag = 0;
 
-  RNA_def_enum(ot->srna,
-               "region_type",
-               rna_enum_region_type_items,
-               0,
-               "Region Type",
-               "Type of the region to toggle");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("region_type")
+      .label("Region Type")
+      .description("Type of the region to toggle")
+      .items(rna_enum_region_type_items);
 }
 
 /** \} */
@@ -7164,8 +7162,6 @@ static wmOperatorStatus screen_animation_play_exec(bContext *C, wmOperator *op)
 
 static void SCREEN_OT_animation_play(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Play Animation";
   ot->description = "Play animation";
@@ -7177,11 +7173,12 @@ static void SCREEN_OT_animation_play(wmOperatorType *ot)
   ot->poll = operator_screenactive_norender;
   ot->undo_group = "Frame Change";
 
-  prop = RNA_def_boolean(
-      ot->srna, "reverse", false, "Play in Reverse", "Animation is played backwards");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
-  prop = RNA_def_boolean(ot->srna, "sync", false, "Sync", "Drop frames to maintain framerate");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("reverse")
+      .label("Play in Reverse")
+      .description("Animation is played backwards")
+      .skip_save();
+  srna.add_bool("sync").label("Sync").description("Drop frames to maintain framerate").skip_save();
 }
 
 /** \} */
@@ -7272,11 +7269,11 @@ static void SCREEN_OT_animation_cancel(wmOperatorType *ot)
 
   ot->poll = ED_operator_screenactive;
 
-  RNA_def_boolean(ot->srna,
-                  "restore_frame",
-                  true,
-                  "Restore Frame",
-                  "Restore the frame when animation was initialized");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("restore_frame")
+      .label("Restore Frame")
+      .description("Restore the frame when animation was initialized")
+      .default_value(true);
 }
 
 /** \} */
@@ -7336,7 +7333,12 @@ static void SCREEN_OT_box_select(wmOperatorType *ot)
   ot->poll = ED_operator_areaactive;
 
   /* rna */
-  RNA_def_int(ot->srna, "event_type", 0, INT_MIN, INT_MAX, "Event Type", "", INT_MIN, INT_MAX);
+  rna::StructBuilder(ot->srna)
+      .add_int("event_type")
+      .range(INT_MIN, INT_MAX)
+      .label("Event Type")
+      .description("")
+      .soft_range(INT_MIN, INT_MAX);
   WM_operator_properties_border(ot);
 }
 #endif
@@ -7438,8 +7440,6 @@ static std::string userpref_show_get_description(bContext *C,
 
 static void SCREEN_OT_userpref_show(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Open Preferences...";
   ot->description = "Edit user preferences and system settings";
@@ -7450,13 +7450,12 @@ static void SCREEN_OT_userpref_show(wmOperatorType *ot)
   ot->poll = ED_operator_screenactive_nobackground; /* Not in background as this opens a window. */
   ot->get_description = userpref_show_get_description;
 
-  prop = RNA_def_enum(ot->srna,
-                      "section",
-                      rna_enum_preference_section_items,
-                      0,
-                      "",
-                      "Section to activate in the Preferences");
-  RNA_def_property_flag(prop, PROP_HIDDEN);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("section")
+      .label("")
+      .description("Section to activate in the Preferences")
+      .items(rna_enum_preference_section_items)
+      .hidden();
 }
 
 /** \} */
@@ -7498,8 +7497,6 @@ static wmOperatorStatus project_settings_show_exec(bContext *C, wmOperator *op)
 
 static void SCREEN_OT_project_settings_show(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Open Project Settings...";
   ot->description = "Create and manage projects";
@@ -7509,13 +7506,13 @@ static void SCREEN_OT_project_settings_show(wmOperatorType *ot)
   ot->exec = project_settings_show_exec;
   ot->poll = ED_operator_screenactive_nobackground; /* Not in background as this opens a window. */
 
-  prop = RNA_def_string(ot->srna,
-                        "section",
-                        "General",
-                        MAX_NAME,
-                        "Active Section",
-                        "Section to activate in Project Settings");
-  RNA_def_property_flag(prop, PROP_HIDDEN);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_string("section")
+      .label("Active Section")
+      .description("Section to activate in Project Settings")
+      .maxlength(MAX_NAME)
+      .default_value("General")
+      .hidden();
 }
 
 /** \} */
@@ -7902,10 +7899,10 @@ static wmOperatorStatus space_type_set_or_cycle_exec(bContext *C, wmOperator *op
   else {
     /* Types match, cycle the subtype. */
     const int space_type_ui = RNA_property_enum_get(&ptr, prop_ui_type);
-    const EnumPropertyItem *item;
-    int item_len;
-    bool free;
-    RNA_property_enum_items(C, &ptr, prop_ui_type, &item, &item_len, &free);
+    Vector<EnumPropertyItem> items_buffer;
+    const Span<EnumPropertyItem> item = RNA_property_enum_items(
+        C, &ptr, prop_ui_type, items_buffer);
+    const int item_len = int(item.size());
     int index = RNA_enum_from_value(item, space_type_ui);
     for (int i = 1; i < item_len; i++) {
       const EnumPropertyItem *item_test = &item[(index + i) % item_len];
@@ -7914,9 +7911,6 @@ static wmOperatorStatus space_type_set_or_cycle_exec(bContext *C, wmOperator *op
         RNA_property_update(C, &ptr, prop_ui_type);
         break;
       }
-    }
-    if (free) {
-      MEM_delete(item);
     }
   }
 
@@ -7936,7 +7930,11 @@ static void SCREEN_OT_space_type_set_or_cycle(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  RNA_def_enum(ot->srna, "space_type", rna_enum_space_type_items, SPACE_EMPTY, "Type", "");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("space_type")
+      .label("Type")
+      .items(rna_enum_space_type_items)
+      .default_value(SPACE_EMPTY);
 }
 
 /** \} */
@@ -7948,7 +7946,6 @@ static void SCREEN_OT_space_type_set_or_cycle(wmOperatorType *ot)
 static const EnumPropertyItem space_context_cycle_direction[] = {
     {SPACE_CONTEXT_CYCLE_PREV, "PREV", 0, "Previous", ""},
     {SPACE_CONTEXT_CYCLE_NEXT, "NEXT", 0, "Next", ""},
-    {0, nullptr, 0, nullptr, nullptr},
 };
 
 static bool space_context_cycle_poll(bContext *C)
@@ -8018,12 +8015,12 @@ static void SCREEN_OT_space_context_cycle(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  RNA_def_enum(ot->srna,
-               "direction",
-               space_context_cycle_direction,
-               SPACE_CONTEXT_CYCLE_NEXT,
-               "Direction",
-               "Direction to cycle through");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("direction")
+      .label("Direction")
+      .description("Direction to cycle through")
+      .items(space_context_cycle_direction)
+      .default_value(SPACE_CONTEXT_CYCLE_NEXT);
 }
 
 /** \} */
@@ -8084,12 +8081,12 @@ static void SCREEN_OT_workspace_cycle(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  RNA_def_enum(ot->srna,
-               "direction",
-               space_context_cycle_direction,
-               SPACE_CONTEXT_CYCLE_NEXT,
-               "Direction",
-               "Direction to cycle through");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("direction")
+      .label("Direction")
+      .description("Direction to cycle through")
+      .items(space_context_cycle_direction)
+      .default_value(SPACE_CONTEXT_CYCLE_NEXT);
 }
 
 /** \} */
@@ -8167,7 +8164,6 @@ static void keymap_modal_set(wmKeyConfig *keyconf)
       {KM_MODAL_APPLY, "APPLY", 0, "Apply", ""},
       {KM_MODAL_SNAP_ON, "SNAP", 0, "Snap On", ""},
       {KM_MODAL_SNAP_OFF, "SNAP_OFF", 0, "Snap Off", ""},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
   /* Standard Modal keymap ------------------------------------------------ */

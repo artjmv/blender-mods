@@ -39,9 +39,12 @@
 #include "BKE_global.hh"
 #include "BKE_image.hh"
 #include "BKE_image_format.hh"
+#include "BKE_image_metadata.hh"
+#include "BKE_image_render.hh"
 #include "BKE_image_save.hh"
 #include "BKE_lib_query.hh"
 #include "BKE_main.hh"
+#include "BKE_render_slots.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
 #include "BKE_sound.hh"
@@ -70,6 +73,7 @@
 #include "BLT_translation.hh"
 
 #include "RNA_access.hh"
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 
 #include "SEQ_render.hh"
@@ -87,8 +91,6 @@
 #include "render_intern.hh"
 
 namespace blender {
-
-namespace path_templates = bke::path_templates;
 
 static CLG_LogRef LOG = {"render"};
 
@@ -114,9 +116,6 @@ struct OGLRender : public RenderJobBase {
   struct {
     ImBuf **ibufs_arr = nullptr;
   } seq_data;
-
-  Image *ima = nullptr;
-  ImageUser iuser = {};
 
   GPUOffScreen *ofs = nullptr;
   int sizex = 0;
@@ -248,10 +247,6 @@ static void screen_opengl_views_setup(OGLRender *oglrender)
         BLI_addtail(&rr->views, rv);
       }
     }
-  }
-
-  if (!(is_multiview && BKE_scene_multiview_is_stereo3d(rd))) {
-    oglrender->iuser.flag &= ~IMA_SHOW_STEREO;
   }
 
   /* will only work for non multiview correctly */
@@ -417,31 +412,32 @@ static void screen_opengl_render_doit(OGLRender *oglrender, RenderResult *rr)
   DRW_gpu_context_disable();
 }
 
+static bool render_output_path(const bke::BlenderProject *project,
+                               OGLRender *oglrender,
+                               const bool use_frames,
+                               char *r_filepath)
+{
+  const Scene *scene = oglrender->scene;
+  std::unique_lock lock(oglrender->reports_mutex);
+  return BKE_image_path_from_render_output_ex(oglrender->bmain,
+                                              project,
+                                              scene,
+                                              &scene->r,
+                                              scene->r.cfra,
+                                              &scene->r.im_format,
+                                              use_frames,
+                                              nullptr,
+                                              oglrender->reports,
+                                              r_filepath);
+}
+
 static void screen_opengl_render_write(const bke::BlenderProject *project, OGLRender *oglrender)
 {
   Scene *scene = oglrender->scene;
   bool ok;
   char filepath[FILE_MAX];
 
-  path_templates::VariableMap template_variables;
-  BKE_add_template_variables_general(template_variables, &scene->id, project);
-  BKE_add_template_variables_for_render_path(template_variables, *scene);
-
-  const char *relbase = BKE_main_blendfile_path(oglrender->bmain);
-  const Vector<path_templates::Error> errors = BKE_image_path_from_imformat(
-      filepath,
-      scene->r.pic,
-      relbase,
-      &template_variables,
-      scene->r.cfra,
-      &scene->r.im_format,
-      (scene->r.scemode & R_EXTENSION) != 0,
-      false,
-      nullptr);
-
-  if (!errors.is_empty()) {
-    std::unique_lock lock(oglrender->reports_mutex);
-    BKE_report_path_template_errors(oglrender->reports, RPT_ERROR, scene->r.pic, errors);
+  if (!render_output_path(project, oglrender, false, filepath)) {
     ok = false;
   }
   else {
@@ -839,12 +835,16 @@ static bool screen_opengl_render_init(bContext *C, wmOperator *op)
   /* create render */
   oglrender->re = RE_NewSceneRender(scene);
 
-  /* create image and image user */
-  oglrender->ima = BKE_image_ensure_viewer(oglrender->bmain, IMA_TYPE_R_RESULT, "Render Result");
-  BKE_image_signal(oglrender->bmain, oglrender->ima, nullptr, IMA_SIGNAL_FREE);
-  BKE_image_backup_render(oglrender->scene, oglrender->ima, true);
+  /* Clear render result image, and back up previous render to its slot. */
+  Image *ima = BKE_image_scene_render_get(scene);
+  BKE_image_signal(oglrender->bmain, ima, nullptr, IMA_SIGNAL_FREE);
 
-  oglrender->iuser.scene = scene;
+  std::optional<RenderSlotAnimationRange> animation_range;
+  if (is_animation) {
+    animation_range = RenderSlotAnimationRange{
+        scene->playback_start(), scene->playback_end(), PRVRANGEON != 0};
+  }
+  BKE_render_slots_begin_render(oglrender->scene, animation_range);
 
   /* create render result */
   RE_InitState(
@@ -910,11 +910,15 @@ static void screen_opengl_render_end(OGLRender *oglrender)
   if (!oglrender->movie_writers.is_empty()) {
     if (BKE_imtype_is_movie(oglrender->scene->r.im_format.imtype)) {
       for (MovieWriter *writer : oglrender->movie_writers) {
-        MOV_write_end(writer);
+        if (!MOV_write_end(writer, oglrender->reports)) {
+          oglrender->pool_ok = false;
+        }
       }
     }
     oglrender->movie_writers.clear_and_shrink();
   }
+
+  BKE_render_slots_animation_output_reload(oglrender->scene);
 
   if (oglrender->ofs || oglrender->viewport) {
     DRW_gpu_context_enable();
@@ -946,6 +950,10 @@ static void screen_opengl_render_end(OGLRender *oglrender)
 
   WM_main_add_notifier(NC_SCENE | ND_RENDER_RESULT, oglrender->scene);
   G.is_rendering = false;
+
+  /* Not completed when cancelled or writing failed. */
+  const bool completed = oglrender->pool_ok && !G.is_break;
+  BKE_render_slots_end_render(oglrender->scene, completed);
   oglrender->ended = true;
 }
 
@@ -1084,24 +1092,17 @@ static void write_result(const bke::BlenderProject *project,
      * calculate file name again here.
      */
     char filepath[FILE_MAX];
-    path_templates::VariableMap template_variables;
-    BKE_add_template_variables_general(template_variables, &scene->id, project);
-    BKE_add_template_variables_for_render_path(template_variables, *scene);
-
-    const char *relbase = BKE_main_blendfile_path(oglrender->bmain);
-    const Vector<path_templates::Error> errors = BKE_image_path_from_imformat(
-        filepath,
-        scene->r.pic,
-        relbase,
-        &template_variables,
-        cfra,
-        &scene->r.im_format,
-        (scene->r.scemode & R_EXTENSION) != 0,
-        true,
-        nullptr);
-
-    if (!errors.is_empty()) {
-      BKE_report_path_template_errors(&reports, RPT_ERROR, scene->r.pic, errors);
+    if (!BKE_image_path_from_render_output_ex(oglrender->bmain,
+                                              project,
+                                              scene,
+                                              &scene->r,
+                                              cfra,
+                                              &scene->r.im_format,
+                                              true,
+                                              nullptr,
+                                              &reports,
+                                              filepath))
+    {
       ok = false;
     }
     else {
@@ -1204,25 +1205,7 @@ static bool screen_opengl_render_anim_step(const bke::BlenderProject *project,
   is_movie = BKE_imtype_is_movie(scene->r.im_format.imtype);
 
   if (!is_movie) {
-    path_templates::VariableMap template_variables;
-    BKE_add_template_variables_general(template_variables, &scene->id, project);
-    BKE_add_template_variables_for_render_path(template_variables, *scene);
-
-    const char *relbase = BKE_main_blendfile_path(oglrender->bmain);
-    const Vector<path_templates::Error> errors = BKE_image_path_from_imformat(
-        filepath,
-        scene->r.pic,
-        relbase,
-        &template_variables,
-        scene->r.cfra,
-        &scene->r.im_format,
-        (scene->r.scemode & R_EXTENSION) != 0,
-        true,
-        nullptr);
-
-    if (!errors.is_empty()) {
-      std::unique_lock lock(oglrender->reports_mutex);
-      BKE_report_path_template_errors(oglrender->reports, RPT_ERROR, scene->r.pic, errors);
+    if (!render_output_path(project, oglrender, true, filepath)) {
       ok = false;
     }
     else if ((scene->r.mode & R_NO_OVERWRITE) && BLI_exists(filepath)) {
@@ -1464,8 +1447,6 @@ static std::string screen_opengl_render_get_description(bContext * /*C*/,
 
 void RENDER_OT_opengl(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Viewport Render";
   ot->description = "Take a snapshot of the active viewport";
@@ -1480,37 +1461,33 @@ void RENDER_OT_opengl(wmOperatorType *ot)
 
   ot->poll = ED_operator_screenactive;
 
-  prop = RNA_def_boolean(ot->srna,
-                         "animation",
-                         false,
-                         "Animation",
-                         "Render files from the animation range of this scene");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("animation")
+      .label("Animation")
+      .description("Render files from the animation range of this scene")
+      .skip_save();
 
-  prop = RNA_def_boolean(ot->srna,
-                         "render_keyed_only",
-                         false,
-                         "Render Keyframes Only",
-                         "Render only those frames where selected objects have a key in their "
-                         "animation data. Only used when rendering animation");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  srna.add_bool("render_keyed_only")
+      .label("Render Keyframes Only")
+      .description(
+          "Render only those frames where selected objects have a key in their "
+          "animation data. Only used when rendering animation")
+      .skip_save();
 
-  prop = RNA_def_boolean(
-      ot->srna, "sequencer", false, "Sequencer", "Render using the sequencer's OpenGL display");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
-  prop = RNA_def_boolean(
-      ot->srna,
-      "write_still",
-      false,
-      "Write Image",
-      "Save the rendered image to the output path (used only when animation is disabled)");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
-  prop = RNA_def_boolean(ot->srna,
-                         "view_context",
-                         true,
-                         "View Context",
-                         "Use the current 3D view for rendering, else use scene settings");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  srna.add_bool("sequencer")
+      .label("Sequencer")
+      .description("Render using the sequencer's OpenGL display")
+      .skip_save();
+  srna.add_bool("write_still")
+      .label("Write Image")
+      .description(
+          "Save the rendered image to the output path (used only when animation is disabled)")
+      .skip_save();
+  srna.add_bool("view_context")
+      .label("View Context")
+      .description("Use the current 3D view for rendering, else use scene settings")
+      .default_value(true)
+      .skip_save();
 }
 
 }  // namespace blender

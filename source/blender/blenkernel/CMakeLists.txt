@@ -152,10 +152,20 @@ set(SRC
   intern/idprop_utils.cc
   intern/idtype.cc
   intern/image.cc
+  intern/image_cache.cc
   intern/image_format.cc
   intern/image_gen.cc
   intern/image_gpu.cc
+  intern/image_layers.cc
+  intern/image_load.cc
+  intern/image_metadata.cc
+  intern/image_pack.cc
+  intern/image_render.cc
   intern/image_save.cc
+  intern/image_texture_cache.cc
+  intern/image_tiles.cc
+  intern/image_user.cc
+  intern/image_views.cc
   intern/instances.cc
   intern/instances_attributes.cc
   intern/kelvinlet.cc
@@ -267,6 +277,7 @@ set(SRC
   intern/preferences.cc
   intern/preview_image.cc
   intern/recents.cc
+  intern/render_slots.cc
   intern/report.cc
   intern/rigidbody.cc
   intern/scene.cc
@@ -438,7 +449,11 @@ set(SRC
   BKE_image.hh
   BKE_image_format.hh
   BKE_image_gpu.hh
+  BKE_image_metadata.hh
+  BKE_image_pack.hh
+  BKE_image_render.hh
   BKE_image_save.hh
+  BKE_image_tiles.hh
   BKE_image_wrappers.hh
   BKE_instances.hh
   BKE_kelvinlet.h
@@ -467,6 +482,7 @@ set(SRC
   BKE_mball_tessellate.hh
   BKE_mesh.h
   BKE_mesh.hh
+  BKE_mesh_edges.hh
   BKE_mesh_fair.hh
   BKE_mesh_iterators.hh
   BKE_mesh_legacy_convert.hh
@@ -518,6 +534,7 @@ set(SRC
   BKE_preferences.h
   BKE_preview_image.hh
   BKE_recents.hh
+  BKE_render_slots.hh
   BKE_report.hh
   BKE_rigidbody.h
   BKE_scene.hh
@@ -543,6 +560,7 @@ set(SRC
   BKE_text.h
   BKE_text_suggestions.h
   BKE_texture.h
+  BKE_toml_byte_string.hh
   BKE_tracking.hh
   BKE_type_conversions.hh
   BKE_undo_system.hh
@@ -813,6 +831,7 @@ if(WITH_GTESTS)
     intern/nla_test.cc
     intern/node_socket_value_iter_test.cc
     intern/node_socket_value_test.cc
+    intern/node_test.cc
     intern/object_test.cc
     intern/path_templates_test.cc
     intern/recents_test.cc

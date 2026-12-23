@@ -13,6 +13,7 @@
 
 #include "BKE_context.hh"
 #include "BKE_image.hh"
+#include "BKE_image_render.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_screen.hh"
 
@@ -22,6 +23,7 @@
 #include "ED_space_api.hh"
 
 #include "RNA_access.hh"
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 
 #include "WM_api.hh"
@@ -254,7 +256,7 @@ static wmOperatorStatus snode_bg_viewmove_modal(bContext *C, wmOperator *op, con
 
 static wmOperatorStatus snode_bg_viewmove_invoke(bContext *C, wmOperator *op, const wmEvent *event)
 {
-  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
   SpaceNode *snode = CTX_wm_space_node(C);
   ARegion *region = CTX_wm_region(C);
   NodeViewMove *nvm;
@@ -264,7 +266,7 @@ static wmOperatorStatus snode_bg_viewmove_invoke(bContext *C, wmOperator *op, co
 
   void *lock;
 
-  ima = BKE_image_ensure_viewer(bmain, IMA_TYPE_COMPOSITE, "Viewer Node");
+  ima = BKE_image_scene_viewer_get(scene);
   ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
 
   if (ibuf == nullptr) {
@@ -412,8 +414,12 @@ void NODE_OT_backimage_zoom(wmOperatorType *ot)
   ot->flag = OPTYPE_BLOCKING;
 
   /* internal */
-  RNA_def_float(ot->srna, "factor", 1.2f, 0.0f, 10.0f, "Factor", "", 0.0f, 10.0f);
-  RNA_def_boolean(ot->srna, "use_mouse_pos", true, "Use Mouse Position", "Zoom to mouse position");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_float("factor").label("Factor").default_value(1.2f).range(0.0f, 10.0f).step(1);
+  srna.add_bool("use_mouse_pos")
+      .label("Use Mouse Position")
+      .description("Zoom to mouse position")
+      .default_value(true);
 }
 
 /** \} */
@@ -424,7 +430,7 @@ void NODE_OT_backimage_zoom(wmOperatorType *ot)
 
 static wmOperatorStatus backimage_fit_exec(bContext *C, wmOperator * /*op*/)
 {
-  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
   SpaceNode *snode = CTX_wm_space_node(C);
   ARegion *region = CTX_wm_region(C);
 
@@ -437,7 +443,7 @@ static wmOperatorStatus backimage_fit_exec(bContext *C, wmOperator * /*op*/)
 
   float facx, facy;
 
-  ima = BKE_image_ensure_viewer(bmain, IMA_TYPE_COMPOSITE, "Viewer Node");
+  ima = BKE_image_scene_viewer_get(scene);
   ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
 
   if ((ibuf == nullptr) || (ibuf->x == 0) || (ibuf->y == 0)) {
@@ -520,14 +526,14 @@ static void sample_draw(const bContext *C, ARegion *region, void *arg_info)
 }  // namespace ed::space_node
 
 bool ED_space_node_get_position(
-    Main *bmain, SpaceNode *snode, ARegion *region, const int mval[2], float fpos[2])
+    Scene *scene, SpaceNode *snode, ARegion *region, const int mval[2], float fpos[2])
 {
   if (!ED_node_is_compositor(snode) || (snode->flag & SNODE_BACKDRAW) == 0) {
     return false;
   }
 
   void *lock;
-  Image *ima = BKE_image_ensure_viewer(bmain, IMA_TYPE_COMPOSITE, "Viewer Node");
+  Image *ima = BKE_image_scene_viewer_get(scene);
   ImBuf *ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
   if (!ibuf) {
     BKE_image_release_ibuf(ima, ibuf, lock);
@@ -552,7 +558,7 @@ bool ED_space_node_get_position(
 }
 
 bool ED_space_node_color_sample(
-    Main *bmain, SpaceNode *snode, ARegion *region, const int mval[2], float r_col[3])
+    Scene *scene, SpaceNode *snode, ARegion *region, const int mval[2], float r_col[3])
 {
   void *lock;
   Image *ima;
@@ -567,7 +573,7 @@ bool ED_space_node_color_sample(
     return false;
   }
 
-  ima = BKE_image_ensure_viewer(bmain, IMA_TYPE_COMPOSITE, "Viewer Node");
+  ima = BKE_image_scene_viewer_get(scene);
   ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
   if (!ibuf) {
     return false;
@@ -615,7 +621,7 @@ namespace ed::space_node {
 
 static void sample_apply(bContext *C, wmOperator *op, const wmEvent *event)
 {
-  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
   SpaceNode *snode = CTX_wm_space_node(C);
   ARegion *region = CTX_wm_region(C);
   ImageSampleInfo *info = static_cast<ImageSampleInfo *>(op->customdata);
@@ -624,7 +630,7 @@ static void sample_apply(bContext *C, wmOperator *op, const wmEvent *event)
   ImBuf *ibuf;
   float fx, fy, bufx, bufy;
 
-  ima = BKE_image_ensure_viewer(bmain, IMA_TYPE_COMPOSITE, "Viewer Node");
+  ima = BKE_image_scene_viewer_get(scene);
   ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
   if (!ibuf) {
     info->draw = 0;

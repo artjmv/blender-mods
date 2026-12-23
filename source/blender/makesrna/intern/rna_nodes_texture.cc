@@ -24,63 +24,57 @@
 
 namespace blender {
 
-static void def_tex_transform_vector(StructRNA *srna, const bool scale)
+static void def_tex_transform_vector(rna::StructBuilder srna, const bool scale)
 {
-  PropertyRNA *prop = RNA_def_property(
-      srna, scale ? "proportional_scale" : "unit_offset", PROP_FLOAT, PROP_XYZ);
-  RNA_def_property_array(prop, 3);
+  auto p1 = srna.add_float_array(scale ? "proportional_scale" : "unit_offset", 3, PROP_XYZ);
   const float limit = scale ? 10.0f : 10000.0f;
-  RNA_def_property_ui_range(prop, -limit, limit, 1.0f, 3);
-  RNA_def_property_float_funcs(prop,
-                               "rna_TextureTransform_vector_get",
-                               "rna_TextureTransform_vector_set",
-                               nullptr);
-  RNA_def_property_ui_text(prop, scale ? "Scale" : "Offset", "Edit the unlinked vector input");
-  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  p1.soft_range(-limit, limit).step(1.0f).precision(3);
+  p1.funcs("rna_TextureTransform_vector_get", "rna_TextureTransform_vector_set", nullptr);
+  p1.label(scale ? "Scale" : "Offset").description("Edit the unlinked vector input");
+  p1.animatable(false);
+  p1.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_scale(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_scale(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "lock_proportions", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
-  RNA_def_property_ui_text(prop, "Lock Proportions", "Scale all axes by the same ratio when editing");
-  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p2 = srna.add_bool("lock_proportions", PROP_NONE);;
+  p2.sdna("custom1", 1);
+  p2.label("Lock Proportions").description("Scale all axes by the same ratio when editing");
+  p2.animatable(false);
+  p2.update(NC_NODE | NA_EDITED, "rna_Node_update");
   def_tex_transform_vector(srna, true);
 }
 
-static void def_tex_translate(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_translate(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem units[] = {
       {0, "COORDINATES", 0, "Coordinates", "Use the original texture coordinate units"},
       {1, "RELATIVE", 0, "Relative", "One unit spans the full image width or height"},
       {2, "PIXELS", 0, "Pixels", "Use the reference width and height for X and Y"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  PropertyRNA *prop = RNA_def_property(srna, "offset_units", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, units);
-  RNA_def_property_ui_text(prop, "Units", "Interpret X and Y in these units, leaving Z unchanged");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-  prop = RNA_def_property(srna, "use_pivot", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", 1);
-  RNA_def_property_ui_text(prop, "Place Pivot", "Place the source pivot at Offset relative to the origin");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p3 = srna.add_enum("offset_units", PROP_NONE);;
+  p3.sdna("custom1");
+  p3.items(units);
+  p3.label("Units").description("Interpret X and Y in these units, leaving Z unchanged");
+  p3.update(NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p4 = srna.add_bool("use_pivot", PROP_NONE);;
+  p4.sdna("custom2", 1);
+  p4.label("Place Pivot").description("Place the source pivot at Offset relative to the origin");
+  p4.update(NC_NODE | NA_EDITED, "rna_Node_update");
   for (int axis = 0; axis < 2; axis++) {
-    prop = RNA_def_property(srna, axis ? "reference_height" : "reference_width", PROP_FLOAT, PROP_NONE);
-    RNA_def_property_float_sdna(prop, nullptr, axis ? "custom4" : "custom3");
-    RNA_def_property_float_default(prop, 1024.0f);
-    RNA_def_property_range(prop, 1.0f, 65536.0f);
-    RNA_def_property_ui_range(prop, 1.0f, 8192.0f, 100.0f, 0);
-    RNA_def_property_ui_text(prop, axis ? "Height" : "Width", "Reference image size in pixels");
-    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+    auto p5 = srna.add_float(axis ? "reference_height" : "reference_width", PROP_NONE);;
+    p5.sdna(axis ? "custom4" : "custom3");
+    p5.default_value(1024.0f);
+    p5.range(1.0f, 65536.0f);
+    p5.soft_range(1.0f, 8192.0f).step(100.0f).precision(0);
+    p5.label(axis ? "Height" : "Width").description("Reference image size in pixels");
+    p5.update(NC_NODE | NA_EDITED, "rna_Node_update");
   }
   def_tex_transform_vector(srna, false);
 }
 
 /** Shape generator: pattern and star points live on the node, Tileable flags in #NodeTexBase. */
-static void def_tex_shape(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_shape(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem shape_items[] = {
       RNA_ENUM_ITEM_SEPR_COLUMN,
@@ -253,141 +247,133 @@ static void def_tex_shape(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Superellipse",
        "Superellipse |x|^n + |y|^n = 1 with adjustable exponent"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "shape", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, shape_items);
-  RNA_def_property_enum_default(prop, TEX_SHAPE_CIRCLE);
-  RNA_def_property_ui_text(prop, "Shape", "Pattern generated by the node");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p6 = srna.add_enum("shape", PROP_NONE);;
+  p6.sdna("custom1");
+  p6.items(shape_items);
+  p6.default_value(TEX_SHAPE_CIRCLE);
+  p6.label("Shape").description("Pattern generated by the node");
+  p6.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "star_points", PROP_INT, PROP_NONE);
-  RNA_def_property_int_sdna(prop, nullptr, "custom2");
-  RNA_def_property_int_default(prop, 5);
-  RNA_def_property_range(prop, 3, 16);
-  RNA_def_property_ui_text(prop, "Points", "Number of outer points for the Star shape");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p7 = srna.add_int("star_points", PROP_NONE);;
+  p7.sdna("custom2");
+  p7.default_value(5);
+  p7.range(3, 16);
+  p7.label("Points").description("Number of outer points for the Star shape");
+  p7.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  RNA_def_struct_sdna_from(srna, "NodeTexBase", "storage");
+  srna.sdna_from("NodeTexBase", "storage");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "tile_flags", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Repeat seamlessly with a period of two coordinate units");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p8 = srna.add_bool("tileable", PROP_NONE);;
+  p8.sdna("tile_flags", TEX_TILE_ON);
+  p8.default_value(false);
+  p8.label("Tileable").description("Repeat seamlessly with a period of two coordinate units");
+  p8.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_x", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, "tile_flags", TEX_TILE_X_OFF);
-  RNA_def_property_ui_text(prop, "Tile X", "Repeat seamlessly along the X axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p9 = srna.add_bool("tile_x", PROP_NONE);;
+  p9.sdna_negative("tile_flags", TEX_TILE_X_OFF);
+  p9.label("Tile X").description("Repeat seamlessly along the X axis");
+  p9.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_y", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, "tile_flags", TEX_TILE_Y_OFF);
-  RNA_def_property_ui_text(prop, "Tile Y", "Repeat seamlessly along the Y axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p10 = srna.add_bool("tile_y", PROP_NONE);;
+  p10.sdna_negative("tile_flags", TEX_TILE_Y_OFF);
+  p10.label("Tile Y").description("Repeat seamlessly along the Y axis");
+  p10.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "invert", 1);
-  RNA_def_property_ui_text(prop, "Invert", "Swap inside and outside: complement Mask and negate SDF");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p11 = srna.add_bool("invert", PROP_NONE);;
+  p11.sdna("invert", 1);
+  p11.label("Invert").description("Swap inside and outside: complement Mask and negate SDF");
+  p11.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Random Transform: Tileable flags live in #NodeTexBase (no node-local enum). */
-static void def_tex_random_transform(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_random_transform(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   /* Node-local option flags live in bNode.custom1 (before switching sdna to storage). */
-  PropertyRNA *prop = RNA_def_property(srna, "per_axis_scale", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1 << 0);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(prop,
-                           "Per-Axis Scale",
-                           "Use independent random scale values for the X and Y axes");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p12 = srna.add_bool("per_axis_scale", PROP_NONE);;
+  p12.sdna("custom1", 1 << 0);
+  p12.default_value(false);
+  p12.label("Per-Axis Scale").description("Use independent random scale values for the X and Y axes");
+  p12.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "mirror", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1 << 1);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Mirror", "Randomly flip each cell around the pivot on the X and Y axes");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p13 = srna.add_bool("mirror", PROP_NONE);;
+  p13.sdna("custom1", 1 << 1);
+  p13.default_value(false);
+  p13.label("Mirror").description("Randomly flip each cell around the pivot on the X and Y axes");
+  p13.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  RNA_def_struct_sdna_from(srna, "NodeTexBase", "storage");
+  srna.sdna_from("NodeTexBase", "storage");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "tile_flags", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Repeat seamlessly with a period of two coordinate units");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p14 = srna.add_bool("tileable", PROP_NONE);;
+  p14.sdna("tile_flags", TEX_TILE_ON);
+  p14.default_value(false);
+  p14.label("Tileable").description("Repeat seamlessly with a period of two coordinate units");
+  p14.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_x", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, "tile_flags", TEX_TILE_X_OFF);
-  RNA_def_property_ui_text(prop, "Tile X", "Repeat seamlessly along the X axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p15 = srna.add_bool("tile_x", PROP_NONE);;
+  p15.sdna_negative("tile_flags", TEX_TILE_X_OFF);
+  p15.label("Tile X").description("Repeat seamlessly along the X axis");
+  p15.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_y", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, "tile_flags", TEX_TILE_Y_OFF);
-  RNA_def_property_ui_text(prop, "Tile Y", "Repeat seamlessly along the Y axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p16 = srna.add_bool("tile_y", PROP_NONE);;
+  p16.sdna_negative("tile_flags", TEX_TILE_Y_OFF);
+  p16.label("Tile Y").description("Repeat seamlessly along the Y axis");
+  p16.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Polygon generator: side count in custom2, uniform Tiling count in custom1. */
-static void def_tex_polygon(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_polygon(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "sides", PROP_INT, PROP_NONE);
-  RNA_def_property_int_sdna(prop, nullptr, "custom2");
-  RNA_def_property_int_default(prop, 6);
-  RNA_def_property_range(prop, 3, 64);
-  RNA_def_property_ui_text(prop, "Sides", "Number of sides of the regular polygon");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p17 = srna.add_int("sides", PROP_NONE);;
+  p17.sdna("custom2");
+  p17.default_value(6);
+  p17.range(3, 64);
+  p17.label("Sides").description("Number of sides of the regular polygon");
+  p17.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tiling", PROP_INT, PROP_NONE);
-  RNA_def_property_int_sdna(prop, nullptr, "custom1");
-  RNA_def_property_int_default(prop, 1);
-  RNA_def_property_range(prop, 1, 64);
-  RNA_def_property_ui_text(
-      prop, "Tiling", "Number of uniform cells along each axis, each with one centered polygon");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p18 = srna.add_int("tiling", PROP_NONE);;
+  p18.sdna("custom1");
+  p18.default_value(1);
+  p18.range(1, 64);
+  p18.label("Tiling").description("Number of uniform cells along each axis, each with one centered polygon");
+  p18.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  RNA_def_struct_sdna_from(srna, "NodeTexBase", "storage");
+  srna.sdna_from("NodeTexBase", "storage");
 
-  prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "invert", 1);
-  RNA_def_property_ui_text(prop, "Invert", "Swap inside and outside: complement Mask and negate SDF");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p19 = srna.add_bool("invert", PROP_NONE);;
+  p19.sdna("invert", 1);
+  p19.label("Invert").description("Swap inside and outside: complement Mask and negate SDF");
+  p19.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_normal_blend(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_normal_blend(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem blend_modes[] = {
       {0, "WHITEOUT", 0, "Whiteout", "Sum XY detail and multiply Z"},
       {1, "REORIENTED", 0, "Reoriented", "Reoriented Normal Mapping blend"},
       {2, "UDN", 0, "UDN", "Unified Normal Distribution blend"},
       {3, "MIX", 0, "Mix", "Normalized linear interpolation"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  PropertyRNA *prop = RNA_def_property(srna, "blend_mode", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, blend_modes);
-  RNA_def_property_ui_text(prop, "Blend Mode", "How the two normal maps are combined");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p20 = srna.add_enum("blend_mode", PROP_NONE);;
+  p20.sdna("custom1");
+  p20.items(blend_modes);
+  p20.label("Blend Mode").description("How the two normal maps are combined");
+  p20.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Internal hidden validation node for the GPU multipass neighbor pipeline. */
-static void def_tex_gpu_test(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_gpu_test(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(prop, "Tileable", "Wrap neighbor reads periodically across the tile");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p21 = srna.add_bool("tileable", PROP_NONE);;
+  p21.sdna("custom1", 1);
+  p21.default_value(false);
+  p21.label("Tileable").description("Wrap neighbor reads periodically across the tile");
+  p21.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Blur filter: kernel type in custom1 (`eTex_BlurFilter`), Tileable flag in custom2 bit 0. */
-static void def_tex_blur(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_blur(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem filter_items[] = {
       {TEX_BLUR_BOX, "BOX", 0, "Box", "Uniform box filter"},
@@ -397,26 +383,24 @@ static void def_tex_blur(BlenderRNA * /*brna*/, StructRNA *srna)
       {TEX_BLUR_CATROM, "CATROM", 0, "Catrom", "Catmull-Rom cubic filter"},
       {TEX_BLUR_GAUSS, "GAUSSIAN", 0, "Gaussian", "Gaussian filter"},
       {TEX_BLUR_MITCH, "MITCH", 0, "Mitchell", "Mitchell-Netravali cubic filter"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  PropertyRNA *prop = RNA_def_property(srna, "filter_type", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, filter_items);
-  RNA_def_property_enum_default(prop, TEX_BLUR_GAUSS);
-  RNA_def_property_ui_text(prop, "Type", "Filter kernel used to weight the neighbor samples");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p22 = srna.add_enum("filter_type", PROP_NONE);;
+  p22.sdna("custom1");
+  p22.items(filter_items);
+  p22.default_value(TEX_BLUR_GAUSS);
+  p22.label("Type").description("Filter kernel used to weight the neighbor samples");
+  p22.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap the blur across the tile boundaries instead of clamping to them");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p23 = srna.add_bool("tileable", PROP_NONE);;
+  p23.sdna("custom2", TEX_TILE_ON);
+  p23.default_value(false);
+  p23.label("Tileable").description("Wrap the blur across the tile boundaries instead of clamping to them");
+  p23.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Filter (COM04): 3x3 kernel type in custom1 (`eTex_FilterType`), Tileable flag in custom2
  * bit 0. The enum ids match `CMPNodeFilterMethod` (`CMP_NODE_FILTER_*`) of the compositor. */
-static void def_tex_filter(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_filter(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem filter_items[] = {
       {TEX_FILTER_SOFT, "SOFTEN", 0, "Soften", "3x3 smoothing kernel"},
@@ -435,55 +419,47 @@ static void def_tex_filter(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Diamond Sharpen",
        "A moderate sharpening filter"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  PropertyRNA *prop = RNA_def_property(srna, "filter_type", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, filter_items);
-  RNA_def_property_enum_default(prop, TEX_FILTER_SOFT);
-  RNA_def_property_ui_text(prop, "Type", "Filter kernel applied to the 3x3 neighborhood");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p24 = srna.add_enum("filter_type", PROP_NONE);;
+  p24.sdna("custom1");
+  p24.items(filter_items);
+  p24.default_value(TEX_FILTER_SOFT);
+  p24.label("Type").description("Filter kernel applied to the 3x3 neighborhood");
+  p24.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap neighbor reads across the tile boundaries instead of clamping");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p25 = srna.add_bool("tileable", PROP_NONE);;
+  p25.sdna("custom2", TEX_TILE_ON);
+  p25.default_value(false);
+  p25.label("Tileable").description("Wrap neighbor reads across the tile boundaries instead of clamping");
+  p25.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Warp (WRP01): Color/Height/Intensity sockets and Tileable flag in custom2 bit 0. */
-static void def_tex_warp(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_warp(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop,
-      "Tileable",
-      "Wrap height taps and the displaced sample across the tile boundaries instead of clamping");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p26 = srna.add_bool("tileable", PROP_NONE);;
+  p26.sdna("custom2", TEX_TILE_ON);
+  p26.default_value(false);
+  p26.label("Tileable").description("Wrap height taps and the displaced sample across the tile boundaries instead of clamping");
+  p26.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Directional Warp (WRP02): Color/Displacement/Intensity/Angle sockets and Tileable flag in
  * custom2 bit 0. */
-static void def_tex_directional_warp(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_directional_warp(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop,
-      "Tileable",
-      "Wrap the displaced sample across the tile boundaries instead of clamping");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p27 = srna.add_bool("tileable", PROP_NONE);;
+  p27.sdna("custom2", TEX_TILE_ON);
+  p27.default_value(false);
+  p27.label("Tileable").description("Wrap the displaced sample across the tile boundaries instead of clamping");
+  p27.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Multi Directional Warp (WRP03): Color/Displacement/Intensity/Angle sockets, combination mode
  * in `custom1` (#eTex_MultiDirectionalWarpCombine), direction count packed in `custom2` bits
  * [4..11] and Tileable flag in `custom2` bit 0. The bit layout must match
  * `node_texture_multi_directional_warp_math.hh` and the GPU code generator. */
-static void def_tex_multi_directional_warp(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_multi_directional_warp(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem combine_items[] = {
       {TEX_MDW_COMBINE_AVERAGE,
@@ -501,42 +477,33 @@ static void def_tex_multi_directional_warp(BlenderRNA * /*brna*/, StructRNA *srn
        0,
        "Minimum",
        "Per-channel minimum of the directional samples (identity to Directional Warp when Directions is 1)"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "combine", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, combine_items);
-  RNA_def_property_enum_default(prop, TEX_MDW_COMBINE_AVERAGE);
-  RNA_def_property_ui_text(prop, "Combine", "Channel-wise combination of the directional samples");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p28 = srna.add_enum("combine", PROP_NONE);;
+  p28.sdna("custom1");
+  p28.items(combine_items);
+  p28.default_value(TEX_MDW_COMBINE_AVERAGE);
+  p28.label("Combine").description("Channel-wise combination of the directional samples");
+  p28.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "directions", PROP_INT, PROP_NONE);
-  RNA_def_property_int_funcs(prop,
-                             "rna_TextureNodeMultiDirectionalWarp_directions_get",
-                             "rna_TextureNodeMultiDirectionalWarp_directions_set",
-                             nullptr);
-  RNA_def_property_range(prop, 1, 16);
-  RNA_def_property_int_default(prop, 4);
-  RNA_def_property_ui_text(prop,
-                           "Directions",
-                           "Number of equally spaced directional samples around the base Angle");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p29 = srna.add_int("directions", PROP_NONE);;
+  p29.funcs("rna_TextureNodeMultiDirectionalWarp_directions_get", "rna_TextureNodeMultiDirectionalWarp_directions_set", nullptr);
+  p29.range(1, 16);
+  p29.default_value(4);
+  p29.label("Directions").description("Number of equally spaced directional samples around the base Angle");
+  p29.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop,
-      "Tileable",
-      "Wrap the displaced samples across the tile boundaries instead of clamping");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p30 = srna.add_bool("tileable", PROP_NONE);;
+  p30.sdna("custom2", TEX_TILE_ON);
+  p30.default_value(false);
+  p30.label("Tileable").description("Wrap the displaced samples across the tile boundaries instead of clamping");
+  p30.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Distance Transform (DST01): Mask/Threshold sockets, units in `custom1` low bits
  * (#eTex_DistanceTransformUnits) and Tileable flag in `custom2` bit 0. The bit layout must
  * match `node_texture_distance_transform_math.hh` and the GPU code generator. */
-static void def_tex_distance_transform(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_distance_transform(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem units_items[] = {
       {TEX_DT_UNITS_PIXELS,
@@ -549,31 +516,26 @@ static void def_tex_distance_transform(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Normalized",
        "Distance divided by the domain maximum (empty mask returns 1)"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "units", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, units_items);
-  RNA_def_property_enum_funcs(prop,
-                              "rna_TextureNodeDistanceTransform_units_get",
-                              "rna_TextureNodeDistanceTransform_units_set",
-                              nullptr);
-  RNA_def_property_enum_default(prop, TEX_DT_UNITS_PIXELS);
-  RNA_def_property_ui_text(prop, "Units", "Output distance units");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p31 = srna.add_enum("units", PROP_NONE);;
+  p31.items(units_items);
+  p31.funcs("rna_TextureNodeDistanceTransform_units_get", "rna_TextureNodeDistanceTransform_units_set", nullptr);
+  p31.default_value(TEX_DT_UNITS_PIXELS);
+  p31.label("Units").description("Output distance units");
+  p31.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap the distance transform across the tile boundaries");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p32 = srna.add_bool("tileable", PROP_NONE);;
+  p32.sdna("custom2", TEX_TILE_ON);
+  p32.default_value(false);
+  p32.label("Tileable").description("Wrap the distance transform across the tile boundaries");
+  p32.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Auto Levels (MSK04): Color socket, method in `custom1` bit 0 (#eTex_AutoLevelsMethod) and
  * Clamp Output flag in `custom2` bit 0. The bit layout matches
  * `node_texture_auto_levels_math.hh` and the GPU code generator. */
-static void def_tex_auto_levels(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_auto_levels(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem method_items[] = {
       {TEX_AUTO_LEVELS_LUMINANCE,
@@ -586,28 +548,23 @@ static void def_tex_auto_levels(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Channel",
        "Normalize every RGB channel with its own global range"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "method", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, method_items);
-  RNA_def_property_enum_funcs(prop,
-                              "rna_TextureNodeAutoLevels_method_get",
-                              "rna_TextureNodeAutoLevels_method_set",
-                              nullptr);
-  RNA_def_property_enum_default(prop, TEX_AUTO_LEVELS_LUMINANCE);
-  RNA_def_property_ui_text(prop, "Method", "How the global normalization range is computed");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p33 = srna.add_enum("method", PROP_NONE);;
+  p33.items(method_items);
+  p33.funcs("rna_TextureNodeAutoLevels_method_get", "rna_TextureNodeAutoLevels_method_set", nullptr);
+  p33.default_value(TEX_AUTO_LEVELS_LUMINANCE);
+  p33.label("Method").description("How the global normalization range is computed");
+  p33.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "clamp_output", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", 1);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Clamp Output", "Clamp the normalized RGB values to the 0..1 range");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p34 = srna.add_bool("clamp_output", PROP_NONE);;
+  p34.sdna("custom2", 1);
+  p34.default_value(false);
+  p34.label("Clamp Output").description("Clamp the normalized RGB values to the 0..1 range");
+  p34.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_bevel(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_bevel(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem profile_items[] = {
       {TEX_BEVEL_PROFILE_LINEAR,
@@ -625,105 +582,100 @@ static void def_tex_bevel(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Round",
        "Circular bevel ramp from the edge to the interior"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  PropertyRNA *prop = RNA_def_property(srna, "profile", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, profile_items);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_default(prop, TEX_BEVEL_PROFILE_LINEAR);
-  RNA_def_property_ui_text(prop, "Profile", "Shape of the bevel ramp");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p35 = srna.add_enum("profile", PROP_NONE);;
+  p35.items(profile_items);
+  p35.sdna("custom1");
+  p35.default_value(TEX_BEVEL_PROFILE_LINEAR);
+  p35.label("Profile").description("Shape of the bevel ramp");
+  p35.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, true);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap the bevel distance across the tile boundaries");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p36 = srna.add_bool("tileable", PROP_NONE);;
+  p36.sdna("custom2", TEX_TILE_ON);
+  p36.default_value(true);
+  p36.label("Tileable").description("Wrap the bevel distance across the tile boundaries");
+  p36.update(NC_NODE | NA_EDITED, "rna_Node_update");
   /* Bits 4-5 of custom2, see texture_bevel::Direction. */
   static const EnumPropertyItem directions[] = {
       {0, "SIGNED", 0, "Signed", "Negative distance bevels inward and positive distance outward"},
       {16, "INSIDE", 0, "Inside", "Bevel inward from the mask edge"},
       {32, "OUTSIDE", 0, "Outside", "Bevel outward from the mask edge"},
       {48, "BOTH", 0, "Both", "Center the ramp on the mask edge"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  prop = RNA_def_property(srna, "direction", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_bitflag_sdna(prop, nullptr, "custom2");
-  RNA_def_property_enum_items(prop, directions);
-  RNA_def_property_enum_default(prop, 0);
-  RNA_def_property_ui_text(prop, "Direction", "Which side of the mask receives the bevel");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p37 = srna.add_enum("direction", PROP_NONE);;
+  p37.sdna_bitflag("custom2");
+  p37.items(directions);
+  p37.default_value(0);
+  p37.label("Direction").description("Which side of the mask receives the bevel");
+  p37.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "distance", PROP_FLOAT, PROP_NONE);
-  RNA_def_property_float_sdna(prop, nullptr, "custom3");
-  RNA_def_property_float_default(prop, 0.2f);
-  RNA_def_property_range(prop, -1.0f, 1.0f);
-  RNA_def_property_ui_range(prop, -0.5f, 0.5f, 0.01f, 4);
-  RNA_def_property_ui_text(prop, "Distance", "Width in UV units, only Signed uses the sign, zero keeps the mask");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p38 = srna.add_float("distance", PROP_NONE);;
+  p38.sdna("custom3");
+  p38.default_value(0.2f);
+  p38.range(-1.0f, 1.0f);
+  p38.soft_range(-0.5f, 0.5f).step(0.01f).precision(4);
+  p38.label("Distance").description("Width in UV units, only Signed uses the sign, zero keeps the mask");
+  p38.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "smoothing", PROP_FLOAT, PROP_NONE);
-  RNA_def_property_float_sdna(prop, nullptr, "custom4");
-  RNA_def_property_range(prop, 0.0f, 1.0f);
-  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.1f, 4);
-  RNA_def_property_ui_text(prop, "Smoothing", "Blur radius as a fraction of the bevel width");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p39 = srna.add_float("smoothing", PROP_NONE);;
+  p39.sdna("custom4");
+  p39.range(0.0f, 1.0f);
+  p39.soft_range(0.0f, 1.0f).step(0.1f).precision(4);
+  p39.label("Smoothing").description("Blur radius as a fraction of the bevel width");
+  p39.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
   static const EnumPropertyItem corners[] = {
       {0, "ROUND", 0, "Round", "Euclidean distance"},
       {2, "ANGULAR", 0, "Angular", "Square distance kernel"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  prop = RNA_def_property(srna, "corner_type", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_bitflag_sdna(prop, nullptr, "custom2");
-  RNA_def_property_enum_items(prop, corners);
-  RNA_def_property_ui_text(prop, "Corner Type", "Distance kernel for signed bevels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p40 = srna.add_enum("corner_type", PROP_NONE);;
+  p40.sdna_bitflag("custom2");
+  p40.items(corners);
+  p40.label("Corner Type").description("Distance kernel for signed bevels");
+  p40.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "use_non_uniform_blur", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", 4);
-  RNA_def_property_boolean_default(prop, true);
-  RNA_def_property_ui_text(prop, "Use Non-Uniform Blur", "Concentrate smoothing on the bevel slope");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p41 = srna.add_bool("use_non_uniform_blur", PROP_NONE);;
+  p41.sdna("custom2", 4);
+  p41.default_value(true);
+  p41.label("Use Non-Uniform Blur").description("Concentrate smoothing on the bevel slope");
+  p41.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "use_custom_curve", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", 8);
-  RNA_def_property_boolean_default(prop, true);
-  RNA_def_property_ui_text(prop, "Use Custom Curve", "Shape the ramp with two cubic Bezier control heights");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p42 = srna.add_bool("use_custom_curve", PROP_NONE);;
+  p42.sdna("custom2", 8);
+  p42.default_value(true);
+  p42.label("Use Custom Curve").description("Shape the ramp with two cubic Bezier control heights");
+  p42.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
 }
 
 /** Edge Detect uses custom1 for inversion and custom2 for periodic sampling. */
-static void def_tex_edge_detect(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_edge_detect(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, true);
-  RNA_def_property_ui_text(prop, "Tileable", "Wrap samples across tile boundaries");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p43 = srna.add_bool("tileable", PROP_NONE);;
+  p43.sdna("custom2", TEX_TILE_ON);
+  p43.default_value(true);
+  p43.label("Tileable").description("Wrap samples across tile boundaries");
+  p43.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
-  RNA_def_property_ui_text(prop, "Invert", "Swap black and white in the edge mask");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p44 = srna.add_bool("invert", PROP_NONE);;
+  p44.sdna("custom1", 1);
+  p44.label("Invert").description("Swap black and white in the edge mask");
+  p44.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_dirt(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_dirt(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap AO, cavity and noise taps across the tile boundaries");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p45 = srna.add_bool("tileable", PROP_NONE);;
+  p45.sdna("custom2", TEX_TILE_ON);
+  p45.default_value(false);
+  p45.label("Tileable").description("Wrap AO, cavity and noise taps across the tile boundaries");
+  p45.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Flood Fill (REG01): Mask/Threshold sockets, connectivity in `custom1` low bit
  * (#eTex_FloodFillConnectivity) and Tileable flag in `custom2` bit 0. The bit layout must match
  * `node_texture_flood_fill_math.hh` and the GPU code generator. */
-static void def_tex_flood_fill(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_flood_fill(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem connectivity_items[] = {
       {TEX_FF_CONNECTIVITY_4,
@@ -736,31 +688,26 @@ static void def_tex_flood_fill(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "8",
        "Connect orthogonal and diagonal neighbours"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "connectivity", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, connectivity_items);
-  RNA_def_property_enum_funcs(prop,
-                              "rna_TextureNodeFloodFill_connectivity_get",
-                              "rna_TextureNodeFloodFill_connectivity_set",
-                              nullptr);
-  RNA_def_property_enum_default(prop, TEX_FF_CONNECTIVITY_4);
-  RNA_def_property_ui_text(prop, "Connectivity", "Neighbourhood used to connect region pixels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p46 = srna.add_enum("connectivity", PROP_NONE);;
+  p46.items(connectivity_items);
+  p46.funcs("rna_TextureNodeFloodFill_connectivity_get", "rna_TextureNodeFloodFill_connectivity_set", nullptr);
+  p46.default_value(TEX_FF_CONNECTIVITY_4);
+  p46.label("Connectivity").description("Neighbourhood used to connect region pixels");
+  p46.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap the flood fill across the tile boundaries");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p47 = srna.add_bool("tileable", PROP_NONE);;
+  p47.sdna("custom2", TEX_TILE_ON);
+  p47.default_value(false);
+  p47.label("Tileable").description("Wrap the flood fill across the tile boundaries");
+  p47.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Flood Fill to Random Color (REG02): Mask/Threshold/Seed/Background sockets, connectivity in
  * `custom1` low bit (#eTex_FloodFillConnectivity) and Tileable flag in `custom2` bit 0. The bit
  * layout must match `node_texture_flood_fill_math.hh` and the GPU code generator. */
-static void def_tex_flood_fill_random_color(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_flood_fill_random_color(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem connectivity_items[] = {
       {TEX_FF_CONNECTIVITY_4,
@@ -773,30 +720,25 @@ static void def_tex_flood_fill_random_color(BlenderRNA * /*brna*/, StructRNA *sr
        0,
        "8",
        "Connect orthogonal and diagonal neighbours"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "connectivity", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, connectivity_items);
-  RNA_def_property_enum_funcs(prop,
-                              "rna_TextureNodeFloodFill_connectivity_get",
-                              "rna_TextureNodeFloodFill_connectivity_set",
-                              nullptr);
-  RNA_def_property_enum_default(prop, TEX_FF_CONNECTIVITY_4);
-  RNA_def_property_ui_text(prop, "Connectivity", "Neighbourhood used to connect region pixels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p48 = srna.add_enum("connectivity", PROP_NONE);;
+  p48.items(connectivity_items);
+  p48.funcs("rna_TextureNodeFloodFill_connectivity_get", "rna_TextureNodeFloodFill_connectivity_set", nullptr);
+  p48.default_value(TEX_FF_CONNECTIVITY_4);
+  p48.label("Connectivity").description("Neighbourhood used to connect region pixels");
+  p48.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap the flood fill across the tile boundaries");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p49 = srna.add_bool("tileable", PROP_NONE);;
+  p49.sdna("custom2", TEX_TILE_ON);
+  p49.default_value(false);
+  p49.label("Tileable").description("Wrap the flood fill across the tile boundaries");
+  p49.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Flood Fill to Gradient (REG03): reuses the REG01 connectivity enum (`custom1` bit 0),
  * Invert in `custom1` bit 1 and Tileable in `custom2` bit 0. */
-static void def_tex_flood_fill_gradient(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_flood_fill_gradient(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem connectivity_items[] = {
       {TEX_FF_CONNECTIVITY_4,
@@ -809,40 +751,33 @@ static void def_tex_flood_fill_gradient(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "8",
        "Connect orthogonal and diagonal neighbours"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "connectivity", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, connectivity_items);
-  RNA_def_property_enum_funcs(prop,
-                              "rna_TextureNodeFloodFill_connectivity_get",
-                              "rna_TextureNodeFloodFill_connectivity_set",
-                              nullptr);
-  RNA_def_property_enum_default(prop, TEX_FF_CONNECTIVITY_4);
-  RNA_def_property_ui_text(prop, "Connectivity", "Neighbourhood used to connect region pixels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p50 = srna.add_enum("connectivity", PROP_NONE);;
+  p50.items(connectivity_items);
+  p50.funcs("rna_TextureNodeFloodFill_connectivity_get", "rna_TextureNodeFloodFill_connectivity_set", nullptr);
+  p50.default_value(TEX_FF_CONNECTIVITY_4);
+  p50.label("Connectivity").description("Neighbourhood used to connect region pixels");
+  p50.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap the flood fill across the tile boundaries");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p51 = srna.add_bool("tileable", PROP_NONE);;
+  p51.sdna("custom2", TEX_TILE_ON);
+  p51.default_value(false);
+  p51.label("Tileable").description("Wrap the flood fill across the tile boundaries");
+  p51.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_funcs(prop,
-                                 "rna_TextureNodeFloodFillGradient_invert_get",
-                                 "rna_TextureNodeFloodFillGradient_invert_set");
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(prop, "Invert", "Invert the normalized gradient inside each region");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p52 = srna.add_bool("invert", PROP_NONE);;
+  p52.funcs("rna_TextureNodeFloodFillGradient_invert_get", "rna_TextureNodeFloodFillGradient_invert_set");
+  p52.default_value(false);
+  p52.label("Invert").description("Invert the normalized gradient inside each region");
+  p52.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Slope Blur (WRP04): Color/Slope/Intensity sockets, combination mode in `custom1`
  * (#eTex_SlopeBlurCombine), sample count packed in `custom2` bits [4..11] and Tileable flag in
  * `custom2` bit 0. The bit layout must match `node_texture_slope_blur_math.hh` and the GPU code
  * generator. */
-static void def_tex_slope_blur(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_slope_blur(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem combine_items[] = {
       {TEX_SB_COMBINE_AVERAGE,
@@ -860,42 +795,33 @@ static void def_tex_slope_blur(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Minimum",
        "Per-channel minimum of the iterative samples (identity when Samples is 1)"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "combine", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, combine_items);
-  RNA_def_property_enum_default(prop, TEX_SB_COMBINE_AVERAGE);
-  RNA_def_property_ui_text(prop, "Combine", "Channel-wise combination of the iterative samples");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p53 = srna.add_enum("combine", PROP_NONE);;
+  p53.sdna("custom1");
+  p53.items(combine_items);
+  p53.default_value(TEX_SB_COMBINE_AVERAGE);
+  p53.label("Combine").description("Channel-wise combination of the iterative samples");
+  p53.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "samples", PROP_INT, PROP_NONE);
-  RNA_def_property_int_funcs(prop,
-                             "rna_TextureNodeSlopeBlur_samples_get",
-                             "rna_TextureNodeSlopeBlur_samples_set",
-                             nullptr);
-  RNA_def_property_range(prop, 1, 64);
-  RNA_def_property_int_default(prop, 8);
-  RNA_def_property_ui_text(prop,
-                           "Samples",
-                           "Number of iterative samples taken along the slope gradient direction");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p54 = srna.add_int("samples", PROP_NONE);;
+  p54.funcs("rna_TextureNodeSlopeBlur_samples_get", "rna_TextureNodeSlopeBlur_samples_set", nullptr);
+  p54.range(1, 64);
+  p54.default_value(8);
+  p54.label("Samples").description("Number of iterative samples taken along the slope gradient direction");
+  p54.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop,
-      "Tileable",
-      "Wrap the slope taps and displaced samples across the tile boundaries instead of clamping");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p55 = srna.add_bool("tileable", PROP_NONE);;
+  p55.sdna("custom2", TEX_TILE_ON);
+  p55.default_value(false);
+  p55.label("Tileable").description("Wrap the slope taps and displaced samples across the tile boundaries instead of clamping");
+  p55.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Dilate/Erode filter: method (low 3 bits) and falloff curve (bits 4..7) packed in `custom1`
  * (`eTex_DilateErodeMethod`, `eTex_DilateFalloff`), and Tileable flag in custom2 bit 0. The bit
  * layout must match `node_texture_dilate_erode_math.hh` and the GPU code generator. */
-static void def_tex_dilate_erode(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_dilate_erode(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem method_items[] = {
       {TEX_DILATE_STEP,
@@ -918,7 +844,6 @@ static void def_tex_dilate_erode(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Feather",
        "Morphological distance feather mixed with a Gaussian blur"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
   static const EnumPropertyItem falloff_items[] = {
       {TEX_DILATE_FALLOFF_SMOOTH, "SMOOTH", 0, "Smooth", "Smooth falloff curve"},
@@ -931,87 +856,69 @@ static void def_tex_dilate_erode(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Inverse Square",
        "Inverse quadratic falloff curve"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  PropertyRNA *prop = RNA_def_property(srna, "method", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, method_items);
-  RNA_def_property_enum_funcs(prop,
-                              "rna_TextureNodeDilateErode_method_get",
-                              "rna_TextureNodeDilateErode_method_set",
-                              nullptr);
-  RNA_def_property_enum_default(prop, TEX_DILATE_STEP);
-  RNA_def_property_ui_text(prop, "Method", "Morphological operator used to dilate or erode");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p56 = srna.add_enum("method", PROP_NONE);;
+  p56.items(method_items);
+  p56.funcs("rna_TextureNodeDilateErode_method_get", "rna_TextureNodeDilateErode_method_set", nullptr);
+  p56.default_value(TEX_DILATE_STEP);
+  p56.label("Method").description("Morphological operator used to dilate or erode");
+  p56.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "falloff", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_items(prop, falloff_items);
-  RNA_def_property_enum_funcs(prop,
-                              "rna_TextureNodeDilateErode_falloff_get",
-                              "rna_TextureNodeDilateErode_falloff_set",
-                              nullptr);
-  RNA_def_property_enum_default(prop, TEX_DILATE_FALLOFF_SMOOTH);
-  RNA_def_property_ui_text(prop, "Falloff", "Falloff curve of the Feather method");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p57 = srna.add_enum("falloff", PROP_NONE);;
+  p57.items(falloff_items);
+  p57.funcs("rna_TextureNodeDilateErode_falloff_get", "rna_TextureNodeDilateErode_falloff_set", nullptr);
+  p57.default_value(TEX_DILATE_FALLOFF_SMOOTH);
+  p57.label("Falloff").description("Falloff curve of the Feather method");
+  p57.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Wrap the morphological window across the tile boundaries");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p58 = srna.add_bool("tileable", PROP_NONE);;
+  p58.sdna("custom2", TEX_TILE_ON);
+  p58.default_value(false);
+  p58.label("Tileable").description("Wrap the morphological window across the tile boundaries");
+  p58.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_levels(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_levels(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "clamp_output", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
-  RNA_def_property_boolean_default(prop, true);
-  RNA_def_property_ui_text(prop,
-                           "Clamp",
-                           "Clamp the normalized input to the 0-1 range before gamma and "
+  auto p59 = srna.add_bool("clamp_output", PROP_NONE);;
+  p59.sdna("custom1", 1);
+  p59.default_value(true);
+  p59.label("Clamp").description("Clamp the normalized input to the 0-1 range before gamma and "
                            "output remapping");
-  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  p59.animatable(false);
+  p59.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_scatter(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_scatter(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop;
-  prop = RNA_def_property(srna, "pattern_inputs", PROP_INT, PROP_NONE);
-  RNA_def_property_int_funcs(prop,
-                             "rna_TextureNodeDistributor_pattern_inputs_get",
-                             "rna_TextureNodeDistributor_pattern_inputs_set",
-                             nullptr);
-  RNA_def_property_range(prop, 1, 16);
-  RNA_def_property_int_default(prop, 1);
-  RNA_def_property_ui_text(
-      prop, "Patterns", "Number of connected Pattern inputs shared by the stamps (1..16)");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p60 = srna.add_int("pattern_inputs", PROP_NONE);;
+  p60.funcs("rna_TextureNodeDistributor_pattern_inputs_get", "rna_TextureNodeDistributor_pattern_inputs_set", nullptr);
+  p60.range(1, 16);
+  p60.default_value(1);
+  p60.label("Patterns").description("Number of connected Pattern inputs shared by the stamps (1..16)");
+  p60.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "use_normal", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
-  RNA_def_property_ui_text(prop, "Normal", "Enable per-pattern normal maps and output");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p61 = srna.add_bool("use_normal", PROP_NONE);;
+  p61.sdna("custom1", 1);
+  p61.label("Normal").description("Enable per-pattern normal maps and output");
+  p61.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "use_height", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 2);
-  RNA_def_property_ui_text(prop, "Height", "Enable per-pattern height maps and output");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p62 = srna.add_bool("use_height", PROP_NONE);;
+  p62.sdna("custom1", 2);
+  p62.label("Height").description("Enable per-pattern height maps and output");
+  p62.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop,
-      "Tileable",
-      "Repeat the candidate centers, the random stream and the pattern/mask sampling seamlessly "
+  auto p63 = srna.add_bool("tileable", PROP_NONE);;
+  p63.sdna("custom2", TEX_TILE_ON);
+  p63.default_value(false);
+  p63.label("Tileable").description("Repeat the candidate centers, the random stream and the pattern/mask sampling seamlessly "
       "with a period of two coordinate units");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  p63.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Pattern generator: pattern selector stored in custom1, curated Shape motif in custom2, and all
  * other settings are sockets. */
-static void def_tex_pattern(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_pattern(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem pattern_items[] = {
       {TEX_PATTERN_CHECKER, "CHECKER", 0, "Checker", "Alternating square cells"},
@@ -1048,7 +955,6 @@ static void def_tex_pattern(BlenderRNA * /*brna*/, StructRNA *srna)
        0,
        "Motif",
        "Ornamental Shape motif repeated once per cell"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
   static const EnumPropertyItem motif_items[] = {
       {TEX_PATTERN_MOTIF_CIRCLE, "CIRCLE", 0, "Circle", "Circular medallion motif"},
@@ -1059,101 +965,100 @@ static void def_tex_pattern(BlenderRNA * /*brna*/, StructRNA *srna)
       {TEX_PATTERN_MOTIF_RING, "RING", 0, "Ring", "Ring motif"},
       {TEX_PATTERN_MOTIF_CRESCENT, "CRESCENT", 0, "Crescent", "Crescent moon motif"},
       {TEX_PATTERN_MOTIF_ARROW, "ARROW", 0, "Arrow", "Arrow motif"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  PropertyRNA *prop = RNA_def_property(srna, "pattern", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, pattern_items);
-  RNA_def_property_enum_default(prop, TEX_PATTERN_CHECKER);
-  RNA_def_property_ui_text(prop, "Pattern", "Tiling pattern generated by the node");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p64 = srna.add_enum("pattern", PROP_NONE);;
+  p64.sdna("custom1");
+  p64.items(pattern_items);
+  p64.default_value(TEX_PATTERN_CHECKER);
+  p64.label("Pattern").description("Tiling pattern generated by the node");
+  p64.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "motif", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
-  RNA_def_property_enum_items(prop, motif_items);
-  RNA_def_property_enum_default(prop, TEX_PATTERN_MOTIF_STAR);
-  RNA_def_property_ui_text(prop,
-                           "Motif",
-                           "Curated Shape figure reused by the Motif pattern family");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p65 = srna.add_enum("motif", PROP_NONE);;
+  p65.sdna("custom2");
+  p65.items(motif_items);
+  p65.default_value(TEX_PATTERN_MOTIF_STAR);
+  p65.label("Motif").description("Curated Shape figure reused by the Motif pattern family");
+  p65.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_value_scan(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_value_scan(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "invert_position", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(prop, "Invert Position", "Mirror the Position value (0.9 behaves like 0.1)");
-  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  srna.add_bool("invert_position", PROP_NONE)
+      .sdna("custom1", 1)
+      .default_value(false)
+      .label("Invert Position")
+      .description("Mirror the Position value (0.9 behaves like 0.1)")
+      .animatable(false)
+      .update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_texture(BlenderRNA * /*brna*/, StructRNA *srna)
+
+static void def_texture(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop;
+  srna.add_pointer("texture")
+      .sdna("id")
+      .struct_type("Texture")
+      .editable()
+      .overridable_library()
+      .label("Texture")
+      .update(NC_NODE | NA_EDITED, "rna_Node_update_relations");
 
-  prop = RNA_def_property(srna, "texture", PROP_POINTER, PROP_NONE);
-  RNA_def_property_pointer_sdna(prop, nullptr, "id");
-  RNA_def_property_struct_type(prop, "Texture");
-  RNA_def_property_flag(prop, PROP_EDITABLE);
-  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
-  RNA_def_property_ui_text(prop, "Texture", "");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
-
+  srna.add_int("node_output")
+      .sdna("custom1")
+      .label("Node Output")
+      .description("For node-based textures, which output node to use")
+      .update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_combsep_color(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_combsep_color(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop;
 
-  prop = RNA_def_property(srna, "mode", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, rna_enum_node_combsep_color_items);
-  RNA_def_property_ui_text(prop, "Mode", "Mode of color processing");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_socket_update");
+  auto p69 = srna.add_enum("mode", PROP_NONE);;
+  p69.sdna("custom1");
+  p69.items(rna_enum_node_combsep_color_items);
+  p69.label("Mode").description("Mode of color processing");
+  p69.update(NC_NODE | NA_EDITED, "rna_Node_socket_update");
 }
 
-static void def_texture_channel(StructRNA *srna, const bool parameter)
+static void def_texture_channel(rna::StructBuilder srna, const bool parameter)
 {
   static const EnumPropertyItem channels[] = {
       {0, "COLOR", 0, "Color", "RGBA color"},
       {1, "FLOAT", 0, "Float", "Scalar value"},
       {2, "VECTOR", 0, "Vector", "Three components"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
-  PropertyRNA *prop = RNA_def_property(srna, "socket_type", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
-  RNA_def_property_enum_items(prop, channels);
-  RNA_def_property_ui_text(prop, "Type", "Socket published in the Shader Editor");
-  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p70 = srna.add_enum("socket_type", PROP_NONE);;
+  p70.sdna("custom2");
+  p70.items(channels);
+  p70.label("Type").description("Socket published in the Shader Editor");
+  p70.animatable(false);
+  p70.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
   if (parameter) {
-    prop = RNA_def_property(srna, "min_value", PROP_FLOAT, PROP_NONE);
-    RNA_def_property_float_sdna(prop, nullptr, "custom3");
-    RNA_def_property_ui_text(prop, "Min", "Minimum when Min is less than Max");
-    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-    prop = RNA_def_property(srna, "max_value", PROP_FLOAT, PROP_NONE);
-    RNA_def_property_float_sdna(prop, nullptr, "custom4");
-    RNA_def_property_ui_text(prop, "Max", "Maximum when Min is less than Max");
-    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+    auto p71 = srna.add_float("min_value", PROP_NONE);;
+    p71.sdna("custom3");
+    p71.label("Min").description("Minimum when Min is less than Max");
+    p71.update(NC_NODE | NA_EDITED, "rna_Node_update");
+    auto p72 = srna.add_float("max_value", PROP_NONE);;
+    p72.sdna("custom4");
+    p72.label("Max").description("Maximum when Min is less than Max");
+    p72.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-    prop = RNA_def_property(srna, "parameter_name", PROP_STRING, PROP_NONE);
-    RNA_def_property_string_sdna(prop, nullptr, "label");
-    RNA_def_property_ui_text(prop, "Name", "Name of the shader input");
-    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+    auto p73 = srna.add_string("parameter_name", PROP_NONE);;
+    p73.sdna("label");
+    p73.label("Name").description("Name of the shader input");
+    p73.update(NC_NODE | NA_EDITED, "rna_Node_update");
   }
 }
 
-static void def_texture_parameter(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_texture_parameter(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   def_texture_channel(srna, true);
 }
 
-static void def_tex_output(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_output(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop;
 
   static const EnumPropertyItem sizes[] = {
       {128, "128", 0, "128 x 128", ""},
@@ -1163,68 +1068,63 @@ static void def_tex_output(BlenderRNA * /*brna*/, StructRNA *srna)
       {2048, "2048", 0, "2048 x 2048", ""},
       {4096, "4096", 0, "4096 x 4096", ""},
       {-1, "CUSTOM", 0, "Custom", "Set independent width and height"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
   def_texture_channel(srna, false);
-  RNA_def_struct_sdna_from(srna, "TexNodeOutput", "storage");
+  srna.sdna_from("TexNodeOutput", "storage");
 
-  prop = RNA_def_property(srna, "resolution", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "resolution");
-  RNA_def_property_enum_items(prop, sizes);
-  RNA_def_property_enum_default(prop, 0);
-  RNA_def_property_ui_text(
-      prop, "Resolution", "Output resolution used for visualization and generation");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p74 = srna.add_enum("resolution", PROP_NONE);;
+  p74.sdna("resolution");
+  p74.items(sizes);
+  p74.default_value(0);
+  p74.label("Resolution").description("Output resolution used for visualization and generation");
+  p74.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "resolution_x", PROP_INT, PROP_PIXEL);
-  RNA_def_property_int_funcs(prop, "rna_TexOutput_x_get", "rna_TexOutput_x_set", nullptr);
-  RNA_def_property_range(prop, 1, 4096);
-  RNA_def_property_int_default(prop, 512);
-  RNA_def_property_ui_text(prop, "Width", "Output width in pixels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p75 = srna.add_int("resolution_x", PROP_PIXEL);;
+  p75.funcs("rna_TexOutput_x_get", "rna_TexOutput_x_set", nullptr);
+  p75.range(1, 4096);
+  p75.default_value(512);
+  p75.label("Width").description("Output width in pixels");
+  p75.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "resolution_y", PROP_INT, PROP_PIXEL);
-  RNA_def_property_int_funcs(prop, "rna_TexOutput_y_get", "rna_TexOutput_y_set", nullptr);
-  RNA_def_property_range(prop, 1, 4096);
-  RNA_def_property_int_default(prop, 512);
-  RNA_def_property_ui_text(prop, "Height", "Output height in pixels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p76 = srna.add_int("resolution_y", PROP_PIXEL);;
+  p76.funcs("rna_TexOutput_y_get", "rna_TexOutput_y_set", nullptr);
+  p76.range(1, 4096);
+  p76.default_value(512);
+  p76.label("Height").description("Output height in pixels");
+  p76.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "resolution_lock", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "resolution_lock", 1);
-  RNA_def_property_ui_text(
-      prop, "Resolution Lock", "Keep the aspect ratio while editing the custom resolution");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p77 = srna.add_bool("resolution_lock", PROP_NONE);;
+  p77.sdna("resolution_lock", 1);
+  p77.label("Resolution Lock").description("Keep the aspect ratio while editing the custom resolution");
+  p77.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "filepath", PROP_STRING, PROP_NONE);
-  RNA_def_property_string_sdna(prop, nullptr, "name");
-  RNA_def_property_ui_text(prop, "Output Name", "");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p78 = srna.add_string("filepath", PROP_NONE);;
+  p78.sdna("name");
+  p78.label("Output Name").description("");
+  p78.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Tileable controls for the procedural texture generators (stored in the embedded #Tex). */
-static void def_tex_proc_tile(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_proc_tile(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop;
-  RNA_def_struct_sdna_from(srna, "Tex", "storage");
+  srna.sdna_from("Tex", "storage");
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "tile_flags", TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Generate a periodic texture that repeats seamlessly");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p79 = srna.add_bool("tileable", PROP_NONE);;
+  p79.sdna("tile_flags", TEX_TILE_ON);
+  p79.default_value(false);
+  p79.label("Tileable").description("Generate a periodic texture that repeats seamlessly");
+  p79.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_x", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, "tile_flags", TEX_TILE_X_OFF);
-  RNA_def_property_ui_text(prop, "Tile X", "Repeat seamlessly along the X axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p80 = srna.add_bool("tile_x", PROP_NONE);;
+  p80.sdna_negative("tile_flags", TEX_TILE_X_OFF);
+  p80.label("Tile X").description("Repeat seamlessly along the X axis");
+  p80.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_y", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, "tile_flags", TEX_TILE_Y_OFF);
-  RNA_def_property_ui_text(prop, "Tile Y", "Repeat seamlessly along the Y axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p81 = srna.add_bool("tile_y", PROP_NONE);;
+  p81.sdna_negative("tile_flags", TEX_TILE_Y_OFF);
+  p81.label("Tile Y").description("Repeat seamlessly along the Y axis");
+  p81.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 static const EnumPropertyItem tex_node_image_interpolation_items[] = {
@@ -1232,239 +1132,218 @@ static const EnumPropertyItem tex_node_image_interpolation_items[] = {
     {SHD_INTERP_CLOSEST, "Closest", 0, "Closest", "No interpolation (sample closest texel)"},
     {SHD_INTERP_CUBIC, "Cubic", 0, "Cubic", "Cubic interpolation"},
     {SHD_INTERP_SMART, "Smart", 0, "Smart", "Bicubic when magnifying, else bilinear"},
-    {0, nullptr, 0, nullptr, nullptr},
 };
 
-static void def_tex_image(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_image(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop;
 
-  prop = RNA_def_property(srna, "image", PROP_POINTER, PROP_NONE);
-  RNA_def_property_pointer_sdna(prop, nullptr, "id");
-  RNA_def_property_struct_type(prop, "Image");
-  RNA_def_property_flag(prop, PROP_EDITABLE);
-  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
-  RNA_def_property_ui_text(prop, "Image", "");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-  RNA_def_property_pointer_funcs(
-      prop, nullptr, nullptr, nullptr, "rna_Image_no_renderresult_or_viewer_poll");
+  auto p82 = srna.add_pointer("image", PROP_NONE);;
+  p82.sdna("id");
+  p82.struct_type("Image");
+  p82.editable();
+  p82.overridable_library();
+  p82.label("Image").description("");
+  p82.update(NC_NODE | NA_EDITED, "rna_TextureNodeImage_image_update");
+  p82.funcs(nullptr, nullptr, nullptr, "rna_Image_no_renderresult_or_viewer_poll");
 
-  prop = RNA_def_property(srna, "interpolation", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
-  RNA_def_property_enum_items(prop, tex_node_image_interpolation_items);
-  RNA_def_property_ui_text(prop, "Interpolation", "Texture interpolation");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p83 = srna.add_enum("interpolation", PROP_NONE);;
+  p83.sdna("custom1");
+  p83.items(tex_node_image_interpolation_items);
+  p83.label("Interpolation").description("Texture interpolation");
+  p83.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "extension", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "custom2");
-  RNA_def_property_enum_items(prop, prop_image_extension);
-  RNA_def_property_ui_text(
-      prop, "Extension", "How the image is extrapolated past its original bounds");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p84 = srna.add_enum("extension", PROP_NONE);;
+  p84.sdna("custom2");
+  p84.items(prop_image_extension);
+  p84.label("Extension").description("How the image is extrapolated past its original bounds");
+  p84.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "image_user", PROP_POINTER, PROP_NONE);
-  RNA_def_property_pointer_sdna(prop, nullptr, "storage");
-  RNA_def_property_struct_type(prop, "ImageUser");
-  RNA_def_property_ui_text(
-      prop, "Image User", "Parameters defining the image duration, offset and related settings");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p85 = srna.add_pointer("image_user", PROP_NONE);;
+  p85.sdna("storage");
+  p85.struct_type("ImageUser");
+  p85.label("Image User").description("Parameters defining the image duration, offset and related settings");
+  p85.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_image_output(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_image_output(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop;
-  FunctionRNA *func;
-  PropertyRNA *parm;
 
   static const EnumPropertyItem color_space_items[] = {
       {0, "SRGB", 0, "sRGB", "Store color data encoded in sRGB"},
       {1, "NON_COLOR", 0, "Non-Color", "Store linear data without color transform"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
   static const EnumPropertyItem update_mode_items[] = {
       {0, "MANUAL", 0, "Manual", "Bake only when requested (automatic update is reserved)"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  prop = RNA_def_property(srna, "image", PROP_POINTER, PROP_NONE);
-  RNA_def_property_pointer_sdna(prop, nullptr, "id");
-  RNA_def_property_struct_type(prop, "Image");
-  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
-  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
-  RNA_def_property_ui_text(prop, "Image", "Baked image data-block");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-  RNA_def_property_pointer_funcs(prop,
-                                 "rna_TextureNodeImageOutput_image_get",
-                                 "rna_TextureNodeImageOutput_image_set",
-                                 nullptr,
-                                 "rna_Image_no_renderresult_or_viewer_poll");
+  auto p86 = srna.add_pointer("image", PROP_NONE);;
+  p86.sdna("id");
+  p86.struct_type("Image");
+  p86.editable().id_refcount();
+  p86.overridable_library();
+  p86.label("Image").description("Baked image data-block");
+  p86.update(NC_NODE | NA_EDITED, "rna_Node_update");
+  p86.funcs("rna_TextureNodeImageOutput_image_get", "rna_TextureNodeImageOutput_image_set", nullptr, "rna_Image_no_renderresult_or_viewer_poll");
 
-  RNA_def_struct_sdna_from(srna, "TexNodeImageOutput", "storage");
+  srna.sdna_from("TexNodeImageOutput", "storage");
 
-  prop = RNA_def_property(srna, "width", PROP_INT, PROP_UNSIGNED);
-  RNA_def_property_int_sdna(prop, nullptr, "width");
-  RNA_def_property_range(prop, 1, 65536);
-  RNA_def_property_int_funcs(prop, nullptr, "rna_TextureNodeImageOutput_width_set", nullptr);
-  RNA_def_property_ui_text(prop, "Width", "Image width in pixels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p87 = srna.add_int("width", PROP_UNSIGNED);;
+  p87.sdna("width");
+  p87.range(1, 65536);
+  p87.funcs(nullptr, "rna_TextureNodeImageOutput_width_set", nullptr);
+  p87.label("Width").description("Image width in pixels");
+  p87.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "height", PROP_INT, PROP_UNSIGNED);
-  RNA_def_property_int_sdna(prop, nullptr, "height");
-  RNA_def_property_range(prop, 1, 65536);
-  RNA_def_property_int_funcs(prop, nullptr, "rna_TextureNodeImageOutput_height_set", nullptr);
-  RNA_def_property_ui_text(prop, "Height", "Image height in pixels");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p88 = srna.add_int("height", PROP_UNSIGNED);;
+  p88.sdna("height");
+  p88.range(1, 65536);
+  p88.funcs(nullptr, "rna_TextureNodeImageOutput_height_set", nullptr);
+  p88.label("Height").description("Image height in pixels");
+  p88.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "resolution_lock", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "resolution_lock", 1);
-  RNA_def_property_ui_text(prop, "Resolution Lock", "Keep the aspect ratio when changing resolution");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p89 = srna.add_bool("resolution_lock", PROP_NONE);;
+  p89.sdna("resolution_lock", 1);
+  p89.label("Resolution Lock").description("Keep the aspect ratio when changing resolution");
+  p89.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "color_space", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "color_space");
-  RNA_def_property_enum_items(prop, color_space_items);
-  RNA_def_property_enum_default(prop, 1);
-  RNA_def_property_ui_text(prop, "Color Space", "Color space of the baked image");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p90 = srna.add_enum("color_space", PROP_NONE);;
+  p90.sdna("color_space");
+  p90.items(color_space_items);
+  p90.default_value(1);
+  p90.label("Color Space").description("Color space of the baked image");
+  p90.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "use_float", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "use_float", 1);
-  RNA_def_property_boolean_default(prop, true);
-  RNA_def_property_ui_text(prop, "Float Buffer", "Store the baked image in a float buffer");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p91 = srna.add_bool("use_float", PROP_NONE);;
+  p91.sdna("use_float", 1);
+  p91.default_value(true);
+  p91.label("Float Buffer").description("Store the baked image in a float buffer");
+  p91.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "use_alpha", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "use_alpha", 1);
-  RNA_def_property_boolean_default(prop, true);
-  RNA_def_property_ui_text(prop, "Alpha", "Write the Alpha input into the image alpha channel");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p92 = srna.add_bool("use_alpha", PROP_NONE);;
+  p92.sdna("use_alpha", 1);
+  p92.default_value(true);
+  p92.label("Alpha").description("Write the Alpha input into the image alpha channel");
+  p92.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "z_offset", PROP_FLOAT, PROP_NONE);
-  RNA_def_property_float_sdna(prop, nullptr, "z_offset");
-  RNA_def_property_float_default(prop, 0.0f);
-  RNA_def_property_ui_text(prop, "Z Offset", "Z coordinate used to sample 3D procedural textures");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p93 = srna.add_float("z_offset", PROP_NONE);;
+  p93.sdna("z_offset");
+  p93.default_value(0.0f);
+  p93.label("Z Offset").description("Z coordinate used to sample 3D procedural textures");
+  p93.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "update_mode", PROP_ENUM, PROP_NONE);
-  RNA_def_property_enum_sdna(prop, nullptr, "update_mode");
-  RNA_def_property_enum_items(prop, update_mode_items);
-  RNA_def_property_enum_default(prop, 0);
-  RNA_def_property_ui_text(prop, "Update Mode", "When to update the baked image");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p94 = srna.add_enum("update_mode", PROP_NONE);;
+  p94.sdna("update_mode");
+  p94.items(update_mode_items);
+  p94.default_value(0);
+  p94.label("Update Mode").description("When to update the baked image");
+  p94.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  func = RNA_def_function(srna, "bake", "rna_TextureNodeImageOutput_bake");
-  RNA_def_function_ui_description(func, "Bake the connected procedural branch into the image");
-  RNA_def_function_flag(func, FUNC_USE_MAIN | FUNC_USE_CONTEXT | FUNC_USE_REPORTS);
-  parm = RNA_def_pointer(func, "image", "Image", "Image", "Baked image data-block");
-  RNA_def_function_return(func, parm);
+  auto f1 = srna.add_function("bake", "rna_TextureNodeImageOutput_bake");;
+  f1.description("Bake the connected procedural branch into the image");
+  f1.use_main().use_context().use_reports();
+  auto arg1 = f1.add_pointer("image").struct_type("Image").label("Image").description("Baked image data-block");;
+  arg1.output();
 }
 
-static void def_tex_bricks(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_bricks(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
-  PropertyRNA *prop;
 
-  prop = RNA_def_property(srna, "offset", PROP_FLOAT, PROP_NONE);
-  RNA_def_property_float_sdna(prop, nullptr, "custom3");
-  RNA_def_property_range(prop, 0.0f, 1.0f);
-  RNA_def_property_float_default(prop, 0.5f);
-  RNA_def_property_ui_text(
-      prop, "Offset Amount", "Determines the brick offset of the various rows");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p95 = srna.add_float("offset", PROP_NONE);;
+  p95.sdna("custom3");
+  p95.range(0.0f, 1.0f);
+  p95.default_value(0.5f);
+  p95.label("Offset Amount").description("Determines the brick offset of the various rows");
+  p95.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "offset_frequency", PROP_INT, PROP_NONE);
-  RNA_def_property_int_sdna(prop, nullptr, "custom1");
-  RNA_def_property_range(prop, 2, 99);
-  RNA_def_property_ui_text(prop, "Offset Frequency", "Offset every N rows");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p96 = srna.add_int("offset_frequency", PROP_NONE);;
+  p96.sdna("custom1");
+  p96.range(2, 99);
+  p96.label("Offset Frequency").description("Offset every N rows");
+  p96.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "squash", PROP_FLOAT, PROP_NONE);
-  RNA_def_property_float_sdna(prop, nullptr, "custom4");
-  RNA_def_property_range(prop, 0.0f, 99.0f);
-  RNA_def_property_float_default(prop, 1.0f);
-  RNA_def_property_ui_text(
-      prop,
-      "Squash Amount",
-      "Factor to adjust the brick's width for particular rows determined by the Offset Frequency");
+  auto p97 = srna.add_float("squash", PROP_NONE);;
+  p97.sdna("custom4");
+  p97.range(0.0f, 99.0f);
+  p97.default_value(1.0f);
+  p97.label("Squash Amount").description("Factor to adjust the brick's width for particular rows determined by the Offset Frequency");
 
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  p97.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "squash_frequency", PROP_INT, PROP_NONE);
-  RNA_def_property_int_sdna(prop, nullptr, "custom2");
-  RNA_def_property_range(prop, 2, 99);
-  RNA_def_property_ui_text(prop, "Squash Frequency", "Squash every N rows");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p98 = srna.add_int("squash_frequency", PROP_NONE);;
+  p98.sdna("custom2");
+  p98.range(2, 99);
+  p98.label("Squash Frequency").description("Squash every N rows");
+  p98.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Add per-node periodic controls to a modern procedural Texture node. */
-static void def_tex_modern_tileable(BlenderRNA * /*brna*/, StructRNA *srna, const bool use_base)
+static void def_tex_modern_tileable(BlenderRNA * /*brna*/, rna::StructBuilder srna, const bool use_base)
 {
   const char *flags_path = use_base ? "base.tile_flags" : "custom2";
-  PropertyRNA *prop;
 
-  prop = RNA_def_property(srna, "tileable", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, flags_path, TEX_TILE_ON);
-  RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(
-      prop, "Tileable", "Generate a periodic texture that repeats seamlessly");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p99 = srna.add_bool("tileable", PROP_NONE);;
+  p99.sdna(flags_path, TEX_TILE_ON);
+  p99.default_value(false);
+  p99.label("Tileable").description("Generate a periodic texture that repeats seamlessly");
+  p99.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_x", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, flags_path, TEX_TILE_X_OFF);
-  RNA_def_property_ui_text(prop, "Tile X", "Repeat seamlessly along the X axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p100 = srna.add_bool("tile_x", PROP_NONE);;
+  p100.sdna_negative(flags_path, TEX_TILE_X_OFF);
+  p100.label("Tile X").description("Repeat seamlessly along the X axis");
+  p100.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_y", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, flags_path, TEX_TILE_Y_OFF);
-  RNA_def_property_ui_text(prop, "Tile Y", "Repeat seamlessly along the Y axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p101 = srna.add_bool("tile_y", PROP_NONE);;
+  p101.sdna_negative(flags_path, TEX_TILE_Y_OFF);
+  p101.label("Tile Y").description("Repeat seamlessly along the Y axis");
+  p101.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
-  prop = RNA_def_property(srna, "tile_z", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_negative_sdna(prop, nullptr, flags_path, TEX_TILE_Z_OFF);
-  RNA_def_property_ui_text(prop, "Tile Z", "Repeat seamlessly along the Z axis");
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p102 = srna.add_bool("tile_z", PROP_NONE);;
+  p102.sdna_negative(flags_path, TEX_TILE_Z_OFF);
+  p102.label("Tile Z").description("Repeat seamlessly along the Z axis");
+  p102.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_modern_brick(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_brick(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_brick(brna, srna);
   def_tex_modern_tileable(brna, srna, true);
 }
-static void def_tex_modern_checker(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_checker(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_checker(brna, srna);
   def_tex_modern_tileable(brna, srna, true);
 }
-static void def_tex_modern_gabor(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_gabor(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_gabor(brna, srna);
   def_tex_modern_tileable(brna, srna, true);
 }
-static void def_tex_modern_gradient(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_gradient(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_gradient(brna, srna);
   def_tex_modern_tileable(brna, srna, true);
 }
-static void def_tex_modern_magic(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_magic(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_magic(brna, srna);
   def_tex_modern_tileable(brna, srna, true);
 }
-static void def_tex_modern_noise(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_noise(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_noise(brna, srna);
   def_tex_modern_tileable(brna, srna, true);
 }
-static void def_tex_modern_voronoi(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_voronoi(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_voronoi(brna, srna);
   def_tex_modern_tileable(brna, srna, true);
 }
-static void def_tex_modern_wave(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_wave(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_wave(brna, srna);
   def_tex_modern_tileable(brna, srna, true);
 }
-static void def_tex_modern_white_noise(BlenderRNA *brna, StructRNA *srna)
+static void def_tex_modern_white_noise(BlenderRNA *brna, rna::StructBuilder srna)
 {
   def_sh_tex_white_noise(brna, srna);
   def_tex_modern_tileable(brna, srna, false);
@@ -1474,8 +1353,8 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
 {
   const auto define = [&](const char *base_name,
                           const char *struct_name,
-                          void (*func)(BlenderRNA *, StructRNA *) = nullptr) {
-    StructRNA *srna = define_specific_node(brna, struct_name, base_name);
+                          void (*func)(BlenderRNA *, rna::StructBuilder) = nullptr) {
+    rna::StructBuilder srna = define_specific_node(brna, struct_name, base_name);
     if (func) {
       func(brna, srna);
     }
@@ -1585,6 +1464,7 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
 #ifdef RNA_RUNTIME
 
 #  include <algorithm>
+#  include "BKE_image.hh"
 
 
 
@@ -1911,25 +1791,38 @@ static void rna_TextureNodeImageOutput_height_set(PointerRNA *ptr, int value)
   storage->height = new_height;
 }
 
-static Image *rna_TextureNodeImageOutput_bake(
-    bNode *node, Main *bmain, bContext *C, ReportList *reports)
+static void rna_TextureNodeImageOutput_bake(
+    bNode *node, Main *bmain, bContext *C, ReportList *reports, Image **image)
 {
+  if (image != nullptr) {
+    *image = nullptr;
+  }
   if (node == nullptr || node->runtime == nullptr || node->runtime->owner_tree == nullptr) {
     BKE_report(reports, RPT_ERROR, "Image Output node is not in a node tree");
-    return nullptr;
+    return;
   }
   bNodeTree *ntree = node->runtime->owner_tree;
   Scene *scene = CTX_data_scene(C);
   const int cfra = scene ? scene->r.cfra : 1;
-  Image *image = nullptr;
+  Image *result = nullptr;
   char error[256] = "";
-  if (!ntreeTexBakeImageOutput(
-          bmain, ntree, node, cfra, &image, error, sizeof(error)))
-  {
+  if (!ntreeTexBakeImageOutput(bmain, ntree, node, cfra, &result, error, sizeof(error))) {
     BKE_report(reports, RPT_ERROR, error[0] ? error : "Bake failed");
-    return nullptr;
+    return;
   }
-  return image;
+  if (image != nullptr) {
+    *image = result;
+  }
+}
+
+static void rna_TextureNodeImage_image_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  BKE_image_signal(bmain,
+                   id_cast<Image *>(node->id),
+                   static_cast<ImageUser *>(node->storage),
+                   IMA_SIGNAL_USER_NEW_IMAGE);
+  rna_Node_update(bmain, scene, ptr);
 }
 
 }  // namespace blender

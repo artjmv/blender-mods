@@ -27,6 +27,7 @@
 #include "NOD_texture.h"
 
 #include "RNA_access.hh"
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 
 #include "WM_api.hh"
@@ -111,7 +112,11 @@ void NODE_OT_texture_image_bake(wmOperatorType *ot)
 
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 
-  RNA_def_string(ot->srna, "node_name", nullptr, MAX_NAME, "Node Name", "Image Output node name");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_string("node_name")
+      .label("Node Name")
+      .description("Image Output node name")
+      .maxlength(MAX_NAME);
 }
 
 }  // namespace ed::space_node

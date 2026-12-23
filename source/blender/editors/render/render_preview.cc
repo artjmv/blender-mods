@@ -1468,7 +1468,7 @@ static void icon_preview_startjob(void *customdata, bool *stop, bool *do_update)
     Image *ima = id_cast<Image *>(id);
     ImBuf *ibuf = nullptr;
     ImageUser iuser;
-    BKE_imageuser_default(&iuser);
+    BKE_image_user_default(&iuser);
 
     if (ima == nullptr) {
       return;
@@ -1476,7 +1476,6 @@ static void icon_preview_startjob(void *customdata, bool *stop, bool *do_update)
 
     /* setup dummy image user */
     iuser.framenr = 1;
-    iuser.scene = sp->scene;
 
     /* NOTE(@elubie): this needs to be changed: here image is always loaded if not
      * already there. Very expensive for large images. Need to find a way to
