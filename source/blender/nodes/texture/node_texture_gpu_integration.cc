@@ -684,7 +684,12 @@ bool build_plan_request(const bNodeTree &ntree,
     int in_socket = 0;
     for (const bNodeSocket &sock : node.inputs) {
       const ResolvedSource src = resolve_producer(sock);
-      if (src.node != nullptr) {
+      /* TextureNodeParameter is resolved inline by the GPU builder (constant in compute mode,
+       * shader parameter in material mode); it never produces a pixel pass, so no plan edge
+       * must request its output. */
+      if (src.node != nullptr && (src.node->idname == nullptr ||
+                                  !STREQ(src.node->idname, "TextureNodeParameter")))
+      {
         auto it = graph.index.find(src.node);
         if (it != graph.index.end() && it->second >= 0) {
           const int out_socket = socket_index_in(src.node->outputs, src.socket);
@@ -836,7 +841,12 @@ bool build_cache_request(const bNodeTree &ntree,
     int in_socket = 0;
     for (const bNodeSocket &sock : node.inputs) {
       const ResolvedSource src = resolve_producer(sock);
-      if (src.node != nullptr) {
+      /* TextureNodeParameter is resolved inline by the GPU builder (constant in compute mode,
+       * shader parameter in material mode); it never produces a pixel pass, so no plan edge
+       * must request its output. */
+      if (src.node != nullptr && (src.node->idname == nullptr ||
+                                  !STREQ(src.node->idname, "TextureNodeParameter")))
+      {
         auto it = graph.index.find(src.node);
         if (it != graph.index.end() && it->second >= 0) {
           const int out_socket = socket_index_in(src.node->outputs, src.socket);
@@ -883,7 +893,12 @@ bool build_cache_request(const bNodeTree &ntree,
     int sock_i = 0;
     for (const bNodeSocket &sock : spec.node->inputs) {
       const ResolvedSource src = resolve_producer(sock);
-      if (src.node != nullptr) {
+      /* TextureNodeParameter is resolved inline by the GPU builder (constant in compute mode,
+       * shader parameter in material mode); it never produces a pixel pass, so no plan edge
+       * must request its output. */
+      if (src.node != nullptr && (src.node->idname == nullptr ||
+                                  !STREQ(src.node->idname, "TextureNodeParameter")))
+      {
         auto it = graph.index.find(src.node);
         if (it != graph.index.end() && it->second >= 0) {
           const int out_socket = socket_index_in(src.node->outputs, src.socket);

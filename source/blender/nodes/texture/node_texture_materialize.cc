@@ -14,6 +14,7 @@
  */
 
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,6 +31,7 @@
 #include "BLI_task_c.hh"
 #include "BLI_threads.hh"
 #include "BLI_time.hh"
+#include "CLG_log.h"
 #include "MEM_guardedalloc.h"
 
 #include "BKE_image.hh"
@@ -53,9 +55,31 @@
 #include "node_exec.hh"
 #include "node_texture_gpu.hh"
 #include "node_texture_gpu_integration.hh"
+#include "node_texture_profiler.hh"
 #include "node_texture_util.hh"
 
 namespace blender {
+
+CLG_LOGREF_DECLARE_GLOBAL(LOG_TEXTURE_EVAL, "texture.eval");
+
+/* Only materialization-facing consumers publish the legacy single-slot runtime diagnostics on
+ * Tex.runtime. Shader (EEVEE/Cycles) and modifier consumers keep independent diagnostics in the
+ * profiler so they never overwrite what the Viewer or Image Editor last reported. */
+static bool materialize_consumer_owns_runtime_stats()
+{
+  const char *consumer = tex_profiler_get_thread_consumer();
+  if (consumer == nullptr || consumer[0] == '\0') {
+    return true;
+  }
+  for (const char *allowed : {"Preview", "Viewer", "Materialization", "Texture Evaluation",
+                              "Output", "Bake"})
+  {
+    if (strstr(consumer, allowed) != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /* Geometry Nodes evaluates copied ID data-blocks. Cache ownership must follow the original Tex
  * data-block so deleting or editing it releases/invalidates the entries created while sampling an
@@ -86,6 +110,7 @@ struct MaterializeEntry {
   TexEvalStats eval_stats;
   uint64_t payload_bytes = 0;
   TexOutputContract sampling;
+  uint64_t contract_digest = 0;
   bool dirty = false;
 };
 
@@ -95,6 +120,11 @@ struct OutputRequest {
   uint64_t state;
   int frame;
   uint64_t serial;
+  std::string consumer;
+  int width;
+  int height;
+  float z_offset;
+  int backend_setting;
 };
 
 struct MaterializeCache {
@@ -290,7 +320,10 @@ struct MaterializeContext {
   float *rect = nullptr;
   std::mutex init_mutex;
   MaterializeWorker *workers = nullptr;
+  TexProfilerSession *prof_session = nullptr;
   TexEvalCache eval_cache;
+  /* Cancellation token of the consumer job (owned by the caller, nullptr when uncancellable). */
+  const bool *stop = nullptr;
 };
 
 static void materialize_worker_init(MaterializeContext &ctx,
@@ -324,14 +357,43 @@ static void materialize_rows_cb(void *userdata, const int y, const TaskParallelT
   if (thread_id < 0 || thread_id >= BLENDER_MAX_THREADS) {
     return;
   }
+  const bool *prev_stop = tex_eval_get_cancel_source();
+  tex_eval_set_cancel_source(ctx.stop);
+  struct CancelRestore {
+    const bool *prev;
+    ~CancelRestore() { tex_eval_set_cancel_source(prev); }
+  } cancel_restore{prev_stop};
+  if (tex_eval_is_cancelled()) {
+    return;
+  }
   MaterializeWorker &worker = ctx.workers[thread_id];
   if (!worker.initialized) {
     materialize_worker_init(ctx, worker, thread_id);
   }
+  TexProfilerSession *prev_prof = tex_profiler_get_thread_session();
+  if (ctx.prof_session != nullptr) {
+    tex_profiler_set_thread_session(ctx.prof_session);
+  }
+  struct ProfSessionRestore {
+    TexProfilerSession *prev;
+    TexProfilerSession *current;
+    ~ProfSessionRestore()
+    {
+      if (current != nullptr) {
+        tex_profiler_flush_thread(current);
+      }
+      tex_profiler_set_thread_session(prev);
+    }
+  } prof_restore{prev_prof, ctx.prof_session};
 
   const float tex_v = ((float(y) + 0.5f) / float(ctx.height)) * 2.0f - 1.0f;
   float *pixel = ctx.rect + size_t(y) * size_t(ctx.width) * 4;
   for (int x = 0; x < ctx.width; x++, pixel += 4) {
+    /* Poll the consumer stop flag at a coarse stride: cancellation latency stays far below a
+     * frame while point evaluations do not pay a thread-local read for every pixel. */
+    if ((x & 31) == 0 && tex_eval_is_cancelled()) {
+      break;
+    }
     const float tex_u = ((float(x) + 0.5f) / float(ctx.width)) * 2.0f - 1.0f;
     const float co[3] = {tex_u, tex_v, ctx.z_offset};
     TexParams params;
@@ -410,12 +472,16 @@ bool tex_material_materialize_output(const Tex &texture,
     }
     return false;
   }
+  TexProfilerEvalSession prof_eval("Texture Materialization",
+                                    texture.nodetree->id.name,
+                                    "Texture Output (materialization)");
   bNode &node = const_cast<bNode &>(output_node);
   bNodeSocket *output_socket = static_cast<bNodeSocket *>(node.inputs.first());
   if (output_socket == nullptr) {
     if (r_error != nullptr && r_error_size > 0) {
       BLI_strncpy(r_error, "Output node has no input socket", r_error_size);
     }
+    prof_eval.mark_error();
     return false;
   }
 
@@ -439,6 +505,7 @@ bool tex_material_materialize_output(const Tex &texture,
     if (r_error != nullptr && r_error_size > 0) {
       BLI_strncpy(r_error, "Invalid output channel", r_error_size);
     }
+    prof_eval.mark_error();
     return false;
   }
   const eNodeSocketDatatype target_type = channel == TextureChannel::Float ? SOCK_FLOAT :
@@ -478,14 +545,16 @@ bool tex_material_materialize_output(const Tex &texture,
   }
   TexOutputContract contract;
   if (!tex_output_contract_get(texture.nodetree, target_node, contract, r_error, r_error_size)) {
+    prof_eval.mark_error();
     return false;
   }
   const Tex *cache_texture = materialize_original_texture(texture);
   const bNodeTree *state_ntree = (cache_texture != nullptr && cache_texture->nodetree != nullptr) ?
                                      cache_texture->nodetree :
                                      texture.nodetree;
+  const uint64_t contract_digest = tex_output_contract_digest(contract);
   const uint64_t state = ntreeTexBranchState(state_ntree, target_node->identifier, false) ^
-                        tex_output_contract_digest(contract) ^
+                        contract_digest ^
                         materialize_image_dependency_state(*state_ntree);
   const int output_identifier = target_node->identifier;
   /* The requested backend setting is part of the cache identity: AUTO, CPU and GPU never share a
@@ -496,15 +565,34 @@ bool tex_material_materialize_output(const Tex &texture,
   MaterializeCache &cache = preview_cache ? *preview_cache : materialize_cache();
   std::lock_guard<std::recursive_mutex> lock(cache.mutex);
 
-  /* One cache entry per (texture, output node). Changing frame, resolution or any other
-   * evaluation context releases the previous payload and regenerates the same Image datablock
-   * in place, so animated or progressively resized outputs cannot grow the cache without
-   * bound while consumers that share the current result keep stable handles. */
+  /* One entry per (output, resolution, frame, backend) context so consumers asking for
+   * different resolutions (thumbnail vs viewer vs shader) reuse their own last result instead
+   * of invalidating each other. Within the same context stale entries are updated in place to
+   * keep the generated Image pointer stable for consumers that already reference it. */
   MaterializeEntry *entry = nullptr;
+  MaterializeEntry *same_context = nullptr;
+  int entries_for_output = 0;
   for (MaterializeEntry *candidate : cache.entries) {
-    if (candidate->texture == cache_texture && candidate->output_identifier == output_identifier) {
-      entry = candidate;
-      break;
+    if (candidate->texture != cache_texture ||
+        candidate->output_identifier != output_identifier)
+    {
+      continue;
+    }
+    entries_for_output++;
+    const bool context_match = candidate->backend_setting == backend_setting &&
+                               candidate->width == width && candidate->height == height &&
+                               candidate->cfra == cfra && candidate->z_offset == z_offset &&
+                               candidate->contract_digest == contract_digest;
+    if (context_match) {
+      if (same_context == nullptr) {
+        same_context = candidate;
+      }
+      if (candidate->payload_bytes > 0 && candidate->image != nullptr &&
+          candidate->image_user != nullptr && candidate->tree_state == state)
+      {
+        entry = candidate;
+        break;
+      }
     }
   }
   cache.stats.lookups++;
@@ -512,7 +600,45 @@ bool tex_material_materialize_output(const Tex &texture,
                      entry->image_user != nullptr && entry->tree_state == state &&
                      entry->backend_setting == backend_setting && entry->width == width &&
                      entry->height == height && entry->cfra == cfra &&
-                     entry->z_offset == z_offset;
+                     entry->z_offset == z_offset && entry->contract_digest == contract_digest;
+  if (entry == nullptr) {
+    entry = same_context;
+  }
+  /* Bound the number of retained versions per output; the least recently created entry is
+   * discarded only when a new context is added beyond the cap. */
+  if (entry == nullptr && entries_for_output >= 4) {
+    for (MaterializeEntry *candidate : cache.entries) {
+      if (candidate->texture == cache_texture &&
+          candidate->output_identifier == output_identifier)
+      {
+        entry_discard_payload(cache, candidate);
+        entry = candidate;
+        break;
+      }
+    }
+  }
+  TexProfilerSession *prof_session = tex_profiler_get_thread_session();
+  char prof_key[48];
+  BLI_snprintf(prof_key, sizeof(prof_key), "node:%d", output_identifier);
+  const uint64_t request_id = uint64_t(state) ^ (uint64_t(uint32_t(cfra)) << 29) ^
+                              (uint64_t(uint32_t(width)) << 11) ^
+                              uint64_t(uint32_t(height)) ^ uint64_t(backend_setting);
+  if (prof_session != nullptr) {
+    tex_profiler_session_set_request(prof_session,
+                                     target_node->name,
+                                     width,
+                                     height,
+                                     int(backend_setting),
+                                     request_id);
+    tex_profiler_node_set_info(prof_session, prof_key, target_node->name, target_node->idname);
+    const int64_t prof_hit = reuse ? 1 : 0;
+    tex_profiler_node_add_cache(prof_session, prof_key, prof_hit, prof_hit ? 0 : 1);
+    tex_profiler_session_add_cache(prof_session,
+                                   1,
+                                   prof_hit,
+                                   prof_hit,
+                                   reuse ? double(entry->payload_bytes) : 0.0);
+  }
   if (!reuse && !preview_cache && !G.background && !G.is_rendering &&
       target_node->type_legacy == TEX_NODE_OUTPUT && !(cache_texture->id.tag & ID_TAG_LOCALIZED) &&
       width == contract.width && height == contract.height && z_offset == contract.z_offset)
@@ -526,13 +652,24 @@ bool tex_material_materialize_output(const Tex &texture,
       std::erase_if(cache.requests, [&](const OutputRequest &r) {
         return r.texture == cache_texture && r.identifier == output_identifier;
       });
-      cache.requests.push_back({cache_texture, output_identifier, state, cfra, ++cache.serial});
+      const char *consumer = tex_profiler_get_thread_consumer();
+      cache.requests.push_back({cache_texture,
+                                output_identifier,
+                                state,
+                                cfra,
+                                ++cache.serial,
+                                consumer != nullptr ? consumer : "",
+                                width,
+                                height,
+                                z_offset,
+                                backend_setting});
     }
     /* Keep a stable image binding during shader compilation. Until the first publication
      * all consumers see zero. Subsequent edits keep the last complete image. */
     if (!entry) {
       ImBuf *empty = materialize_alloc_imbuf(contract, 1, 1);
       if (!empty) {
+        prof_eval.mark_error();
         return false;
       }
       entry = MEM_new<MaterializeEntry>("Pending texture output");
@@ -571,6 +708,7 @@ bool tex_material_materialize_output(const Tex &texture,
     if (r_error != nullptr && r_error_size > 0) {
       BLI_strncpy(r_error, message, r_error_size);
     }
+    prof_eval.mark_error();
     return false;
   };
 
@@ -601,6 +739,11 @@ bool tex_material_materialize_output(const Tex &texture,
 
     bool evaluated = false;
     TexEvalStats eval_stats;
+    const bool *stop = tex_eval_get_cancel_source();
+    if (stop != nullptr && *stop) {
+      IMB_freeImBuf(ibuf);
+      return fail_cleanup("Texture evaluation cancelled");
+    }
     fallback_reason = backend_setting == TEX_EVAL_BACKEND_CPU ? TEX_EVAL_FALLBACK_CPU_FORCED :
                                                                   TEX_EVAL_FALLBACK_NONE;
     if (backend_setting != TEX_EVAL_BACKEND_CPU) {
@@ -670,6 +813,36 @@ bool tex_material_materialize_output(const Tex &texture,
       }
     }
 
+    if (!evaluated && backend_setting == TEX_EVAL_BACKEND_GPU) {
+      /* Manual GPU requests still fall back to CPU when unsupported; log why. */
+    }
+    if (!evaluated) {
+      const char *fallback_name = "unknown";
+      switch (fallback_reason) {
+        case TEX_EVAL_FALLBACK_CPU_FORCED: fallback_name = "cpu_forced"; break;
+        case TEX_EVAL_FALLBACK_UNSUPPORTED_NODE: fallback_name = "unsupported_node"; break;
+        case TEX_EVAL_FALLBACK_CYCLES: fallback_name = "cycles"; break;
+        case TEX_EVAL_FALLBACK_INVALID_TARGET: fallback_name = "invalid_target"; break;
+        case TEX_EVAL_FALLBACK_EMPTY: fallback_name = "empty"; break;
+        default: fallback_name = "exec_error"; break;
+      }
+      CLOG_INFO(LOG_TEXTURE_EVAL,
+                "Texture '%s' target '%s' %dx%d backend=%s used=CPU fallback=%s",
+                texture.id.name, target_node->name, width, height,
+                backend_setting == TEX_EVAL_BACKEND_AUTO ? "AUTO" :
+                backend_setting == TEX_EVAL_BACKEND_GPU ? "GPU" : "CPU",
+                fallback_name);
+    }
+    else if (backend_setting == TEX_EVAL_BACKEND_AUTO) {
+      CLOG_DEBUG(LOG_TEXTURE_EVAL,
+                "Texture '%s' target '%s' %dx%d AUTO selected GPU",
+                texture.id.name, target_node->name, width, height);
+    }
+    if (evaluated && stop != nullptr && *stop) {
+      /* Discard a GPU dispatch whose consumer already moved on. */
+      IMB_freeImBuf(ibuf);
+      return fail_cleanup("Texture evaluation cancelled");
+    }
     if (evaluated && target_type == SOCK_VECTOR) {
       /* GPU pass targets store vector values in color convention (v * 0.5 + 0.5) because they
        * are image attachments. Decode them back to the vector value contract [-1, 1] before
@@ -689,8 +862,22 @@ bool tex_material_materialize_output(const Tex &texture,
         return fail_cleanup("Failed to initialize texture materialization execution");
       }
       const double cpu_eval_start = BLI_time_now_seconds();
+      TexProfilerSession *owned_prof = nullptr;
+      TexProfilerSession *shared_prof = tex_profiler_get_thread_session();
+      if (shared_prof == nullptr && tex_profiler_is_enabled() &&
+          !tex_profiler_is_paused())
+      {
+        const char *consumer = tex_profiler_get_thread_consumer();
+        if (consumer == nullptr || STREQ(consumer, "Texture Evaluation")) {
+          consumer = "Texture Output (CPU materialization)";
+        }
+        owned_prof = tex_profiler_session_begin(
+            consumer, texture.nodetree != nullptr ? texture.nodetree->id.name : nullptr);
+        shared_prof = owned_prof;
+      }
       std::vector<MaterializeWorker> workers(BLENDER_MAX_THREADS);
       MaterializeContext ctx;
+      ctx.prof_session = shared_prof;
       ctx.exec = exec;
       ctx.target_socket = output_socket;
       ctx.alpha_socket = alpha_socket;
@@ -702,18 +889,43 @@ bool tex_material_materialize_output(const Tex &texture,
       ctx.z_offset = z_offset;
       ctx.rect = rect;
       ctx.workers = workers.data();
+      ctx.stop = tex_eval_get_cancel_source();
 
       TaskParallelSettings settings;
       BLI_parallel_range_settings_defaults(&settings);
       settings.use_threading = true;
       settings.min_iter_per_thread = 4;
       BLI_task_parallel_range(0, height, &ctx, materialize_rows_cb, &settings);
+      const bool cancelled = ctx.stop != nullptr && *ctx.stop;
       for (MaterializeWorker &worker : workers) {
         if (worker.initialized && worker.nts != nullptr) {
           ntreeReleaseThreadStack(worker.nts);
         }
       }
       ntreeTexEndExecTree(exec);
+      if (cancelled) {
+        if (owned_prof != nullptr) {
+          tex_profiler_session_end(owned_prof,
+                                   TEX_PROF_STATUS_CANCELLED,
+                                   (BLI_time_now_seconds() - cpu_eval_start) * 1000.0,
+                                   0.0,
+                                   "Cancelled by consumer job");
+        }
+        if (entry != nullptr) {
+          entry_discard_payload(cache, entry);
+          entry->width = 1;
+          entry->height = 1;
+        }
+        IMB_freeImBuf(ibuf);
+        return fail_cleanup("Texture evaluation cancelled");
+      }
+      if (owned_prof != nullptr) {
+        tex_profiler_session_end(owned_prof,
+                                 TEX_PROF_STATUS_COMPLETED,
+                                 (BLI_time_now_seconds() - cpu_eval_start) * 1000.0,
+                                 0.0,
+                                 nullptr);
+      }
       eval_stats.eval_ms += (BLI_time_now_seconds() - cpu_eval_start) * 1000.0;
       (void)channel;
     }
@@ -779,6 +991,7 @@ bool tex_material_materialize_output(const Tex &texture,
     entry->image_user->framenr = cfra;
     entry->sampling = contract;
     entry->sampling.node = nullptr;
+    entry->contract_digest = contract_digest;
     entry->dirty = false;
     entry->tree_state = state;
     entry->backend_setting = backend_setting;
@@ -793,6 +1006,13 @@ bool tex_material_materialize_output(const Tex &texture,
                            (byte_output ? uint64_t(1) : uint64_t(4));
     cache.stats.generations++;
     cache.stats.live_bytes += entry->payload_bytes;
+    if (prof_session != nullptr) {
+      tex_profiler_node_add_materialization(prof_session,
+                                             prof_key,
+                                             1,
+                                             double(entry->payload_bytes) /
+                                                 (1024.0 * 1024.0));
+    }
     if (entry->image->runtime != nullptr) {
       entry->image->runtime->update_count++;
     }
@@ -818,7 +1038,9 @@ bool tex_material_materialize_output(const Tex &texture,
     reported.eval_ms = 0.0;
     reported.transfer_ms = 0.0;
   }
-  tex_gpu_store_stats(const_cast<Tex *>(cache_texture), reported, entry->backend_used);
+  if (materialize_consumer_owns_runtime_stats()) {
+    tex_gpu_store_stats(const_cast<Tex *>(cache_texture), reported, entry->backend_used);
+  }
   return true;
 }
 
@@ -843,17 +1065,23 @@ bool tex_texture_result_copy(const Tex &texture,
   if (texture.id.tag & ID_TAG_LOCALIZED) {
     preview_cache = &scope.local;
   }
+  TexProfilerEvalSession prof_eval("Texture Result Copy",
+                                    texture.nodetree != nullptr ? texture.nodetree->id.name :
+                                                                   nullptr,
+                                    "Texture Output (copy)");
   TexTextureResult result;
   /* The viewer's caller knows the selected reference output and preview dimensions. */
   const bool viewer = output.type_legacy == TEX_NODE_VIEWER;
   if (!tex_texture_result_get(
           texture, &output, cfra, viewer ? width : 0, viewer ? height : 0, 0.0f, result))
   {
+    prof_eval.mark_error();
     return false;
   }
   void *lock = nullptr;
   ImBuf *buffer = BKE_image_acquire_ibuf(result.image, result.image_user, &lock);
   if (!buffer) {
+    prof_eval.mark_error();
     return false;
   }
 
@@ -1031,6 +1259,23 @@ void tex_output_job_run(void *data)
 {
   OutputJob &job = *static_cast<OutputJob *>(data);
   Tex &snapshot = *job.copies.first();
+  TexProfilerSession *prof_session = nullptr;
+  const double prof_start = BLI_time_now_seconds() * 1000.0;
+  if (tex_profiler_is_enabled() && !tex_profiler_is_paused()) {
+    const char *consumer = job.request.consumer.empty() ?
+                               "Texture Output (background job)" :
+                               job.request.consumer.c_str();
+    prof_session = tex_profiler_session_begin(
+        consumer,
+        snapshot.nodetree != nullptr ? snapshot.nodetree->id.name : nullptr);
+    tex_profiler_set_thread_session(prof_session);
+    tex_profiler_job_event(prof_session,
+                           "job:OutputMaterialization",
+                           "Texture Output Materialization",
+                           consumer,
+                           1,
+                           0.0);
+  }
   for (const bNode &node : snapshot.nodetree->nodes) {
     if (node.identifier == job.request.identifier) {
       TexTextureResult result;
@@ -1039,6 +1284,23 @@ void tex_output_job_run(void *data)
       preview_cache = nullptr;
       break;
     }
+  }
+  if (prof_session != nullptr) {
+    const double elapsed = BLI_time_now_seconds() * 1000.0 - prof_start;
+    tex_profiler_job_event(prof_session,
+                           "job:OutputMaterialization",
+                           "Texture Output Materialization",
+                           job.request.consumer.empty() ?
+                               "Texture Output (background job)" :
+                               job.request.consumer.c_str(),
+                           2,
+                           elapsed);
+    tex_profiler_set_thread_session(nullptr);
+    tex_profiler_session_end(prof_session,
+                             TEX_PROF_STATUS_COMPLETED,
+                             elapsed,
+                             0.0,
+                             nullptr);
   }
 }
 
@@ -1064,7 +1326,12 @@ void tex_output_job_publish(void *data)
   src->tree_state = current;
   MaterializeEntry *dst = nullptr;
   for (MaterializeEntry *candidate : cache.entries) {
-    if (candidate->texture == r.texture && candidate->output_identifier == r.identifier) {
+    if (candidate->texture == r.texture && candidate->output_identifier == r.identifier &&
+        candidate->backend_setting == src->backend_setting && candidate->width == src->width &&
+        candidate->height == src->height && candidate->cfra == src->cfra &&
+        candidate->z_offset == src->z_offset &&
+        candidate->contract_digest == src->contract_digest)
+    {
       dst = candidate;
       break;
     }
@@ -1092,7 +1359,9 @@ void tex_output_job_publish(void *data)
   }
   cache.stats.live_bytes += src->payload_bytes;
   cache.stats.generations++;
-  tex_gpu_store_stats(const_cast<Tex *>(r.texture), src->eval_stats, src->backend_used);
+  if (materialize_consumer_owns_runtime_stats()) {
+    tex_gpu_store_stats(const_cast<Tex *>(r.texture), src->eval_stats, src->backend_used);
+  }
   cache.requests.erase(cache.requests.begin());
   DEG_id_tag_update(const_cast<ID *>(&r.texture->id), 0);
 }

@@ -1103,6 +1103,18 @@ class NODE_PT_overlay(Panel):
             col.prop(overlay, "show_timing", text="Timings")
             col.prop(overlay, "show_named_attributes", text="Named Attributes")
 
+        if snode.tree_type == 'TextureNodeTree':
+            col.separator()
+            col.label(text="Performance")
+            perf_col = col.column(align=True)
+            perf_col.prop(overlay, "show_perf_time", text="Execution Time")
+            perf_col.prop(overlay, "show_perf_self_time", text="Self Time")
+            perf_col.prop(overlay, "show_perf_eval_count", text="Evaluation Count")
+            perf_col.prop(overlay, "show_perf_backend", text="CPU / GPU")
+            perf_col.prop(overlay, "show_perf_cache", text="Cache")
+            perf_col.prop(overlay, "show_perf_memory", text="Memory")
+            perf_col.prop(overlay, "show_perf_heatmap", text="Performance Heatmap")
+
         if snode.tree_type == 'CompositorNodeTree':
             col.prop(overlay, "show_timing", text="Timings")
 

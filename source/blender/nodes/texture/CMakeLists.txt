@@ -47,8 +47,8 @@ set(SRC
   nodes/node_texture_range_mapping.cc
   nodes/node_texture_levels.cc
   nodes/node_texture_auto_levels.cc
-  nodes/node_texture_histogram_scan.cc
-  nodes/node_texture_histogram_range.cc
+  nodes/node_texture_value_scan.cc
+  nodes/node_texture_value_range.cc
   nodes/node_texture_height_blend.cc
   nodes/node_texture_gpu_test.cc
   nodes/node_texture_curve_vector.cc
@@ -93,6 +93,7 @@ set(SRC
   node_texture_gpu_periodic_magic.cc
   node_texture_materialize.cc
   node_texture_output_contract.cc
+  node_texture_profiler.cc
   node_texture_register.cc
   node_texture_tree.cc
   node_texture_util.cc
@@ -143,6 +144,7 @@ set(LIB
   PRIVATE bf::dna
   PRIVATE bf::gpu
   PRIVATE bf::imbuf
+  PRIVATE bf::intern::clog
   PRIVATE bf::intern::guardedalloc
   bf_nodes
   PRIVATE bf::render

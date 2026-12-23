@@ -30,6 +30,8 @@
 #include "NOD_texture.h"
 #include "NOD_texture_publish.hh"
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 #include "texture_common.h"
 #include "texture_periodic.hh"
 
@@ -727,6 +729,7 @@ static int multitex(Tex *tex,
         return 0;
       }
       const bNode *output = BKE_texture_selected_output_node(tex);
+      TexProfilerConsumerScope prof_consumer("Render Procedural Texture", true);
       if (!output || !tex_output_sample(*tex, *output, texvec, texres->trgba)) {
         return 0;
       }

@@ -122,6 +122,12 @@ void node_operatortypes()
   WM_operatortype_append(NODE_OT_sockets_sync);
 
   WM_operatortype_append(NODE_OT_texture_image_bake);
+  WM_operatortype_append(NODE_OT_texture_profiler_capture);
+  WM_operatortype_append(NODE_OT_texture_profiler_pause);
+  WM_operatortype_append(NODE_OT_texture_profiler_detailed);
+  WM_operatortype_append(NODE_OT_texture_profiler_reset);
+  WM_operatortype_append(NODE_OT_texture_profiler_export_json);
+  WM_operatortype_append(NODE_OT_texture_profiler_export_csv);
 
   WM_operatortype_append(NODE_OT_link_drag_operation_test);
 

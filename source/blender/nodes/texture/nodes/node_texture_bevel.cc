@@ -39,6 +39,10 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
 {
   using namespace texture_bevel;
 
+  if (tex_eval_is_cancelled()) {
+    out[0] = 0.0f;
+    return;
+  }
   const bool tileable = (node->custom2 & TEX_TILE_ON) != 0;
   const float threshold = tex_input_value(in[1], p, thread);
   const bool curve = node->custom3 != 0 && (node->custom2 & TEX_BEVEL_CURVE);
@@ -50,6 +54,9 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int center_y = texture_blur::grid_index(p->co[1], height);
 
   auto sample_at = [&](const int px, const int py) -> bool {
+    if (tex_eval_is_cancelled()) {
+      return false;
+    }
     float co[3];
     co[0] = texture_blur::grid_coordinate(texture_blur::grid_resolve(px, width, tileable), width);
     co[1] = texture_blur::grid_coordinate(texture_blur::grid_resolve(py, height, tileable),
@@ -98,10 +105,19 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
        * has two ordinary endpoints. A uniform row has no horizontal seed. */
       int start = 0;
       for (int x = 0; x < width; x++) {
+        if ((x & 31) == 0 && tex_eval_is_cancelled()) {
+          for (int rx = x; rx < width; rx++) {
+            row[rx] = 1;
+          }
+          return;
+        }
         row[x] = sample_at(x, y) ? 1 : -1;
         if (x > 0 && tileable && row[x] != row[x - 1]) {
           start = x;
         }
+      }
+      if (tex_eval_is_cancelled()) {
+        return;
       }
       for (int i = 0; i < width;) {
         int end = i + 1;
@@ -122,7 +138,13 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   };
 
   auto cached_height = [&](int x, int y) {
+    if (tex_eval_is_cancelled()) {
+      return 0.0f;
+    }
     const int offset = row_at(y)[x];
+    if (tex_eval_is_cancelled()) {
+      return 0.0f;
+    }
     const bool fg = offset > 0;
     const Direction direction = resolved_direction(node->custom2, node->custom3);
     if (direction != Direction::Both && fg == (direction == Direction::Outside)) {
@@ -132,13 +154,22 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
     const float dx = float(std::abs(offset)) / width;
     float best = std::min(radius * radius, dx * dx);
     for (int j = 1; j < height; j++) {
+      if ((j & 15) == 0 && tex_eval_is_cancelled()) {
+        return 0.0f;
+      }
       const float v = float(j) / height;
       if (v * v >= best) {
         break;
       }
       for (int sy : {-1, 1}) {
+        if (tex_eval_is_cancelled()) {
+          return 0.0f;
+        }
         const int yy = texture_blur::grid_resolve(y + sy * j, height, tileable);
         const int other = row_at(yy)[x];
+        if (tex_eval_is_cancelled()) {
+          return 0.0f;
+        }
         const float u = (other > 0) == fg ? float(std::abs(other)) / width : 0.0f;
         const float d = (node->custom2 & TEX_BEVEL_ANGULAR) ? std::max(u * u, v * v) :
                                                               u * u + v * v;
@@ -168,6 +199,10 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
                      sample_at);
   };
   const float center = ramp(center_x, center_y);
+  if (tex_eval_is_cancelled()) {
+    out[0] = 0.0f;
+    return;
+  }
   float blur = std::abs(node->custom3) * node->custom4;
   if (node->custom2 & TEX_BEVEL_NON_UNIFORM)
     blur *= 4 * center * (1 - center);
@@ -181,6 +216,9 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
         sum += val * (i ? 1 : 2) * (j ? 1 : 2);
       }
     out[0] = sum / 16;
+  }
+  if (tex_eval_is_cancelled()) {
+    out[0] = 0.0f;
   }
 }
 

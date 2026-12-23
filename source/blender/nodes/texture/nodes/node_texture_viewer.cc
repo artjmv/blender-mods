@@ -19,6 +19,7 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_string.hh"
+#include "BLI_time.hh"
 
 #include "MEM_guardedalloc.h"
 
@@ -31,6 +32,7 @@
 #include "NOD_texture.h"
 
 #include "node_exec.hh"
+#include "node_texture_profiler.hh"
 #include "node_texture_util.hh"
 
 namespace blender {
@@ -564,7 +566,50 @@ bool ntreeTexPreviewEval(Tex *tex,
     preview_fill_flat(r_rect, width, height);
     return true;
   }
-  if (!tex_texture_result_copy(*tex, *target, cfra, width, height, r_rect)) {
+  TexProfilerSession *prof_session = nullptr;
+  bool prof_owns = false;
+  const TexProfilerSession *prof_prev = tex_profiler_get_thread_session();
+  const double prof_start = BLI_time_now_seconds() * 1000.0;
+  if (tex_profiler_is_enabled() && !tex_profiler_is_paused() && prof_prev == nullptr) {
+    const char *consumer = tex_profiler_get_thread_consumer();
+    prof_session = tex_profiler_session_begin(
+        consumer, tex->nodetree != nullptr ? tex->nodetree->id.name : nullptr);
+    prof_owns = prof_session != nullptr;
+    if (prof_session != nullptr) {
+      const uint64_t request_id = uint64_t(ntreeTexBranchState(tex->nodetree, target->identifier, false)) ^
+                                  (uint64_t(uint32_t(cfra)) << 29) ^
+                                  (uint64_t(uint32_t(width)) << 11) ^ uint64_t(uint32_t(height));
+      tex_profiler_session_set_request(prof_session,
+                                       target->name,
+                                       width,
+                                       height,
+                                       int(tex->eval_backend),
+                                       request_id);
+    }
+    tex_profiler_set_thread_session(prof_session);
+  }
+  struct ProfRestore {
+    const TexProfilerSession *prev;
+    ~ProfRestore() { tex_profiler_set_thread_session(const_cast<TexProfilerSession *>(prev)); }
+  } prof_restore{prof_prev};
+  const bool *prev_stop = tex_eval_get_cancel_source();
+  tex_eval_set_cancel_source(stop);
+  struct CancelRestore {
+    const bool *prev;
+    ~CancelRestore() { tex_eval_set_cancel_source(prev); }
+  } cancel_restore{prev_stop};
+  const bool copied = tex_texture_result_copy(*tex, *target, cfra, width, height, r_rect);
+  const bool cancelled = stop != nullptr && *stop;
+  if (prof_owns && prof_session != nullptr) {
+    tex_profiler_session_end(prof_session,
+                             cancelled ? TEX_PROF_STATUS_CANCELLED :
+                             copied    ? TEX_PROF_STATUS_COMPLETED :
+                                         TEX_PROF_STATUS_ERROR,
+                             BLI_time_now_seconds() * 1000.0 - prof_start,
+                             0.0,
+                             cancelled ? "Cancelled by consumer job" : nullptr);
+  }
+  if (!copied || cancelled) {
     return false;
   }
   if (stop != nullptr && *stop) {

@@ -28,6 +28,7 @@
 #include "BKE_texture.h"
 #include "NOD_texture.h"
 
+#include "node_texture_profiler.hh"
 #include "node_texture_util.hh"
 
 namespace blender {
@@ -436,10 +437,14 @@ bool tex_texture_result_get(const Tex &texture,
     return false;
   }
   const bNodeTree &ntree = *texture.nodetree;
+  TexProfilerEvalSession prof_eval("Texture Result Evaluation",
+                                    ntree.id.name,
+                                    "Texture Output (materialization)");
   TexOutputContract contract;
   if (!tex_output_contract_get(&ntree, output, contract, r_result.error,
                                sizeof(r_result.error)))
   {
+    prof_eval.mark_error();
     return false;
   }
   const bNode *target = contract.node;
@@ -468,6 +473,7 @@ bool tex_texture_result_get(const Tex &texture,
     BLI_strncpy(r_result.error, error[0] != '\0' ? error :
                                                "Failed to materialize texture output result",
                 sizeof(r_result.error));
+    prof_eval.mark_error();
     return false;
   }
   r_result.image = materialized.image;

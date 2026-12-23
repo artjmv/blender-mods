@@ -318,9 +318,9 @@
 #define TEX_NODE_LEVELS 440
 #define TEX_NODE_PATTERN 442
 #define TEX_NODE_NORMAL_COMBINE 443
-#define TEX_NODE_HISTOGRAM_SCAN 444
+#define TEX_NODE_VALUE_SCAN 444
 #define TEX_NODE_RANDOM_TRANSFORM 445
-#define TEX_NODE_HISTOGRAM_RANGE 446
+#define TEX_NODE_VALUE_RANGE 446
 #define TEX_NODE_HEIGHT_BLEND 447
 /* Internal hidden node used to exercise the GPU multipass neighbor pipeline. */
 #define TEX_NODE_GPU_TEST 448

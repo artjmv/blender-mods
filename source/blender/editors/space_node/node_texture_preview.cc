@@ -22,6 +22,8 @@
 
 #include "MEM_guardedalloc.h"
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 #include "BLI_listbase.hh"
 #include "BLI_math_base.hh"
 #include "BLI_string.hh"
@@ -321,8 +323,45 @@ static void inline_preview_startjob(void *customdata, wmJobWorkerStatus *worker_
   if (job->tex_copy == nullptr || job->tex_copy->nodetree == nullptr) {
     return;
   }
+  TexProfilerConsumerScope prof_consumer("Node Preview Thumbnail");
+  TexProfilerSession *prof_session = nullptr;
+  struct ProfJob {
+    TexProfilerSession *session;
+    double start_ms;
+    bool ok;
+    ~ProfJob()
+    {
+      if (session != nullptr) {
+        tex_profiler_job_event(session,
+                               "job:NodePreviewThumbnail",
+                               "Node Preview Thumbnail",
+                               "Viewer Thumbnail",
+                               ok ? 2 : 3,
+                               tex_profiler_now_ms() - start_ms);
+        tex_profiler_set_thread_session(nullptr);
+        tex_profiler_session_end(session,
+                                 ok ? TEX_PROF_STATUS_COMPLETED : TEX_PROF_STATUS_CANCELLED,
+                                 tex_profiler_now_ms() - start_ms,
+                                 0.0,
+                                 nullptr);
+      }
+    }
+  } prof_job{nullptr, tex_profiler_now_ms(), true};
+  if (tex_profiler_is_enabled() && !tex_profiler_is_paused()) {
+    prof_session = tex_profiler_session_begin(
+        "Node Preview Thumbnail", job->tex_copy->nodetree->id.name);
+    if (prof_session != nullptr) {
+      prof_job.session = prof_session;
+      tex_profiler_set_thread_session(prof_session);
+      tex_profiler_job_event(
+          prof_session, "job:NodePreviewThumbnail", "Node Preview Thumbnail", "Viewer Thumbnail", 0, 0.0);
+      tex_profiler_job_event(
+          prof_session, "job:NodePreviewThumbnail", "Node Preview Thumbnail", "Viewer Thumbnail", 1, 0.0);
+    }
+  }
   for (const InlinePreviewRequest &request : job->requests) {
     if (worker_status->stop || G.is_break) {
+      prof_job.ok = false;
       break;
     }
     bNode *viewer = find_viewer_node(job->tex_copy->nodetree, request.node_id);
@@ -351,6 +390,7 @@ static void inline_preview_startjob(void *customdata, wmJobWorkerStatus *worker_
                                          &worker_status->stop);
     if (!ok) {
       IMB_freeImBuf(ibuf);
+      prof_job.ok = false;
       break;
     }
     job->results.append(InlinePreviewResult{});

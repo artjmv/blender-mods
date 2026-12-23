@@ -252,6 +252,7 @@ struct CacheEntry {
 struct LookupResult {
   LookupStatus status = LookupStatus::Miss;
   uint64_t payload_id = 0;
+  uint64_t payload_bytes = 0;
   Digest stored_revision;
   uint32_t uses = 0;
   uint64_t last_used = 0;

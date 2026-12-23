@@ -48,6 +48,7 @@ set(SRC
   node_templates.cc
   node_texture_image_bake.cc
   node_texture_preview.cc
+  node_texture_profiler_ui.cc
   node_tree_interface_ui.cc
   node_view.cc
   space_node.cc

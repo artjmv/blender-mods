@@ -48,6 +48,8 @@
 
 #include "NOD_texture.h"
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 #include "ED_image.hh" /* own include */
 #include "ED_node.hh"
 #include "ED_mesh.hh"
@@ -457,6 +459,43 @@ static void image_viewer_startjob(void *customdata, wmJobWorkerStatus *worker_st
       ibuf, IMB_colormanagement_role_colorspace_name_get(COLOR_ROLE_SCENE_LINEAR));
   ibuf->flags |= ImBufFlags::AlphaPremul;
 
+  TexProfilerConsumerScope prof_consumer("Image Editor Preview");
+  TexProfilerSession *prof_session = nullptr;
+  struct ProfJob {
+    TexProfilerSession *session;
+    double start_ms;
+    bool ok;
+    ~ProfJob()
+    {
+      if (session != nullptr) {
+        tex_profiler_job_event(session,
+                               "job:ImageEditorPreview",
+                               "Image Editor Preview",
+                               "Viewer Image",
+                               ok ? 2 : 3,
+                               tex_profiler_now_ms() - start_ms);
+        tex_profiler_set_thread_session(nullptr);
+        tex_profiler_session_end(session,
+                                 ok ? TEX_PROF_STATUS_COMPLETED : TEX_PROF_STATUS_CANCELLED,
+                                 tex_profiler_now_ms() - start_ms,
+                                 0.0,
+                                 nullptr);
+      }
+    }
+  } prof_job{nullptr, tex_profiler_now_ms(), true};
+  if (tex_profiler_is_enabled() && !tex_profiler_is_paused()) {
+    prof_session = tex_profiler_session_begin(
+        "Image Editor Preview", job->tex_copy->nodetree ? job->tex_copy->nodetree->id.name : nullptr);
+    if (prof_session != nullptr) {
+      prof_job.session = prof_session;
+      tex_profiler_set_thread_session(prof_session);
+      tex_profiler_job_event(
+          prof_session, "job:ImageEditorPreview", "Image Editor Preview", "Viewer Image", 0, 0.0);
+      tex_profiler_job_event(
+          prof_session, "job:ImageEditorPreview", "Image Editor Preview", "Viewer Image", 1, 0.0);
+    }
+  }
+
   bNode *viewer = nullptr;
   bNode *output = nullptr;
   bNodeTree *ntree = job->tex_copy->use_nodes ? job->tex_copy->nodetree : nullptr;
@@ -477,6 +516,7 @@ static void image_viewer_startjob(void *customdata, wmJobWorkerStatus *worker_st
                                       output,
                                       &worker_status->stop);
   if (!ok) {
+    prof_job.ok = false;
     IMB_freeImBuf(ibuf);
     return;
   }
@@ -683,7 +723,11 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
       rt.texture_viewer_width == width && rt.texture_viewer_height == height &&
       rt.texture_viewer_source_uid == source_uid)
   {
-    /* Returning to the displayed value supersedes any outstanding different result. */
+    /* Returning to the displayed value supersedes any outstanding different result and stops
+     * its evaluation instead of letting obsolete work run to completion in the background. */
+    if (rt.texture_viewer_pending_key != 0) {
+      WM_jobs_stop_type(CTX_wm_manager(C), ima, WM_JOB_TYPE_TEXTURE_VIEWER);
+    }
     rt.texture_viewer_pending_key = 0;
     rt.texture_viewer_dirty = false;
     return;

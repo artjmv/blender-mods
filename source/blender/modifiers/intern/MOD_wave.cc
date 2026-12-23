@@ -33,6 +33,8 @@
 
 #include "RE_texture.h"
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 #include "MOD_modifiertypes.hh"
 #include "MOD_ui_common.hh"
 #include "MOD_util.hh"
@@ -119,6 +121,7 @@ static void waveModifier_do(WaveModifierData *wmd,
                             float (*vertexCos)[3],
                             int verts_num)
 {
+  TexProfilerConsumerScope prof_consumer("Wave Modifier");
   const MDeformVert *dvert;
   int defgrp_index;
   float ctime = DEG_get_ctime(ctx->depsgraph);

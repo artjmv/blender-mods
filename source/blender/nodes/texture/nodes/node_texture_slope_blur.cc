@@ -14,8 +14,9 @@
  * - Color (Color): image to blur.
  * - Slope (Float): slope field; its gradient drives the direction and extent of every sample.
  *   Flat (default 0) is the identity.
- * - Intensity (Float, pixels per unit slope): signed total displacement scale. Negative values
- *   invert the direction. Clamped to +/-1024, non-finite values act as 0.
+ * - Intensity (Float, dimensionless): signed total displacement as a fraction of one image tile
+ *   per unit of normalized slope gradient. Negative values invert the direction. Clamped to
+ *   +/-kMaxIntensity, non-finite values act as 0.
  *
  * Properties:
  * - samples: number of iterative samples along the gradient direction, clamped to [1, 64],
@@ -74,7 +75,7 @@ static bke::bNodeSocketTemplate inputs[] = {
      0.0f,
      -kSoftIntensity,
      kSoftIntensity,
-     PROP_PIXEL},
+     PROP_NONE},
     {-1, ""},
 };
 
@@ -162,11 +163,19 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   };
 
   float gx, gy;
-  height_gradient(
-      sample_slope(-1, 0), sample_slope(1, 0), sample_slope(0, -1), sample_slope(0, 1), gx, gy);
+  slope_gradient_uv(sample_slope(-1, 0),
+                    sample_slope(1, 0),
+                    sample_slope(0, -1),
+                    sample_slope(0, 1),
+                    width,
+                    height,
+                    gx,
+                    gy);
   const float intensity = tex_input_value(in[2], p, thread);
-  float dx, dy;
-  displacement_pixels(gx, gy, intensity, dx, dy);
+  float dx_uv, dy_uv;
+  displacement_uv(gx, gy, intensity, dx_uv, dy_uv);
+  const float dx = dx_uv * float(width);
+  const float dy = dy_uv * float(height);
 
   if (dx == 0.0f && dy == 0.0f) {
     /* Exact identity for a flat Slope or zero/negligible Intensity, for any Samples/Combine. */

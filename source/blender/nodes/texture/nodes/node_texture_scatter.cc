@@ -188,8 +188,17 @@ static ScatterResult evaluate(TexParams *p,
 {
   texture_distribution::PatternChannels unused{0};
   auto &maps = channels ? *channels : unused;
+  if (tex_eval_is_cancelled()) {
+    out_color[0] = out_color[1] = out_color[2] = out_color[3] = 0.0f;
+    out_mask = 0.0f;
+    return {};
+  }
   const bool tileable = (node->custom2 & TEX_TILE_ON) != 0;
   auto sample = [&](float sx, float sy, float choice, float angle, float *rgba) {
+    if (tex_eval_is_cancelled()) {
+      rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0.0f;
+      return;
+    }
     texture_distribution::sample_pattern(maps, angle, rgba, node, in, p, thread, choice, sx, sy, tileable);
   };
   texture_tile_sampler::TileSamplerParams grid;
@@ -212,6 +221,9 @@ static ScatterResult evaluate(TexParams *p,
     TexParams local = *p;
     local.co = local.previewco = co;
     auto field = [&](int index, float x, float y) {
+      if (tex_eval_is_cancelled()) {
+        return 0.0f;
+      }
       co[0] = x;
       co[1] = y;
       return tex_input_value(in[index], &local, thread);
@@ -219,6 +231,10 @@ static ScatterResult evaluate(TexParams *p,
     auto vector_at = [&](float x, float y, float *v) {
       co[0] = x;
       co[1] = y;
+      if (tex_eval_is_cancelled()) {
+        v[0] = v[1] = 0.0f;
+        return;
+      }
       float rgba[4];
       tex_input_rgba(rgba, in[17], &local, thread);
       v[0] = rgba[0] * 2 - 1;
@@ -227,6 +243,11 @@ static ScatterResult evaluate(TexParams *p,
     return map_cell(cell, params, cx, cy, tileable, vector_active, field, vector_at);
   };
   const auto layer = texture_tile_sampler::ts_evaluate(p->co[0], p->co[1], grid, sample, place);
+  if (tex_eval_is_cancelled()) {
+    out_color[0] = out_color[1] = out_color[2] = out_color[3] = 0.0f;
+    out_mask = 0.0f;
+    return {};
+  }
   if (value) {
     *value = layer.value;
   }

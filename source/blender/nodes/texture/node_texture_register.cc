@@ -31,8 +31,8 @@ void register_texture_nodes()
   register_node_type_tex_range_mapping();
   register_node_type_tex_levels();
   register_node_type_tex_auto_levels();
-  register_node_type_tex_histogram_scan();
-  register_node_type_tex_histogram_range();
+  register_node_type_tex_value_scan();
+  register_node_type_tex_value_range();
   register_node_type_tex_height_blend();
   register_node_type_tex_pattern();
   register_node_type_tex_shape();

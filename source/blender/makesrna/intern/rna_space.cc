@@ -37,6 +37,8 @@
 #include "DNA_space_types.h"
 #include "DNA_view3d_types.h"
 
+#include "texture/node_texture_profiler.hh"
+
 #include "RNA_define.hh"
 
 #include "RNA_types.hh"
@@ -3150,6 +3152,30 @@ static int rna_SpaceNodeEditor_path_length(PointerRNA *ptr)
 {
   SpaceNode *snode = static_cast<SpaceNode *>(ptr->data);
   return ED_node_tree_path_length(snode);
+}
+
+static void rna_SpaceNodeEditor_texture_profiler_prefix_get(PointerRNA *ptr, char *value)
+{
+  const SpaceNode *snode = static_cast<SpaceNode *>(ptr->data);
+  const char *prefix = snode->texture_profiler_prefix[0] != '\0' ?
+                           snode->texture_profiler_prefix :
+                           TEX_PROFILER_DEFAULT_EXPORT_PREFIX;
+  strcpy(value, prefix);
+}
+
+static int rna_SpaceNodeEditor_texture_profiler_prefix_length(PointerRNA *ptr)
+{
+  const SpaceNode *snode = static_cast<SpaceNode *>(ptr->data);
+  const char *prefix = snode->texture_profiler_prefix[0] != '\0' ?
+                           snode->texture_profiler_prefix :
+                           TEX_PROFILER_DEFAULT_EXPORT_PREFIX;
+  return int(strlen(prefix));
+}
+
+static void rna_SpaceNodeEditor_texture_profiler_prefix_set(PointerRNA *ptr, const char *value)
+{
+  SpaceNode *snode = static_cast<SpaceNode *>(ptr->data);
+  STRNCPY(snode->texture_profiler_prefix, value);
 }
 
 static void rna_SpaceNodeEditor_path_clear(SpaceNode *snode, bContext *C)
@@ -8708,6 +8734,49 @@ static void rna_def_space_node_overlay(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Show Timing", "Display each node's last execution time");
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
 
+  prop = RNA_def_property(srna, "show_perf_time", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", SN_OVERLAY_SHOW_PERF_TIME);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop, "Show Execution Time", "Display each node's inclusive evaluation time");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "show_perf_self_time", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", SN_OVERLAY_SHOW_PERF_SELF_TIME);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(prop, "Show Self Time", "Display each node's self evaluation time");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "show_perf_eval_count", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", SN_OVERLAY_SHOW_PERF_EVAL_COUNT);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(prop, "Show Evaluation Count", "Display each node's evaluation count");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "show_perf_backend", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", SN_OVERLAY_SHOW_PERF_BACKEND);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(prop, "Show Backend", "Display each node's evaluation backend");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "show_perf_cache", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", SN_OVERLAY_SHOW_PERF_CACHE);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(prop, "Show Cache", "Display each node's cache hit/miss statistics");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "show_perf_memory", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", SN_OVERLAY_SHOW_PERF_MEMORY);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(prop, "Show Memory", "Display each node's buffer memory usage");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
+  prop = RNA_def_property(srna, "show_perf_heatmap", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", SN_OVERLAY_SHOW_PERF_HEATMAP);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(prop, "Show Performance Heatmap", "Color node stats by cost");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
+
   prop = RNA_def_property(srna, "show_context_path", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "overlay.flag", SN_OVERLAY_SHOW_PATH);
   RNA_def_property_boolean_default(prop, true);
@@ -8838,6 +8907,17 @@ static void rna_def_space_node(BlenderRNA *brna)
                            "from the scene color management");
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, "rna_Space_tex_viewer_display_update");
+
+  prop = RNA_def_property(srna, "texture_profiler_prefix", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_SpaceNodeEditor_texture_profiler_prefix_get",
+                                "rna_SpaceNodeEditor_texture_profiler_prefix_length",
+                                "rna_SpaceNodeEditor_texture_profiler_prefix_set");
+  RNA_def_property_string_maxlength(prop, 63);
+  RNA_def_property_ui_text(prop,
+                           "Export Prefix",
+                           "Prefix for automatic Texture Node Editor profiler export filenames");
+  RNA_def_property_update(prop, NC_SPACE | ND_SPACE_NODE, nullptr);
 
   prop = RNA_def_property(srna, "texture_type", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "texfrom");

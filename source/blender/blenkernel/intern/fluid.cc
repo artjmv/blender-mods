@@ -70,6 +70,8 @@
 #  include "BKE_scene.hh"
 #  include "BKE_texture.h"
 
+#  include "../../nodes/texture/node_texture_profiler.hh"
+
 #  include "DEG_depsgraph.hh"
 #  include "DEG_depsgraph_query.hh"
 
@@ -1798,6 +1800,7 @@ static void sample_mesh(FluidFlowSettings *ffs,
                         float y,
                         float z)
 {
+  TexProfilerConsumerScope prof_consumer("Fluid Flow Texture");
   float ray_dir[3] = {1.0f, 0.0f, 0.0f};
 
   float volume_factor = 0.0f;

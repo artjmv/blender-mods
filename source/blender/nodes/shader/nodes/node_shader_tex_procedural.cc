@@ -23,6 +23,8 @@
 #include "RE_texture.h"
 #include "NOD_texture.h"
 
+#include "../../texture/node_texture_profiler.hh"
+
 namespace blender {
 namespace nodes::node_shader_tex_procedural_cc {
 
@@ -184,6 +186,7 @@ class SampleTexture : public mf::MultiFunction {
 
   void call(const IndexMask &mask, mf::Params params, mf::Context /*context*/) const override
   {
+    TexProfilerConsumerScope prof_consumer("Shader Texture (CPU)");
     const VArray<float3> &vectors = params.readonly_single_input<float3>(0, "");
 
     auto fetch_buffer = [&](const int param_index, const TexPublishedSocket &socket) {
@@ -362,6 +365,7 @@ static int gpu(GPUMaterial *mat,
                GPUNodeStack *in,
                GPUNodeStack *out)
 {
+  TexProfilerConsumerScope prof_consumer("Shader Texture (EEVEE)");
   bool has_output = false;
   for (const bNodeSocket &socket : node->outputs) {
     if (out[socket.index()].hasoutput) {

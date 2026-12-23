@@ -1079,25 +1079,12 @@ static void def_tex_pattern(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_histogram_scan(BlenderRNA * /*brna*/, StructRNA *srna)
+static void def_tex_value_scan(BlenderRNA * /*brna*/, StructRNA *srna)
 {
-  PropertyRNA *prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
+  PropertyRNA *prop = RNA_def_property(srna, "invert_position", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
   RNA_def_property_boolean_default(prop, false);
-  RNA_def_property_ui_text(prop, "Invert", "Invert the remapped output (1 - result)");
-  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
-  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
-}
-
-static void def_tex_histogram_range(BlenderRNA * /*brna*/, StructRNA *srna)
-{
-  PropertyRNA *prop = RNA_def_property(srna, "clamp", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
-  RNA_def_property_boolean_default(prop, true);
-  RNA_def_property_ui_text(prop,
-                           "Clamp",
-                           "Clamp the normalized position to 0-1 before mapping to the "
-                           "destination range");
+  RNA_def_property_ui_text(prop, "Invert Position", "Mirror the Position value (0.9 behaves like 0.1)");
   RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
@@ -1532,8 +1519,8 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeDirectionalWarp", def_tex_directional_warp);
   define("TextureNode", "TextureNodeMultiDirectionalWarp", def_tex_multi_directional_warp);
   define("TextureNode", "TextureNodeSlopeBlur", def_tex_slope_blur);
-  define("TextureNode", "TextureNodeHistogramScan", def_tex_histogram_scan);
-  define("TextureNode", "TextureNodeHistogramRange", def_tex_histogram_range);
+  define("TextureNode", "TextureNodeValueScan", def_tex_value_scan);
+  define("TextureNode", "TextureNodeValueRange");
   define("TextureNode", "TextureNodeBrightContrast");
   define("TextureNode", "TextureNodeHueSaturation");
   define("TextureNode", "TextureNodeImage", def_tex_image);

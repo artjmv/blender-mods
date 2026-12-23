@@ -16,7 +16,9 @@
  */
 
 #include "node_texture_gpu.hh"
+#include "node_texture_profiler.hh"
 #include "node_texture_gpu_integration.hh"
+
 #include "node_texture_gpu_periodic_magic.hh"
 #include "node_texture_gpu_periodic_marble_wood.hh"
 #include "node_texture_gpu_periodic_musgrave.hh"
@@ -99,6 +101,11 @@
 #include "WM_api.hh"
 
 namespace blender {
+
+static void prof_node_key(const bNode *node, char *key, size_t key_size)
+{
+  BLI_snprintf(key, key_size, "node:%d", node != nullptr ? node->identifier : 0);
+}
 
 /* -------------------------------------------------------------------- */
 /** \name Granular periodic GPU capability check
@@ -1699,22 +1706,29 @@ class ProgramBuilder {
         const bNodeSocket *src_sock = link->fromsock;
         const bNode *resolved_node = nullptr;
         const bNodeSocket *resolved_sock = nullptr;
-        if (resolve_passthrough_source(src_node, src_sock, &resolved_node, &resolved_sock) &&
-            !pass_members_.count(resolved_node))
-        {
-          const int ext_index = register_pass_input(owner, resolved_node, resolved_sock);
-          if (!ok || ext_index < 0) {
+        if (resolve_passthrough_source(src_node, src_sock, &resolved_node, &resolved_sock)) {
+          const bool is_parameter = resolved_node->idname != nullptr &&
+                                    STREQ(resolved_node->idname, "TextureNodeParameter");
+          /* TextureNodeParameter is not a pixel pass: resolve_output() inlines it as a constant
+           * or shader parameter. */
+          if (is_parameter) {
+            return resolve_output(*resolved_node, resolved_sock, recursion + 1, allow_params);
+          }
+          if (!pass_members_.count(resolved_node)) {
+            const int ext_index = register_pass_input(owner, resolved_node, resolved_sock);
+            if (!ok || ext_index < 0) {
+              return in;
+            }
+            VType st;
+            if (!vtype_from_socket(resolved_sock->type, st)) {
+              st = VType::Color;
+            }
+            in.is_const = false;
+            in.is_pass_input = true;
+            in.pass_input_index = ext_index;
+            in.type = st;
             return in;
           }
-          VType st;
-          if (!vtype_from_socket(resolved_sock->type, st)) {
-            st = VType::Color;
-          }
-          in.is_const = false;
-          in.is_pass_input = true;
-          in.pass_input_index = ext_index;
-          in.type = st;
-          return in;
         }
       }
       return resolve_output(*link->fromnode, link->fromsock, recursion + 1, allow_params);
@@ -1985,8 +1999,8 @@ class ProgramBuilder {
       case TEX_NODE_SEPARATE_XYZ:
       case TEX_NODE_GAMMA:
       case TEX_NODE_LEVELS:
-      case TEX_NODE_HISTOGRAM_SCAN:
-      case TEX_NODE_HISTOGRAM_RANGE:
+      case TEX_NODE_VALUE_SCAN:
+      case TEX_NODE_VALUE_RANGE:
       case TEX_NODE_CLAMP:
       case TEX_NODE_MAP_RANGE:
       case TEX_NODE_MAPPING:
@@ -2644,9 +2658,9 @@ class CodeGenerator {
       out += tex_gpu_graph::glsl_library();
     }
     const CInput mask_in = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
-    const CInput thr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
+    const CInput tvr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
     out += emit_distance_transform_scalar_helper(mask_in, "dt_mask_at");
-    out += emit_distance_transform_scalar_helper(thr_in, "dt_threshold_at");
+    out += emit_distance_transform_scalar_helper(tvr_in, "dt_threshold_at");
     out += "void main()\n{\n";
     out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
     out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
@@ -3003,11 +3017,11 @@ void main(){
       out += tex_gpu_graph::glsl_library();
     }
     const CInput mask_in = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
-    const CInput thr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
+    const CInput tvr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
     const CInput width_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
     const CInput round_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
     out += emit_edge_detect_mask_helper(mask_in, tileable);
-    out += emit_distance_transform_scalar_helper(thr_in, "ed_threshold_at");
+    out += emit_distance_transform_scalar_helper(tvr_in, "ed_threshold_at");
     out += emit_distance_transform_scalar_helper(width_in, "ed_width_at");
     out += emit_distance_transform_scalar_helper(round_in, "ed_roundness_at");
     out += R"GLSL(
@@ -3134,9 +3148,9 @@ void main()
       out += tex_gpu_graph::glsl_library();
     }
     const CInput mask_in = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
-    const CInput thr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
+    const CInput tvr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
     out += emit_flood_fill_scalar_helper(mask_in, "ff_mask_at");
-    out += emit_flood_fill_scalar_helper(thr_in, "ff_threshold_at");
+    out += emit_flood_fill_scalar_helper(tvr_in, "ff_threshold_at");
     out += "void main()\n{\n";
     out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
     out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
@@ -5139,12 +5153,13 @@ float bl_ts_de_falloff(int type, float t)
   }
 
   /* Slope Blur (WRP04): Global pass node. Every output pixel computes the central-difference
-   * gradient of the Slope input exactly like Warp (WRP01), scales it by Intensity, then takes
-   * `samples` bilinear samples of the materialized Color image sweeping progressively from the
-   * pixel center to the full clamped displacement, combining them channel-wise (Average,
-   * Maximum or Minimum stored in `custom1`). The sample count is stored in `custom2` bits
-   * [4..11]. Borders are Repeat when the Tileable flag in `custom2` bit 0 is set and Extend
-   * otherwise. The formulas mirror `node_texture_slope_blur_math.hh`. */
+   * gradient of the Slope input in normalized UV units (slope change per tile width/height),
+   * scales it by the dimensionless Intensity into a UV displacement fraction clamped to
+   * +/-kMaxDisplacementUV, then takes `samples` bilinear samples of the materialized Color
+   * image sweeping progressively from the pixel center to the full displacement, combining
+   * them channel-wise (Average, Maximum or Minimum stored in `custom1`). The sample count is
+   * stored in `custom2` bits [4..11]. Borders are Repeat when the Tileable flag in `custom2`
+   * bit 0 is set and Extend otherwise. The formulas mirror `node_texture_slope_blur_math.hh`. */
   void emit_slope_blur_node(const int idx, const CNode &cn, std::string &out)
   {
     if (cn.outputs.is_empty()) {
@@ -5209,7 +5224,7 @@ float bl_ts_de_falloff(int type, float t)
         read_input(cn.inputs[1], VType::Float, neighbor_co(0, 1), "sb_su", decls);
 
     const std::string max_int = glsl_float(texture_slope_blur::kMaxIntensity);
-    const std::string max_disp = glsl_float(texture_slope_blur::kMaxDisplacementPixels);
+    const std::string max_disp_uv = glsl_float(texture_slope_blur::kMaxDisplacementUV);
 
     std::string body;
     body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
@@ -5229,9 +5244,11 @@ float bl_ts_de_falloff(int type, float t)
     body += "  sb_sr = (abs(sb_sr) <= 1.0e38) ? sb_sr : 0.0;\n";
     body += "  sb_sd = (abs(sb_sd) <= 1.0e38) ? sb_sd : 0.0;\n";
     body += "  sb_su = (abs(sb_su) <= 1.0e38) ? sb_su : 0.0;\n";
-    body += "  vec2 sb_grad = vec2((sb_sr - sb_sl) * 0.5, (sb_su - sb_sd) * 0.5);\n";
+    body += "  vec2 sb_grad = vec2((sb_sr - sb_sl) * 0.5 * dims.x, "
+            "(sb_su - sb_sd) * 0.5 * dims.y);\n";
     body += "  vec2 sb_disp = sb_int * sb_grad;\n";
-    body += "  sb_disp = clamp(sb_disp, vec2(-" + max_disp + "), vec2(" + max_disp + "));\n";
+    body += "  sb_disp = clamp(sb_disp, vec2(-" + max_disp_uv + "), vec2(" + max_disp_uv +
+            "));\n";
     body += "  sb_disp = vec2((abs(sb_disp.x) <= 1.0e38) ? sb_disp.x : 0.0, "
             "(abs(sb_disp.y) <= 1.0e38) ? sb_disp.y : 0.0);\n";
     body += "  vec4 sb_acc = vec4(0.0);\n";
@@ -5242,7 +5259,7 @@ float bl_ts_de_falloff(int type, float t)
     else {
       body += "    float sb_f = 0.0;\n";
     }
-    body += "    vec2 sb_off = sb_disp * sb_f;\n";
+    body += "    vec2 sb_off = sb_disp * dims * sb_f;\n";
     body += "    vec4 sb_sample = bl_ts_sample_pixel_center(" + color_sampler +
             ", vec2(center) + sb_off, nominal, " + std::to_string(pi_color.halo) +
             ", 3, 1, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ");\n";
@@ -6871,44 +6888,42 @@ float bl_ts_de_falloff(int type, float t)
         fn(0, body);
         break;
       }
-      case TEX_NODE_HISTOGRAM_SCAN: {
+      case TEX_NODE_VALUE_SCAN: {
         if (vars.size() < 3 || out_count < 1) {
           fn(0, "  return 0.0;\n");
           break;
         }
-        const bool invert = (node->custom1 & 1) != 0;
+        const bool invert_position = (node->custom1 & 1) != 0;
         std::string body;
-        body += "  float hs_v = " + vars[0] + ";\n";
-        body += "  float hs_pos = " + vars[1] + ";\n";
-        body += "  float hs_c = " + vars[2] + ";\n";
-        body += "  float hs_r;\n";
-        body += "  if (hs_c >= 1.0) { hs_r = hs_v < hs_pos ? 0.0 : 1.0; }\n";
-        body += "  else { hs_r = clamp((hs_v - hs_pos) / (1.0 - hs_c) + 0.5, 0.0, 1.0); }\n";
-        if (invert) {
-          body += "  hs_r = 1.0 - hs_r;\n";
-        }
-        body += "  return hs_r;\n";
+        body += "  float vs_v = " + vars[0] + ";\n";
+        body += "  float vs_pos = " + vars[1] + ";\n";
+        body += "  float vs_con = " + vars[2] + ";\n";
+        body += invert_position ? "  float vs_p = vs_pos;\n" :
+                                  "  float vs_p = 1.0 - vs_pos;\n";
+        body += "  float vs_a = min(vs_p * 2.0, 1.0);\n";
+        body += "  float vs_b = max(vs_p * 2.0 - 1.0, 0.0);\n";
+        body += "  float vs_c = clamp(vs_con * 0.5, 0.0, 1.0);\n";
+        body += "  float vs_lo = vs_b + vs_c * (vs_a - vs_b);\n";
+        body += "  float vs_hi = vs_a - vs_c * (vs_a - vs_b);\n";
+        body += "  float vs_span = vs_hi - vs_lo;\n";
+        body += "  if (vs_span == 0.0) { return vs_v < vs_lo ? 0.0 : 1.0; }\n";
+        body += "  return clamp((vs_v - vs_lo) / vs_span, 0.0, 1.0);\n";
         fn(0, body);
         break;
       }
-      case TEX_NODE_HISTOGRAM_RANGE: {
-        if (vars.size() < 5 || out_count < 1) {
+      case TEX_NODE_VALUE_RANGE: {
+        if (vars.size() < 3 || out_count < 1) {
           fn(0, "  return 0.0;\n");
           break;
         }
-        const bool clamp_output = (node->custom1 & 1) != 0;
         std::string body;
-        body += "  float hr_v = " + vars[0] + ";\n";
-        body += "  float hr_src_min = " + vars[1] + ";\n";
-        body += "  float hr_src_max = " + vars[2] + ";\n";
-        body += "  float hr_dst_min = " + vars[3] + ";\n";
-        body += "  float hr_dst_max = " + vars[4] + ";\n";
-        body += "  float hr_span = hr_src_max - hr_src_min;\n";
-        body += "  float hr_t = hr_span == 0.0 ? 0.0 : (hr_v - hr_src_min) / hr_span;\n";
-        if (clamp_output) {
-          body += "  hr_t = clamp(hr_t, 0.0, 1.0);\n";
-        }
-        body += "  return hr_dst_min + hr_t * (hr_dst_max - hr_dst_min);\n";
+        body += "  float vr_v = " + vars[0] + ";\n";
+        body += "  float vr_range = " + vars[1] + ";\n";
+        body += "  float vr_pos = " + vars[2] + ";\n";
+        body += "  float vr_high = min(vr_pos + vr_range * 0.5, vr_pos * 2.0);\n";
+        body += "  float vr_low = max(vr_pos - vr_range * 0.5, vr_pos * 2.0 - 1.0);\n";
+        body += "  float vr_t = clamp(vr_v, 0.0, 1.0);\n";
+        body += "  return vr_low + vr_t * (vr_high - vr_low);\n";
         fn(0, body);
         break;
       }
@@ -8468,6 +8483,13 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
   std::vector<gpu::Texture *> source_textures(builder.images.size(), nullptr);
   bool success = true;
   double peak_bytes = 0.0;
+  TexProfilerSession *prof = tex_profiler_get_thread_session();
+  const int prof_node_count = int(builder.nodes.size());
+  if (prof != nullptr && prof_node_count == 1 && builder.nodes[0].node != nullptr) {
+    char key[48];
+    prof_node_key(builder.nodes[0].node, key, sizeof(key));
+    tex_profiler_node_begin(prof, key, builder.nodes[0].node->name, builder.nodes[0].node->idname);
+  }
   const double t_eval_start = now_seconds();
   for (int t = 0; t < targets.size(); t++) {
     const tex_gpu_graph::ImageContract &contract = metas[t].contract;
@@ -8580,9 +8602,47 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
     if (r_error.empty()) {
       r_error = "GPU evaluation failed";
     }
+    if (prof != nullptr && prof_node_count == 1 && builder.nodes[0].node != nullptr) {
+      char key[48];
+      prof_node_key(builder.nodes[0].node, key, sizeof(key));
+      tex_profiler_node_end(prof, key, 0.0, 0.0, false, true);
+    }
     return false;
   }
   stats.vram_mb = float(peak_bytes / (1024.0 * 1024.0));
+  if (prof != nullptr) {
+    const double per_compile = prof_node_count > 0 ? stats.compile_ms / prof_node_count : 0.0;
+    for (const auto &cn : builder.nodes) {
+      if (cn.node == nullptr) {
+        continue;
+      }
+      char key[48];
+      prof_node_key(cn.node, key, sizeof(key));
+      tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
+      tex_profiler_node_set_backend(prof, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
+      tex_profiler_node_add_shader(prof, key, shader_hit, per_compile);
+      tex_profiler_node_set_resolution(prof, key, options.width, options.height);
+    }
+    if (prof_node_count == 1 && builder.nodes[0].node != nullptr) {
+      char key[48];
+      prof_node_key(builder.nodes[0].node, key, sizeof(key));
+      tex_profiler_node_end(prof, key, 0.0, 0.0, true, false);
+    }
+    else if (prof_node_count > 1) {
+      /* Fused pointwise graph: individual node cost is not separable, expose the shared
+       * dispatch cost split evenly and flag the rows as shared. */
+      const double share = stats.eval_ms / double(prof_node_count);
+      for (const auto &cn : builder.nodes) {
+        if (cn.node == nullptr) {
+          continue;
+        }
+        char key[48];
+        prof_node_key(cn.node, key, sizeof(key));
+        tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
+        tex_profiler_node_end(prof, key, share, 0.0, false, true);
+      }
+    }
+  }
   return true;
 }
 
@@ -8746,7 +8806,9 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
     const bool skip_prefix = reuse_input || reuse_field;
     const double t_eval_start = now_seconds();
     bool success = true;
+    TexProfilerSession *prof = tex_profiler_get_thread_session();
     for (int pass_index = 0; pass_index < int(plan.passes.size()) && success; pass_index++) {
+      const double prof_pass_start = now_seconds();
       if (!allocator.begin_pass(pass_index, &pool_status)) {
         r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
         r_error = "Pass texture allocation: " + pool_status.message;
@@ -10092,6 +10154,35 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         success = false;
         break;
       }
+      if (prof != nullptr && !builder.nodes.is_empty()) {
+        const double pass_ms = now_seconds() - prof_pass_start;
+        const double share = pass_ms / double(builder.nodes.size());
+        for (const auto &cn : builder.nodes) {
+          if (cn.node == nullptr) {
+            continue;
+          }
+          char key[48];
+          prof_node_key(cn.node, key, sizeof(key));
+          tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
+          tex_profiler_node_set_backend(prof, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
+          tex_profiler_node_set_resolution(prof, key, options.width, options.height);
+          tex_profiler_node_end(prof, key, share, 0.0, false, builder.nodes.size() > 1);
+        }
+      }
+    }
+
+    if (prof != nullptr && success) {
+      const double per_compile = !plan_nodes.empty() ? stats.compile_ms / double(plan_nodes.size()) : 0.0;
+      for (const bNode *node : plan_nodes) {
+        if (node == nullptr) {
+          continue;
+        }
+        char key[48];
+        prof_node_key(node, key, sizeof(key));
+        tex_profiler_node_set_info(prof, key, node->name, node->idname);
+        tex_profiler_node_add_shader(prof, key, !compiled_any, per_compile);
+        tex_profiler_node_set_backend(prof, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
+      }
     }
 
     if (!success) {
@@ -10233,8 +10324,45 @@ bool node_is_tileable(const bNode &node)
     /* Tileable flag stored in `custom2` with the same bit layout as the modern nodes. */
     return (node.custom2 & TEX_TILE_ON) != 0;
   }
-  return false;
 }
+
+struct TexProfilerGpuGuard {
+  TexProfilerSession *session = nullptr;
+  bool owns = false;
+  double start_ms = 0.0;
+  int status = TEX_PROF_STATUS_COMPLETED;
+  const char *note = nullptr;
+  TexProfilerSession *previous = nullptr;
+
+  TexProfilerGpuGuard(bNodeTree *ntree)
+  {
+    if (!tex_profiler_is_enabled() || tex_profiler_is_paused()) {
+      return;
+    }
+    /* Reuse the consumer session when GPU evaluation runs nested inside a materialization
+     * or preview evaluation so every node cost is attributed to the same consumer job. */
+    session = tex_profiler_get_thread_session();
+    if (session != nullptr) {
+      return;
+    }
+    session = tex_profiler_session_begin(tex_profiler_get_thread_consumer(),
+                                         ntree != nullptr ? ntree->id.name : nullptr);
+    if (session != nullptr) {
+      owns = true;
+      start_ms = now_seconds();
+      previous = tex_profiler_get_thread_session();
+      tex_profiler_set_thread_session(session);
+    }
+  }
+
+  ~TexProfilerGpuGuard()
+  {
+    if (owns && session != nullptr) {
+      tex_profiler_set_thread_session(previous);
+      tex_profiler_session_end(session, status, now_seconds() - start_ms, 0.0, note);
+    }
+  }
+};
 
 int fallback_reason_from_plan(const tex_gpu_graph::Plan &plan)
 {
@@ -10268,9 +10396,25 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
   if (r_stats != nullptr) {
     *r_stats = stats;
   }
+  TexProfilerGpuGuard prof_guard(ntree);
+  std::vector<const bNode *> prof_plan_nodes;
   auto fail = [&](const int reason, const char *msg) {
     stats.fallback_reason = reason;
     stats.backend_used = TEX_EVAL_USED_NONE;
+    prof_guard.status = TEX_PROF_STATUS_ERROR;
+    prof_guard.note = msg;
+    if (prof_guard.session != nullptr) {
+      for (const bNode *node : prof_plan_nodes) {
+        if (node == nullptr) {
+          continue;
+        }
+        char key[48];
+        prof_node_key(node, key, sizeof(key));
+        tex_profiler_node_set_backend(
+            prof_guard.session, key, TEX_PROF_BACKEND_CPU_FALLBACK, reason, msg);
+        tex_profiler_node_set_status(prof_guard.session, key, TEX_PROF_STATUS_ERROR);
+      }
+    }
     if (r_stats != nullptr) {
       *r_stats = stats;
     }
@@ -10310,6 +10454,20 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                                               &node_keys))
   {
     return fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, build_error.c_str());
+  }
+  prof_plan_nodes = plan_nodes;
+  if (prof_guard.session != nullptr) {
+    for (const bNode *node : prof_plan_nodes) {
+      if (node == nullptr) {
+        continue;
+      }
+      char key[48];
+      prof_node_key(node, key, sizeof(key));
+      tex_profiler_node_set_backend(prof_guard.session, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
+      tex_profiler_node_set_resolution(prof_guard.session, key, options.width, options.height);
+      tex_profiler_node_add_evaluation(prof_guard.session, key, 1, false);
+      tex_profiler_node_add_samples(prof_guard.session, key, int64_t(options.width) * options.height, options.width, options.height);
+    }
   }
   const tex_gpu_graph::Plan full_plan = tex_gpu_graph::plan_passes(request);
   if (!full_plan.ok) {
@@ -10617,6 +10775,23 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
   stats.backend_used = TEX_EVAL_USED_GPU;
   stats.fallback_reason = TEX_EVAL_FALLBACK_NONE;
   stats.cache_hit = (hit_count > 0) ? true : shader_hits;
+  if (prof_guard.session != nullptr && !targets.is_empty()) {
+    const double transfer_share = stats.transfer_ms / double(targets.size());
+    const double buffer_mb = double(options.width) * double(options.height) * 16.0 /
+                             (1024.0 * 1024.0);
+    for (int i = 0; i < int(targets.size()); i++) {
+      if (targets[i].node == nullptr) {
+        continue;
+      }
+      char key[48];
+      prof_node_key(targets[i].node, key, sizeof(key));
+      if (transfer_share > 0.0) {
+        tex_profiler_node_add_transfer(prof_guard.session, key, transfer_share);
+      }
+      /* One CPU result buffer is materialized per target output. */
+      tex_profiler_node_add_materialization(prof_guard.session, key, 1, buffer_mb);
+    }
+  }
   if (hit_count == 0 && !shader_hits) {
     stats.cache_hit = false;
   }

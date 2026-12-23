@@ -104,10 +104,13 @@
 #include "NOD_texture.h"
 #include "NOD_trace_values.hh"
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 #include "GEO_fillet_curves.hh"
 
 #include "node_intern.hh" /* own include */
 
+#include <array>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <sstream>
@@ -2591,6 +2594,98 @@ static Vector<NodeExtraInfoRow> node_get_extra_info(const bContext &C,
 
   if (snode.edittree->type == NTREE_COMPOSIT) {
     node_get_compositor_extra_info(tree_draw_ctx, snode, node, rows);
+    return rows;
+  }
+
+  if (snode.edittree->type == NTREE_TEXTURE) {
+    const int flags = snode.overlay.flag;
+    const bool show_time = (flags & SN_OVERLAY_SHOW_PERF_TIME) != 0;
+    const bool show_self = (flags & SN_OVERLAY_SHOW_PERF_SELF_TIME) != 0;
+    const bool show_count = (flags & SN_OVERLAY_SHOW_PERF_EVAL_COUNT) != 0;
+    const bool show_backend = (flags & SN_OVERLAY_SHOW_PERF_BACKEND) != 0;
+    const bool show_cache = (flags & SN_OVERLAY_SHOW_PERF_CACHE) != 0;
+    const bool show_memory = (flags & SN_OVERLAY_SHOW_PERF_MEMORY) != 0;
+    const bool show_heatmap = (flags & SN_OVERLAY_SHOW_PERF_HEATMAP) != 0;
+    if (!show_time && !show_self && !show_count && !show_backend && !show_cache &&
+        !show_memory && !show_heatmap)
+    {
+      return rows;
+    }
+    char key[32];
+    BLI_snprintf(key, sizeof(key), "node:%d", node.identifier);
+    const char *tree_name = snode.edittree->id.name;
+    TexProfilerNodeRow stats = {};
+    if (!tex_profiler_node_lookup(key, tree_name, &stats)) {
+      return rows;
+    }
+    const float ratio = tex_profiler_node_cost_ratio(key, tree_name);
+    std::array<unsigned char, 4> heat_color;
+    if (show_heatmap) {
+      tex_profiler_cost_color(ratio, heat_color.data());
+    }
+    const auto append_row = [&](std::string text) {
+      NodeExtraInfoRow row;
+      row.text = std::move(text);
+      row.icon = ICON_PREVIEW_RANGE;
+      row.tooltip = TIP_("Texture evaluation statistics from the perf profiler");
+      if (show_heatmap) {
+        row.set_execute_fn = [heat_color](ui::Button &but) {
+          button_color_set(&but, heat_color.data());
+        };
+      }
+      rows.append(std::move(row));
+    };
+    const auto format_ms = [](double ms) -> std::string {
+      if (ms >= 1000.0) {
+        return fmt::format("{:.2f} s", ms / 1000.0);
+      }
+      return fmt::format("{:.2f} ms", ms);
+    };
+    if (show_backend) {
+      const char *backend = stats.backend == TEX_PROF_BACKEND_GPU ? "GPU" :
+                            stats.backend == TEX_PROF_BACKEND_CPU_FALLBACK ? "CPU fallback" :
+                            stats.backend == TEX_PROF_BACKEND_CPU ? "CPU" : "Unknown";
+      append_row(backend);
+    }
+    if (show_time) {
+      std::string text = fmt::format("{} ({:.0f}%)", format_ms(stats.inclusive_ms), ratio * 100.0f);
+      if (stats.shared_cost) {
+        text += " shared";
+      }
+      append_row(std::move(text));
+    }
+    if (show_self) {
+      append_row(fmt::format("{} self", format_ms(stats.self_ms)));
+    }
+    if (show_count) {
+      const long long evals = static_cast<long long>(stats.evaluations);
+      if (evals >= 1000000) {
+        append_row(fmt::format("{:.2f}M evals", double(evals) / 1.0e6));
+      }
+      else if (evals >= 1000) {
+        append_row(fmt::format("{:.1f}K evals", double(evals) / 1.0e3));
+      }
+      else {
+        append_row(fmt::format("{} evals", evals));
+      }
+    }
+    if (show_cache) {
+      if (stats.cache_hits > 0 || stats.cache_misses > 0) {
+        append_row(fmt::format("Cache H{} M{}", static_cast<long long>(stats.cache_hits),
+                               static_cast<long long>(stats.cache_misses)));
+      }
+      else {
+        append_row("Cache n/a");
+      }
+    }
+    if (show_memory) {
+      if (stats.buffer_mb > 0.0f) {
+        append_row(fmt::format("{:.2f} MB", stats.buffer_mb));
+      }
+      else {
+        append_row("Memory n/a");
+      }
+    }
     return rows;
   }
 

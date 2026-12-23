@@ -63,6 +63,8 @@
 #include "BKE_material.hh"
 #include "BKE_node.hh"
 #include "NOD_texture.h"
+
+#include "../../nodes/texture/node_texture_profiler.hh"
 #include "BKE_node_tree_update.hh"
 #include "BKE_object.hh"
 #include "BKE_pose_backup.h"
@@ -1198,6 +1200,7 @@ static void shader_preview_texture(ShaderPreview *sp, Tex *tex, Scene *sce, Rend
   RE_ReleaseResult(re);
 
   /* Fill in image buffer with the same evaluation used by the Texture Viewer Node image. */
+  TexProfilerConsumerScope prof_consumer("Render Preview");
   ntreeTexPreviewEval(tex, width, height, sce->r.cfra, rv_ibuf->float_data_for_write());
 }
 

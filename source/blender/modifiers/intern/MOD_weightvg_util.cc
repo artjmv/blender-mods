@@ -41,6 +41,8 @@
 #include "MOD_weightvg_util.hh"
 #include "RE_texture.h" /* Texture masking. */
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 namespace blender {
 
 void weightvg_do_map(
@@ -124,6 +126,7 @@ void weightvg_do_mask(const ModifierEvalContext *ctx,
                       const char *tex_uvlayer_name,
                       const bool invert_vgroup_mask)
 {
+  TexProfilerConsumerScope prof_consumer("Weight Paint Modifier");
   int ref_didx;
   int i;
 

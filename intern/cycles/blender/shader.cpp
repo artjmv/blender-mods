@@ -3190,59 +3190,76 @@ class TexTreeLower {
         outs[0] = color_val(mapped, alpha_or_one(color));
         break;
       }
-      case TEX_NODE_HISTOGRAM_SCAN: {
-        /* Mirrors `node_texture_histogram_scan.cc` and the GLSL emitted by
-         * `node_texture_gpu.cc`: hard threshold when contrast >= 1, otherwise a clamped ramp of
-         * width (1 - contrast) centered on Position, then optional inversion. */
-        ShaderOutput *hs_v = as_float_input(in(0));
-        ShaderOutput *hs_pos = as_float_input(in(1));
-        ShaderOutput *hs_c = as_float_input(in(2));
-        ShaderOutput *span = math_out(NODE_MATH_SUBTRACT, float_const(1.0f), hs_c);
-        ShaderOutput *is_soft = math_out(NODE_MATH_GREATER_THAN, span, float_const(0.0f));
-        ShaderOutput *safe_span = math_out(NODE_MATH_MAXIMUM, span, float_const(1e-30f));
-        ShaderOutput *q = math_out(NODE_MATH_DIVIDE,
-                                   math_out(NODE_MATH_SUBTRACT, hs_v, hs_pos),
-                                   safe_span);
-        ShaderOutput *soft = clamp_float(
-            math_out(NODE_MATH_ADD, q, float_const(0.5f)), 0.0f, 1.0f);
-        ShaderOutput *lt = math_out(NODE_MATH_LESS_THAN, hs_v, hs_pos);
-        ShaderOutput *hard = math_out(NODE_MATH_SUBTRACT, float_const(1.0f), lt);
-        ShaderOutput *r = mix_float(is_soft, hard, soft);
-        if ((node.custom1 & 1) != 0) {
-          r = math_out(NODE_MATH_SUBTRACT, float_const(1.0f), r);
-        }
-        outs[0] = float_val(r);
+      case TEX_NODE_VALUE_SCAN: {
+        /* Mirrors `node_texture_value_scan.cc` and the GLSL emitted by
+         * `node_texture_gpu.cc`: a Substance Levels adjustment with input bounds derived from
+         * Position, Contrast and Invert Position. */
+        ShaderOutput *vs_v = as_float_input(in(0));
+        ShaderOutput *vs_pos = as_float_input(in(1));
+        ShaderOutput *vs_con = as_float_input(in(2));
+        const bool invert_position = (node.custom1 & 1) != 0;
+        ShaderOutput *vs_p = invert_position ?
+                                 vs_pos :
+                                 math_out(NODE_MATH_SUBTRACT, float_const(1.0f), vs_pos);
+        ShaderOutput *vs_p2 = math_out(NODE_MATH_MULTIPLY, vs_p, float_const(2.0f));
+        ShaderOutput *vs_a = math_out(NODE_MATH_MINIMUM, vs_p2, float_const(1.0f));
+        ShaderOutput *vs_b = math_out(
+            NODE_MATH_MAXIMUM,
+            math_out(NODE_MATH_SUBTRACT, vs_p2, float_const(1.0f)),
+            float_const(0.0f));
+        ShaderOutput *vs_c = clamp_float(
+            math_out(NODE_MATH_MULTIPLY, vs_con, float_const(0.5f)), 0.0f, 1.0f);
+        ShaderOutput *vs_ab = math_out(NODE_MATH_SUBTRACT, vs_a, vs_b);
+        ShaderOutput *vs_cab = math_out(NODE_MATH_MULTIPLY, vs_c, vs_ab);
+        ShaderOutput *vs_lo = math_out(NODE_MATH_ADD, vs_b, vs_cab);
+        ShaderOutput *vs_hi = math_out(NODE_MATH_SUBTRACT, vs_a, vs_cab);
+        ShaderOutput *vs_span = math_out(NODE_MATH_SUBTRACT, vs_hi, vs_lo);
+        /* Exact zero test (Math Compare has an epsilon tolerance that CPU/GLSL do not use). */
+        ShaderOutput *vs_nonzero = math_out(
+            NODE_MATH_ABSOLUTE, math_out(NODE_MATH_SIGN, vs_span));
+        ShaderOutput *vs_is_zero = math_out(
+            NODE_MATH_SUBTRACT, float_const(1.0f), vs_nonzero);
+        ShaderOutput *vs_safe_span = math_out(NODE_MATH_ADD, vs_span, vs_is_zero);
+        ShaderOutput *vs_t = math_out(NODE_MATH_DIVIDE,
+                                      math_out(NODE_MATH_SUBTRACT, vs_v, vs_lo),
+                                      vs_safe_span);
+        vs_t = math_out(NODE_MATH_MULTIPLY, vs_t, vs_nonzero);
+        ShaderOutput *vs_soft = clamp_float(vs_t, 0.0f, 1.0f);
+        ShaderOutput *vs_lt = math_out(NODE_MATH_LESS_THAN, vs_v, vs_lo);
+        ShaderOutput *vs_hard = math_out(NODE_MATH_SUBTRACT, float_const(1.0f), vs_lt);
+        ShaderOutput *vs_r = math_out(
+            NODE_MATH_ADD,
+            math_out(NODE_MATH_MULTIPLY, vs_nonzero, vs_soft),
+            math_out(NODE_MATH_MULTIPLY, vs_is_zero, vs_hard));
+        outs[0] = float_val(vs_r);
         break;
       }
-      case TEX_NODE_HISTOGRAM_RANGE: {
-        /* Mirrors `node_texture_histogram_range.cc` and the GLSL emitted by
-         * `node_texture_gpu.cc`: normalize the value in the source range (zero when the range is
-         * degenerate), optionally clamp to 0-1, then map to the destination range. */
-        ShaderOutput *hr_v = as_float_input(in(0));
-        ShaderOutput *hr_src_min = as_float_input(in(1));
-        ShaderOutput *hr_src_max = as_float_input(in(2));
-        ShaderOutput *hr_dst_min = as_float_input(in(3));
-        ShaderOutput *hr_dst_max = as_float_input(in(4));
-        ShaderOutput *hr_span = math_out(NODE_MATH_SUBTRACT, hr_src_max, hr_src_min);
-        /* Exact zero test (Math Compare has an epsilon tolerance that CPU/GLSL do not use). */
-        ShaderOutput *hr_nonzero = math_out(
-            NODE_MATH_ABSOLUTE, math_out(NODE_MATH_SIGN, hr_span));
-        ShaderOutput *hr_is_zero = math_out(
-            NODE_MATH_SUBTRACT, float_const(1.0f), hr_nonzero);
-        ShaderOutput *hr_safe_span = math_out(NODE_MATH_ADD, hr_span, hr_is_zero);
-        ShaderOutput *hr_t = math_out(NODE_MATH_DIVIDE,
-                                      math_out(NODE_MATH_SUBTRACT, hr_v, hr_src_min),
-                                      hr_safe_span);
-        hr_t = math_out(NODE_MATH_MULTIPLY, hr_t, hr_nonzero);
-        if ((node.custom1 & 1) != 0) {
-          hr_t = clamp_float(hr_t, 0.0f, 1.0f);
-        }
-        ShaderOutput *hr_out_span = math_out(NODE_MATH_SUBTRACT, hr_dst_max, hr_dst_min);
-        ShaderOutput *hr_out = math_out(
+      case TEX_NODE_VALUE_RANGE: {
+        /* Mirrors `node_texture_value_range.cc` and the GLSL emitted by
+         * `node_texture_gpu.cc`: reduce and offset the output window with Range and Position. */
+        ShaderOutput *vr_v = as_float_input(in(0));
+        ShaderOutput *vr_range = as_float_input(in(1));
+        ShaderOutput *vr_pos = as_float_input(in(2));
+        ShaderOutput *vr_half = math_out(
+            NODE_MATH_MULTIPLY, vr_range, float_const(0.5f));
+        ShaderOutput *vr_high = math_out(
+            NODE_MATH_MINIMUM,
+            math_out(NODE_MATH_ADD, vr_pos, vr_half),
+            math_out(NODE_MATH_MULTIPLY, vr_pos, float_const(2.0f)));
+        ShaderOutput *vr_low = math_out(
+            NODE_MATH_MAXIMUM,
+            math_out(NODE_MATH_SUBTRACT, vr_pos, vr_half),
+            math_out(NODE_MATH_SUBTRACT,
+                     math_out(NODE_MATH_MULTIPLY, vr_pos, float_const(2.0f)),
+                     float_const(1.0f)));
+        ShaderOutput *vr_t = clamp_float(vr_v, 0.0f, 1.0f);
+        ShaderOutput *vr_out = math_out(
             NODE_MATH_ADD,
-            hr_dst_min,
-            math_out(NODE_MATH_MULTIPLY, hr_t, hr_out_span));
-        outs[0] = float_val(hr_out);
+            vr_low,
+            math_out(NODE_MATH_MULTIPLY,
+                     vr_t,
+                     math_out(NODE_MATH_SUBTRACT, vr_high, vr_low)));
+        outs[0] = float_val(vr_out);
         break;
       }
       case TEX_NODE_HEIGHT_BLEND: {

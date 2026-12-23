@@ -10,20 +10,24 @@
  *
  * Semantics (identical for CPU, GPU compute and the independent numpy reference):
  *
- * - The Slope input is a scalar field materialized on the evaluated pixel grid. Its gradient is
- *   the central difference in pixel units (same convention as Warp, WRP01):
- *       gx = (S(x + 1, y) - S(x - 1, y)) / 2
- *       gy = (S(x, y + 1) - S(x, y - 1)) / 2
- *   so the gradient unit is "slope units per pixel". Non-finite slope taps count as 0.
- * - The Intensity input is linkable and expressed in pixels of total displacement per unit of
- *   slope gradient. It is clamped to +/-kMaxIntensity and non-finite values count as 0.
- * - The total displacement vector is
- *       d = clamp(Intensity * (gx, gy), -kMaxDisplacementPixels, +kMaxDisplacementPixels)
- *   per axis (non-finite components -> 0).
+ * - The Slope input is a scalar field materialized on the evaluated `W x H` pixel grid. The
+ *   node works in normalized texture coordinates `t = (u, v) in [0, 1]^2` (the [-1, 1] texture
+ *   domain mapped to [0, 1], one tile wide) so its result is resolution independent. The
+ *   gradient is the central difference in normalized UV units:
+ *       gx = (S(x + 1, y) - S(x - 1, y)) * 0.5 * W
+ *       gy = (S(x, y + 1) - S(x, y - 1)) * 0.5 * H
+ *   so the gradient unit is "slope units per tile width/height". Non-finite slope taps count
+ *   as 0.
+ * - The Intensity input is linkable and dimensionless: it is the fraction of one image tile
+ *   of total displacement per unit of normalized slope gradient. It is clamped to
+ *   +/-kMaxIntensity and non-finite values count as 0.
+ * - The total displacement in UV fraction is
+ *       d_uv = clamp(Intensity * (gx, gy), -kMaxDisplacementUV, +kMaxDisplacementUV)
+ *   per axis (non-finite components -> 0), which corresponds to `d_uv * (W, H)` pixels.
  * - The node takes `samples` (integer property `samples`, clamped to [kMinSamples,
  *   kMaxSamples], default kDefaultSamples) iterative bilinear samples of the Color input along
- *   `d`. For sample index `k = 0 .. samples-1` the sample position is
- *       p_k = (x, y) + d * (k / max(samples - 1, 1))
+ *   `d_uv`. For sample index `k = 0 .. samples-1` the sample position in pixels is
+ *       p_k = (x, y) + d_uv * (W, H) * (k / max(samples - 1, 1))
  *   so the samples sweep progressively from the pixel center (k = 0, unchanged input) to the
  *   full displacement `d` (k = samples - 1). With samples == 1 the only sample is the center,
  *   making the node an exact identity. A constant Slope has zero gradient, which also makes the
@@ -56,7 +60,67 @@
 
 namespace blender::texture_slope_blur {
 
-using namespace texture_warp;
+/** Largest absolute Intensity accepted by CPU and GPU (dimensionless UV displacement scale). */
+constexpr float kMaxIntensity = 16.0f;
+
+/** Largest absolute displacement per axis, as a fraction of one image tile (UV units). */
+constexpr float kMaxDisplacementUV = 1.0f;
+
+/** Default Intensity socket value (UV displacement per unit normalized slope gradient). */
+constexpr float kDefaultIntensity = 0.05f;
+
+/** Soft UI range of the Intensity socket. */
+constexpr float kSoftIntensity = 1.0f;
+
+/** Sanitize a slope value: non-finite values count as 0 (flat). */
+inline float sanitize_slope(const float slope)
+{
+  return std::isfinite(slope) ? slope : 0.0f;
+}
+
+/** Sanitize Intensity: non-finite values become 0 (identity), finite values are clamped. */
+inline float clamp_intensity(const float intensity)
+{
+  if (!std::isfinite(intensity)) {
+    return 0.0f;
+  }
+  return std::clamp(intensity, -kMaxIntensity, kMaxIntensity);
+}
+
+/** Central-difference slope gradient in normalized UV units for an evaluation grid of
+ * `width x height` pixels. Non-finite taps count as 0. */
+inline void slope_gradient_uv(const float s_left,
+                              const float s_right,
+                              const float s_down,
+                              const float s_up,
+                              const int width,
+                              const int height,
+                              float &gx,
+                              float &gy)
+{
+  gx = (sanitize_slope(s_right) - sanitize_slope(s_left)) * 0.5f * float(width);
+  gy = (sanitize_slope(s_up) - sanitize_slope(s_down)) * 0.5f * float(height);
+}
+
+/** Displacement as a fraction of the image tile (UV units) for a normalized gradient and
+ * dimensionless Intensity. Components clamp to +/-kMaxDisplacementUV and non-finite values
+ * become 0. */
+inline void displacement_uv(const float gx,
+                            const float gy,
+                            const float intensity,
+                            float &dx_uv,
+                            float &dy_uv)
+{
+  const float scale = clamp_intensity(intensity);
+  dx_uv = std::clamp(scale * gx, -kMaxDisplacementUV, kMaxDisplacementUV);
+  dy_uv = std::clamp(scale * gy, -kMaxDisplacementUV, kMaxDisplacementUV);
+  if (!std::isfinite(dx_uv)) {
+    dx_uv = 0.0f;
+  }
+  if (!std::isfinite(dy_uv)) {
+    dy_uv = 0.0f;
+  }
+}
 
 /** Smallest accepted number of iterative samples (one sample sits at the pixel center). */
 constexpr int kMinSamples = 1;

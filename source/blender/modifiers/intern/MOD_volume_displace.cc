@@ -32,6 +32,8 @@
 
 #include "RE_texture.h"
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 #include "RNA_access.hh"
 #include "RNA_prototypes.hh"
 
@@ -167,6 +169,7 @@ template<typename GridType> struct DisplaceOp {
 
   openvdb::Vec3d evaluate_texture(const openvdb::Vec3f &pos) const
   {
+    TexProfilerConsumerScope prof_consumer("Volume Displace Modifier");
     TexResult texture_result = {0};
     BKE_texture_get_value(this->texture, const_cast<float *>(pos.asV()), &texture_result, false);
     return {texture_result.trgba[0], texture_result.trgba[1], texture_result.trgba[2]};

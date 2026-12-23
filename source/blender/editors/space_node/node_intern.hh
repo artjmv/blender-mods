@@ -680,6 +680,13 @@ MenuType swap_root_catalogs_menu_type();
 
 void NODE_OT_sockets_sync(wmOperatorType *ot);
 void NODE_OT_texture_image_bake(wmOperatorType *ot);
+void NODE_OT_texture_profiler_capture(wmOperatorType *ot);
+void NODE_OT_texture_profiler_pause(wmOperatorType *ot);
+void NODE_OT_texture_profiler_detailed(wmOperatorType *ot);
+void NODE_OT_texture_profiler_reset(wmOperatorType *ot);
+void NODE_OT_texture_profiler_export_json(wmOperatorType *ot);
+void NODE_OT_texture_profiler_export_csv(wmOperatorType *ot);
+void node_texture_profiler_panel_register(ARegionType *art);
 
 /* `node_draw.cc` */
 void node_draw_texture_viewer_preview(const bContext &C,

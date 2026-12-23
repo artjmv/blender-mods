@@ -11,7 +11,10 @@
 
 #include "node_texture_gpu_cache.hh"
 
+#include "node_texture_profiler.hh"
+
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -634,6 +637,33 @@ const char *lookup_status_name(const LookupStatus status)
   return "unknown";
 }
 
+/* Record a cache lookup in the active profiler session. The identity node key is
+ * `scope:identifier`; the profiler addresses nodes as `node:identifier`. */
+static void profiler_record_cache_lookup(const OutputIdentity &identity,
+                                         const LookupStatus status,
+                                         const uint64_t payload_bytes)
+{
+  TexProfilerSession *session = tex_profiler_get_thread_session();
+  if (session == nullptr) {
+    return;
+  }
+  const size_t pos = identity.node.rfind(':');
+  if (pos == std::string::npos || pos + 1 >= identity.node.size()) {
+    return;
+  }
+  const std::string tail = identity.node.substr(pos + 1);
+  for (const char c : tail) {
+    if (!std::isdigit(static_cast<unsigned char>(c))) {
+      return;
+    }
+  }
+  const std::string key = "node:" + tail;
+  const int64_t hit = (status == LookupStatus::Hit) ? 1 : 0;
+  const int64_t miss = hit ? 0 : 1;
+  tex_profiler_node_add_cache(session, key.c_str(), hit, miss);
+  tex_profiler_session_add_cache(session, 1, hit, hit, double(payload_bytes));
+}
+
 LookupResult OutputCache::lookup(const OutputIdentity &identity, const Digest &revision)
 {
   stats_.lookups++;
@@ -642,6 +672,7 @@ LookupResult OutputCache::lookup(const OutputIdentity &identity, const Digest &r
   if (it == entries_.end()) {
     stats_.misses++;
     result.status = LookupStatus::Miss;
+    profiler_record_cache_lookup(identity, result.status, 0);
     return result;
   }
   CacheEntry &entry = it->second;
@@ -649,6 +680,7 @@ LookupResult OutputCache::lookup(const OutputIdentity &identity, const Digest &r
   if (entry.revision != revision) {
     stats_.stale++;
     result.status = LookupStatus::Stale;
+    profiler_record_cache_lookup(identity, result.status, 0);
     return result;
   }
   stats_.hits++;
@@ -656,8 +688,10 @@ LookupResult OutputCache::lookup(const OutputIdentity &identity, const Digest &r
   entry.uses++;
   result.status = LookupStatus::Hit;
   result.payload_id = entry.payload_id;
+  result.payload_bytes = entry.payload_bytes;
   result.uses = entry.uses;
   result.last_used = entry.last_used;
+  profiler_record_cache_lookup(identity, result.status, result.payload_bytes);
   return result;
 }
 

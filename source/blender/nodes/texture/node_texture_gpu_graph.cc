@@ -72,9 +72,9 @@ constexpr int TEX_NODE_NORMAL_INTENSITY = 439;
 constexpr int TEX_NODE_LEVELS = 440;
 constexpr int TEX_NODE_PATTERN = 442;
 constexpr int TEX_NODE_NORMAL_COMBINE = 443;
-constexpr int TEX_NODE_HISTOGRAM_SCAN = 444;
+constexpr int TEX_NODE_VALUE_SCAN = 444;
 constexpr int TEX_NODE_RANDOM_TRANSFORM = 445;
-constexpr int TEX_NODE_HISTOGRAM_RANGE = 446;
+constexpr int TEX_NODE_VALUE_RANGE = 446;
 constexpr int TEX_NODE_HEIGHT_BLEND = 447;
 constexpr int TEX_NODE_GPU_TEST = 448;
 constexpr int TEX_NODE_BLUR = 449;
@@ -156,9 +156,9 @@ static_assert(TEX_NODE_NORMAL_INTENSITY == 439);
 static_assert(TEX_NODE_LEVELS == 440);
 static_assert(TEX_NODE_PATTERN == 442);
 static_assert(TEX_NODE_NORMAL_COMBINE == 443);
-static_assert(TEX_NODE_HISTOGRAM_SCAN == 444);
+static_assert(TEX_NODE_VALUE_SCAN == 444);
 static_assert(TEX_NODE_RANDOM_TRANSFORM == 445);
-static_assert(TEX_NODE_HISTOGRAM_RANGE == 446);
+static_assert(TEX_NODE_VALUE_RANGE == 446);
 static_assert(TEX_NODE_HEIGHT_BLEND == 447);
 static_assert(TEX_NODE_GPU_TEST == 448);
 static_assert(TEX_NODE_BLUR == 449);
@@ -457,8 +457,8 @@ OpClassInfo classify_node(const int type_id)
     case TEX_NODE_NORMAL_INTENSITY:
     case TEX_NODE_LEVELS:
     case TEX_NODE_NORMAL_COMBINE:
-    case TEX_NODE_HISTOGRAM_SCAN:
-    case TEX_NODE_HISTOGRAM_RANGE:
+    case TEX_NODE_VALUE_SCAN:
+    case TEX_NODE_VALUE_RANGE:
     case TEX_NODE_HEIGHT_BLEND:
       return pointwise(false);
 

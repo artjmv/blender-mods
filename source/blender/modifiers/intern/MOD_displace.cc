@@ -44,6 +44,8 @@
 
 #include "RE_texture.h"
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 namespace blender {
 
 /* Displace */
@@ -178,6 +180,7 @@ static void displaceModifier_do_task(void *__restrict userdata,
   }
 
   if (data->tex_target) {
+    TexProfilerConsumerScope prof_consumer("Displace Modifier");
     BKE_texture_get_value_ex(data->tex_target, tex_co[iter], &texres, data->pool, false);
     delta = texres.tin - dmd->midlevel;
   }

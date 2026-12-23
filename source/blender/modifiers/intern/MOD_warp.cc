@@ -39,6 +39,8 @@
 
 #include "RE_texture.h"
 
+#include "../../nodes/texture/node_texture_profiler.hh"
+
 #include "MOD_ui_common.hh"
 #include "MOD_util.hh"
 
@@ -171,6 +173,7 @@ static void warpModifier_do(WarpModifierData *wmd,
                             float (*vertexCos)[3],
                             int verts_num)
 {
+  TexProfilerConsumerScope prof_consumer("Warp Modifier");
   Object *ob = ctx->object;
   float obinv[4][4];
   float mat_from[4][4];

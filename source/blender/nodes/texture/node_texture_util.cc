@@ -26,16 +26,108 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_string.hh"
 
 #include "BKE_node_runtime.hh"
 
 #include "NOD_texture.h"
 
+#include "node_texture_profiler.hh"
 #include "node_texture_util.hh"
 #include "node_util.hh"
 #include <optional>
+#include <atomic>
 
 namespace blender {
+
+/* Cancellation of an in-flight evaluation. The pointer is owned by the consumer job (e.g.
+ * wmJobWorkerStatus::stop) and is only read here. Workers inherit it when they enter the
+ * materialization row callback; job threads set it around ntreeTexPreviewEval. */
+static thread_local const bool *g_tex_eval_stop = nullptr;
+
+bool tex_eval_is_cancelled()
+{
+  const bool *stop = g_tex_eval_stop;
+  return stop != nullptr && *const_cast<const volatile bool *>(stop);
+}
+
+void tex_eval_set_cancel_source(const bool *stop)
+{
+  g_tex_eval_stop = stop;
+}
+
+const bool *tex_eval_get_cancel_source()
+{
+  return g_tex_eval_stop;
+}
+
+uint64_t tex_eval_grid_key(const void *owner,
+                           const TexEvalGridKind kind,
+                           const int px,
+                           const int py,
+                           const int grid_width,
+                           const int grid_height,
+                           const int resolution_x,
+                           const int resolution_y,
+                           const int cfra,
+                           const float z_offset)
+{
+  uint64_t hash = 1469598103934665603ULL;
+  auto mix = [&](const uint64_t value) {
+    hash ^= value;
+    hash *= 1099511628211ULL;
+  };
+  mix(uint64_t(reinterpret_cast<uintptr_t>(owner)));
+  mix(uint64_t(uint32_t(kind)));
+  mix(uint64_t(uint32_t(px)) | (uint64_t(uint32_t(py)) << 32));
+  mix(uint64_t(uint32_t(grid_width)) | (uint64_t(uint32_t(grid_height)) << 32));
+  mix(uint64_t(uint32_t(resolution_x)) | (uint64_t(uint32_t(resolution_y)) << 32));
+  mix(uint64_t(uint32_t(cfra)));
+  uint32_t z_bits = 0;
+  memcpy(&z_bits, &z_offset, sizeof(z_bits));
+  mix(uint64_t(z_bits));
+  return hash;
+}
+
+std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get(TexEvalCache *cache,
+                                                           const void *owner,
+                                                           const TexEvalGridKind kind,
+                                                           const int width,
+                                                           const int height,
+                                                           const int resolution_x,
+                                                           const int resolution_y,
+                                                           const int cfra,
+                                                           const float z_offset,
+                                                           const TexEvalGridFill &fill)
+{
+  if (cache == nullptr || width <= 0 || height <= 0) {
+    return nullptr;
+  }
+  const uint64_t key = tex_eval_grid_key(
+      owner, kind, 0, 0, width, height, resolution_x, resolution_y, cfra, z_offset);
+  std::shared_ptr<TexEvalGridSlot> slot;
+  {
+    std::lock_guard lock(cache->grid_mutex);
+    auto &existing = cache->grid_slots[key];
+    if (existing == nullptr) {
+      existing = std::make_shared<TexEvalGridSlot>();
+    }
+    slot = existing;
+  }
+  std::lock_guard slot_lock(slot->mutex);
+  if (slot->buffer != nullptr) {
+    return slot->buffer;
+  }
+  auto buffer = std::make_shared<TexEvalGridBuffer>();
+  buffer->width = width;
+  buffer->height = height;
+  buffer->values.resize(size_t(width) * size_t(height));
+  if (!fill(buffer->values)) {
+    return nullptr;
+  }
+  slot->buffer = buffer;
+  return buffer;
+}
 
 bool tex_node_poll_default(const bke::bNodeType * /*ntype*/,
                            const bNodeTree *ntree,
@@ -60,13 +152,36 @@ void tex_node_type_base(bke::bNodeType *ntype,
 
 static void tex_call_delegate(TexDelegate *dg, float *out, TexParams *params, short thread)
 {
+  if (tex_eval_is_cancelled()) {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    return;
+  }
   if (dg->node->runtime->need_exec) {
+    TexProfilerSession *prof_session = tex_profiler_get_thread_session();
+    if (prof_session != nullptr) {
+      char key[48];
+      BLI_snprintf(key, sizeof(key), "node:%d", dg->node->identifier);
+      tex_profiler_auto_node_begin(key, dg->node->name, dg->node->idname);
+      tex_profiler_node_add_evaluation(prof_session, key, 1, false);
+      tex_profiler_node_add_samples(prof_session,
+                                    key,
+                                    1,
+                                    params ? params->resolution_x : 0,
+                                    params ? params->resolution_y : 0);
+      dg->fn(out, params, dg->node, dg->in, thread);
+      tex_profiler_auto_node_end(key, TEX_PROF_BACKEND_CPU);
+      return;
+    }
     dg->fn(out, params, dg->node, dg->in, thread);
   }
 }
 
 static void tex_input(float *out, int num, bNodeStack *in, TexParams *params, short thread)
 {
+  if (tex_eval_is_cancelled()) {
+    memset(out, 0, size_t(num) * sizeof(float));
+    return;
+  }
   TexDelegate *dg = static_cast<TexDelegate *>(in->data);
   if (dg) {
     tex_call_delegate(dg, in->vec, params, thread);

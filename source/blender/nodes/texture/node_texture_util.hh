@@ -9,9 +9,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "BKE_node.hh"
@@ -50,11 +52,65 @@ struct TexBevelField {
   std::vector<int> offsets;
 };
 
+/** One materialized intermediate grid (e.g. a filter node input or its edge field).
+ * Immutable once published into a TexEvalGridSlot. */
+struct TexEvalGridBuffer {
+  int width = 0;
+  int height = 0;
+  std::vector<float> values;
+};
+
+struct TexEvalGridSlot {
+  std::mutex mutex;
+  std::shared_ptr<const TexEvalGridBuffer> buffer;
+};
+
 struct TexEvalCache {
   std::vector<std::unique_ptr<TexBevelField>> bevel_fields;
   std::mutex mutex;
   std::vector<TexAutoLevelsEntry> auto_levels;
+  /* Materialized intermediate grids of this evaluation pass, keyed by owner node, kind,
+   * resolution, frame and z offset. Filter nodes such as Edge Detect sample the same grid cell
+   * many times per output pixel and across neighboring pixels; a materialized float grid keeps
+   * the upstream graph evaluated once per grid cell and removes per-probe cache lookups. */
+  std::mutex grid_mutex;
+  std::unordered_map<uint64_t, std::shared_ptr<TexEvalGridSlot>> grid_slots;
 };
+
+/** Kind of intermediate value in the evaluation grid cache. Part of the cache identity so
+ * different intermediate functions of the same node do not alias. */
+enum TexEvalGridKind : int {
+  TEX_EVAL_GRID_COLOR = 0,
+  TEX_EVAL_GRID_EDGE = 1,
+};
+
+/** Build the cache key of one grid evaluation of \a owner (a node pointer). */
+uint64_t tex_eval_grid_key(const void *owner,
+                           TexEvalGridKind kind,
+                           int px,
+                           int py,
+                           int grid_width,
+                           int grid_height,
+                           int resolution_x,
+                           int resolution_y,
+                           int cfra,
+                           float z_offset);
+
+/** Return (materializing once per pass) the float grid identified by \a owner, \a kind,
+ * dimensions, resolution, frame and z offset. \a fill populates \a values with
+ * width * height samples and returns false when cancelled; a cancelled fill is not cached.
+ * Returns null when \a cache is null or the fill was cancelled. */
+using TexEvalGridFill = std::function<bool(std::vector<float> &values)>;
+std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get(TexEvalCache *cache,
+                                                           const void *owner,
+                                                           TexEvalGridKind kind,
+                                                           int width,
+                                                           int height,
+                                                           int resolution_x,
+                                                           int resolution_y,
+                                                           int cfra,
+                                                           float z_offset,
+                                                           const TexEvalGridFill &fill);
 
 struct TexCallData {
   TexResult *target;
@@ -102,6 +158,10 @@ struct TexDelegate {
   bNodeStack *in[MAX_SOCKET];
   int type;
 };
+
+bool tex_eval_is_cancelled();
+void tex_eval_set_cancel_source(const bool *stop);
+const bool *tex_eval_get_cancel_source();
 
 bool tex_node_poll_default(const bke::bNodeType *ntype,
                            const bNodeTree *ntree,

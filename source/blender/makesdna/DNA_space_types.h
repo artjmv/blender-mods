@@ -925,6 +925,9 @@ struct SpaceNode {
   eTexViewerDisplay tex_viewer_display = TEX_VIEWER_DISPLAY_AUTO;
   char _pad_tex_viewer[7] = {};
 
+  /** Prefix for automatic Texture Node Editor profiler export filenames. Empty uses the default. */
+  char texture_profiler_prefix[64] = "TNE_Profiler_";
+
   ed::space_node::SpaceNode_Runtime *runtime = nullptr;
 };
 
