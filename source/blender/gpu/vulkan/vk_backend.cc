@@ -25,6 +25,7 @@
 #include "gpu_validation.hh"
 
 #include "vk_batch.hh"
+#include "vk_binding_array.hh"
 #include "vk_context.hh"
 #include "vk_fence.hh"
 #include "vk_framebuffer.hh"
@@ -184,6 +185,9 @@ static Vector<StringRefNull> missing_capabilities_get(VkPhysicalDevice vk_physic
 
   /* Check device features. */
   VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+  VkPhysicalDeviceScalarBlockLayoutFeatures features_scalar_block_layout = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES};
+  features.pNext = &features_scalar_block_layout;
   vkGetPhysicalDeviceFeatures2(vk_physical_device, &features);
 
 #ifndef __APPLE__
@@ -203,6 +207,9 @@ static Vector<StringRefNull> missing_capabilities_get(VkPhysicalDevice vk_physic
   }
   if (features.features.drawIndirectFirstInstance == VK_FALSE) {
     missing_capabilities.append("draw indirect first instance");
+  }
+  if (features_scalar_block_layout.scalarBlockLayout == VK_FALSE) {
+    missing_capabilities.append("scalar block layout");
   }
 
   return missing_capabilities;
@@ -842,6 +849,11 @@ StorageBuf *VKBackend::storagebuf_alloc(size_t size, GPUUsageType usage, const c
   return new VKStorageBuffer(size, usage, name);
 }
 
+BufferBindingArray *VKBackend::buffer_binding_array_alloc(size_t size, const char *name)
+{
+  return new VKBufferBindingArray(size, name);
+}
+
 VertBuf *VKBackend::vertbuf_alloc()
 {
   return new VKVertexBuffer();
@@ -861,7 +873,6 @@ BottomLevelAS *VKBackend::blas_alloc(const char *name)
  *
  * GPU_rendering_begin can be called multiple times forming a hierarchy. rendering_depth is
  * increased for every GPU_rendering_begin and decreased when GPU_rendering_end is called.
- * Discarded resources are released when rendering_depth is set to 0.
  */
 static thread_local int32_t rendering_depth = 0;
 
@@ -881,30 +892,11 @@ void VKBackend::render_end()
       if (context != nullptr) {
         context->flush();
       }
-      std::scoped_lock lock(device.orphaned_data.mutex_get());
-      device.orphaned_data.move_data(device.orphaned_data_render,
-                                     device.orphaned_data.timeline_ + 1);
     }
   }
-
-  /* When performing animation render we want to release any discarded resources during rendering
-   * after each frame.
-   */
-  if (G.is_rendering && rendering_depth == 0 && !BLI_thread_is_main()) {
-    std::scoped_lock lock(device.orphaned_data.mutex_get());
-    device.orphaned_data.move_data(device.orphaned_data_render,
-                                   device.orphaned_data.timeline_ + 1);
-  }
 }
 
-void VKBackend::render_step(bool force_resource_release)
-{
-  if (force_resource_release) {
-    std::scoped_lock lock(device.orphaned_data.mutex_get());
-    device.orphaned_data.move_data(device.orphaned_data_render,
-                                   device.orphaned_data.timeline_ + 1);
-  }
-}
+void VKBackend::render_step(bool /*force_resource_release*/) {}
 
 void VKBackend::capabilities_init(VKDevice &device)
 {

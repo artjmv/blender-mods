@@ -26,6 +26,7 @@
 #include "DNA_scene_types.h"
 
 #include "RNA_access.hh"
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 #include "RNA_path.hh"
 
@@ -240,7 +241,7 @@ static std::optional<rctf> get_channel_fcurve_bounds(ed::animfilter::FCurveChann
                                                      ID *id,
                                                      std::optional<float2> range = {})
 {
-  FCurve *fcurve = channel.get_source<FCurve>();
+  FCurve *fcurve = channel.source().data_as<FCurve>();
   float *range_ptr = nullptr;
   if (range.has_value()) {
     range_ptr = range.value();
@@ -310,16 +311,17 @@ static std::optional<rctf> get_channel_data_bounds(ed::animfilter::AnimationChan
 
   if (channel.type() == AnimationChannelType::SUMMARY) {
     SummaryChannel &summary_channel = static_cast<SummaryChannel &>(channel);
-    foreach_channel(summary_channel, [&](AnimationChannel &child) {
-      if (child.type() == AnimationChannelType::DATA) {
-        DataChannel &data_channel = static_cast<DataChannel &>(child);
-        if (data_channel.data_type() == DataChannelType::FCURVE) {
-          std::optional<rctf> fcurve_bounds = get_channel_fcurve_bounds(
-              static_cast<FCurveChannel &>(data_channel), space_link, scene, id, range);
-          if (fcurve_bounds.has_value()) {
-            BLI_rctf_union(&bounds, &fcurve_bounds.value());
-          }
-        }
+    const ChannelVisitRule visit_rule = ChannelVisitRule::DATACHANNEL;
+    foreach_channel(summary_channel, visit_rule, [&](AnimationChannel &child) {
+      BLI_assert(child.type() == AnimationChannelType::DATA);
+      DataChannel &data_channel = static_cast<DataChannel &>(child);
+      if (data_channel.data_type() != DataChannelType::FCURVE) {
+        return;
+      }
+      std::optional<rctf> fcurve_bounds = get_channel_fcurve_bounds(
+          static_cast<FCurveChannel &>(data_channel), space_link, scene, id, range);
+      if (fcurve_bounds.has_value()) {
+        BLI_rctf_union(&bounds, &fcurve_bounds.value());
       }
     });
   }
@@ -1233,7 +1235,6 @@ static const EnumPropertyItem prop_animchannel_rearrange_types[] = {
     {REARRANGE_ANIMCHAN_UP, "UP", 0, "Up", ""},
     {REARRANGE_ANIMCHAN_DOWN, "DOWN", 0, "Down", ""},
     {REARRANGE_ANIMCHAN_BOTTOM, "BOTTOM", 0, "To Bottom", ""},
-    {0, nullptr, 0, nullptr, nullptr},
 };
 
 /** \} */
@@ -2424,12 +2425,11 @@ static void ANIM_OT_channels_move(wmOperatorType *ot)
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 
   /* props */
-  ot->prop = RNA_def_enum(ot->srna,
-                          "direction",
-                          prop_animchannel_rearrange_types,
-                          REARRANGE_ANIMCHAN_DOWN,
-                          "Direction",
-                          "");
+  rna::StructBuilder srna = ot->srna;
+  ot->prop = srna.add_enum("direction")
+                 .label("Direction")
+                 .items(prop_animchannel_rearrange_types)
+                 .default_value(REARRANGE_ANIMCHAN_DOWN);
 }
 
 /** \} */
@@ -2570,7 +2570,7 @@ static wmOperatorStatus animchannels_group_exec(bContext *C, wmOperator *op)
       if (!data_channel->is_selected()) {
         continue;
       }
-      FCurve *fcu = data_channel->get_source<FCurve>();
+      FCurve *fcu = data_channel->source().data_as<FCurve>();
       ChannelTag *action_tag = data_channel->tags().first_by_type(ChannelTagType::ACTION);
       ChannelTag *slot_tag = data_channel->tags().first_by_type(ChannelTagType::ACTION_SLOT);
       if (!action_tag || !slot_tag) {
@@ -2639,14 +2639,13 @@ static void ANIM_OT_channels_group(wmOperatorType *ot)
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 
   /* props */
-  ot->prop = RNA_def_string(ot->srna,
-                            "name",
-                            nullptr,
-                            sizeof(bActionGroup::name),
-                            "Name",
-                            "Name of newly created group");
+  rna::StructBuilder srna = ot->srna;
+  ot->prop = srna.add_string("name")
+                 .label("Name")
+                 .description("Name of newly created group")
+                 .maxlength(sizeof(bActionGroup::name));
   /* XXX: still not too sure about this - keeping same text is confusing... */
-  // RNA_def_property_flag(ot->prop, PROP_SKIP_SAVE);
+  // rna::PropertyBuilder(ot->prop).skip_save();
 }
 
 /** \} */
@@ -2660,22 +2659,18 @@ static wmOperatorStatus animchannels_ungroup_exec(bContext *C, wmOperator * /*op
   if (USER_EXPERIMENTAL_TEST(&U, use_new_animfilter)) {
     using namespace ed::animfilter;
     ChannelArenaMaybeOwner arena = get_summary_tree_for_context(*C);
-    if (!arena.has_value()) {
-      return OPERATOR_CANCELLED;
-    }
-
     const ChannelVisitRule visit_rule = ChannelVisitRule::VISIBLE | ChannelVisitRule::SELECTED |
                                         ChannelVisitRule::DATACHANNEL;
     /* Collecting FCurves first, since ungrouping can free ActionGroups which would be a use after
      * free in the iterator. */
     Set<FCurve *> fcurves_to_ungroup;
-    foreach_channel(*arena->root(), visit_rule, [&fcurves_to_ungroup](AnimationChannel &channel) {
+    foreach_channel(arena, visit_rule, [&fcurves_to_ungroup](AnimationChannel &channel) {
       BLI_assert(channel.type() == AnimationChannelType::DATA);
       DataChannel &data_channel = static_cast<DataChannel &>(channel);
       if (data_channel.data_type() != DataChannelType::FCURVE) {
         return;
       }
-      FCurve *fcurve = data_channel.get_source<FCurve>();
+      FCurve *fcurve = data_channel.source().data_as<FCurve>();
       if (fcurve->grp == nullptr || fcurve->grp->channelbag == nullptr) {
         return;
       }
@@ -2962,24 +2957,20 @@ static wmOperatorStatus animchannels_delete_exec(bContext *C, wmOperator * /*op*
     using namespace ed::animfilter;
 
     ChannelArenaMaybeOwner arena = get_summary_tree_for_context(*C);
-    if (!arena.has_value()) {
-      return OPERATOR_CANCELLED;
-    }
 
     Vector<DataChannel *> datachannels_to_delete;
     const ChannelVisitRule visit_rule = ChannelVisitRule::SELECTED | ChannelVisitRule::VISIBLE |
                                         ChannelVisitRule::IGNORE_CHILDREN_OF_VISITED;
-    foreach_channel(
-        *arena->root(), visit_rule, [&datachannels_to_delete](AnimationChannel &channel) {
-          /* We visit all children since deleting a summary channel should delete all child
-           * channels. */
-          const ChannelVisitRule data_visit_rule = ChannelVisitRule::DATACHANNEL |
-                                                   ChannelVisitRule::DATA_EDITABLE;
-          foreach_channel(channel, data_visit_rule, [&](AnimationChannel &child_channel) {
-            BLI_assert(child_channel.type() == AnimationChannelType::DATA);
-            datachannels_to_delete.append(static_cast<DataChannel *>(&child_channel));
-          });
-        });
+    foreach_channel(arena, visit_rule, [&datachannels_to_delete](AnimationChannel &channel) {
+      /* We visit all children since deleting a summary channel should delete all child
+       * channels. */
+      const ChannelVisitRule data_visit_rule = ChannelVisitRule::DATACHANNEL |
+                                               ChannelVisitRule::DATA_EDITABLE;
+      foreach_channel(channel, data_visit_rule, [&](AnimationChannel &child_channel) {
+        BLI_assert(child_channel.type() == AnimationChannelType::DATA);
+        datachannels_to_delete.append(static_cast<DataChannel *>(&child_channel));
+      });
+    });
 
     /* We have to track which data was freed because the same data may be present in different
      * channels.*/
@@ -3151,7 +3142,6 @@ static const EnumPropertyItem prop_animchannel_setflag_types[] = {
     {ACHANNEL_SETFLAG_CLEAR, "DISABLE", 0, "Disable", ""},
     {ACHANNEL_SETFLAG_ADD, "ENABLE", 0, "Enable", ""},
     {ACHANNEL_SETFLAG_INVERT, "INVERT", 0, "Invert", ""},
-    {0, nullptr, 0, nullptr, nullptr},
 };
 
 /* defines for set animation-channel settings */
@@ -3159,7 +3149,6 @@ static const EnumPropertyItem prop_animchannel_setflag_types[] = {
 static const EnumPropertyItem prop_animchannel_settings_types[] = {
     {ACHANNEL_SETTING_PROTECT, "PROTECT", 0, "Protect", ""},
     {ACHANNEL_SETTING_MUTE, "MUTE", 0, "Mute", ""},
-    {0, nullptr, 0, nullptr, nullptr},
 };
 
 /**
@@ -3284,14 +3273,14 @@ static void set_setting_anim_channels(ed::animfilter::ChannelArena &arena,
                                       ChannelVisitRule::IGNORE_CHILDREN_OF_VISITED;
   if (mode == ACHANNEL_SETFLAG_TOGGLE) {
     mode = ACHANNEL_SETFLAG_CLEAR;
-    foreach_channel(*arena.root(), visit_rule, [&](AnimationChannel &channel) {
+    foreach_channel(arena, visit_rule, [&](AnimationChannel &channel) {
       if (channel.channel_settings().get_state(key).value == ChannelSettingValue::OFF) {
         mode = ACHANNEL_SETFLAG_ADD;
       }
     });
   }
 
-  foreach_channel(*arena.root(), visit_rule, [&](AnimationChannel &channel) {
+  foreach_channel(arena, visit_rule, [&](AnimationChannel &channel) {
     if (mode == ACHANNEL_SETFLAG_INVERT) {
       channel.set_setting(
           key, channel.channel_settings().get_state(key).value == ChannelSettingValue::OFF);
@@ -3375,8 +3364,6 @@ static wmOperatorStatus animchannels_setflag_exec(bContext *C, wmOperator *op)
 /* Duplicate of `ANIM_OT_channels_setting_toggle` for menu title only, weak! */
 static void ANIM_OT_channels_setting_enable(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Enable Channel Setting";
   ot->idname = "ANIM_OT_channels_setting_enable";
@@ -3392,17 +3379,18 @@ static void ANIM_OT_channels_setting_enable(wmOperatorType *ot)
 
   /* props */
   /* flag-setting mode */
-  prop = RNA_def_enum(
-      ot->srna, "mode", prop_animchannel_setflag_types, ACHANNEL_SETFLAG_ADD, "Mode", "");
-  RNA_def_property_flag(prop, PROP_HIDDEN);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("mode")
+      .label("Mode")
+      .items(prop_animchannel_setflag_types)
+      .default_value(ACHANNEL_SETFLAG_ADD)
+      .hidden();
   /* setting to set */
-  ot->prop = RNA_def_enum(ot->srna, "type", prop_animchannel_settings_types, 0, "Type", "");
+  ot->prop = srna.add_enum("type").label("Type").items(prop_animchannel_settings_types);
 }
 /* Duplicate of `ANIM_OT_channels_setting_toggle` for menu title only, weak! */
 static void ANIM_OT_channels_setting_disable(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Disable Channel Setting";
   ot->idname = "ANIM_OT_channels_setting_disable";
@@ -3418,17 +3406,18 @@ static void ANIM_OT_channels_setting_disable(wmOperatorType *ot)
 
   /* props */
   /* flag-setting mode */
-  prop = RNA_def_enum(
-      ot->srna, "mode", prop_animchannel_setflag_types, ACHANNEL_SETFLAG_CLEAR, "Mode", "");
-  RNA_def_property_flag(prop, PROP_HIDDEN); /* internal hack - don't expose */
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("mode")
+      .label("Mode")
+      .items(prop_animchannel_setflag_types)
+      .default_value(ACHANNEL_SETFLAG_CLEAR)
+      .hidden(); /* internal hack - don't expose */
   /* setting to set */
-  ot->prop = RNA_def_enum(ot->srna, "type", prop_animchannel_settings_types, 0, "Type", "");
+  ot->prop = srna.add_enum("type").label("Type").items(prop_animchannel_settings_types);
 }
 
 static void ANIM_OT_channels_setting_toggle(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Toggle Channel Setting";
   ot->idname = "ANIM_OT_channels_setting_toggle";
@@ -3444,17 +3433,18 @@ static void ANIM_OT_channels_setting_toggle(wmOperatorType *ot)
 
   /* props */
   /* flag-setting mode */
-  prop = RNA_def_enum(
-      ot->srna, "mode", prop_animchannel_setflag_types, ACHANNEL_SETFLAG_TOGGLE, "Mode", "");
-  RNA_def_property_flag(prop, PROP_HIDDEN); /* internal hack - don't expose */
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("mode")
+      .label("Mode")
+      .items(prop_animchannel_setflag_types)
+      .default_value(ACHANNEL_SETFLAG_TOGGLE)
+      .hidden(); /* internal hack - don't expose */
   /* setting to set */
-  ot->prop = RNA_def_enum(ot->srna, "type", prop_animchannel_settings_types, 0, "Type", "");
+  ot->prop = srna.add_enum("type").label("Type").items(prop_animchannel_settings_types);
 }
 
 static void ANIM_OT_channels_editable_toggle(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Toggle Channel Editability";
   ot->idname = "ANIM_OT_channels_editable_toggle";
@@ -3469,12 +3459,17 @@ static void ANIM_OT_channels_editable_toggle(wmOperatorType *ot)
 
   /* props */
   /* flag-setting mode */
-  RNA_def_enum(
-      ot->srna, "mode", prop_animchannel_setflag_types, ACHANNEL_SETFLAG_TOGGLE, "Mode", "");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("mode")
+      .label("Mode")
+      .items(prop_animchannel_setflag_types)
+      .default_value(ACHANNEL_SETFLAG_TOGGLE);
   /* setting to set */
-  prop = RNA_def_enum(
-      ot->srna, "type", prop_animchannel_settings_types, ACHANNEL_SETTING_PROTECT, "Type", "");
-  RNA_def_property_flag(prop, PROP_HIDDEN); /* internal hack - don't expose */
+  srna.add_enum("type")
+      .label("Type")
+      .items(prop_animchannel_settings_types)
+      .default_value(ACHANNEL_SETTING_PROTECT)
+      .hidden(); /* internal hack - don't expose */
 }
 
 /** \} */
@@ -3522,8 +3517,11 @@ static void ANIM_OT_channels_expand(wmOperatorType *ot)
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 
   /* props */
-  ot->prop = RNA_def_boolean(
-      ot->srna, "all", true, "All", "Expand all channels (not just selected ones)");
+  rna::StructBuilder srna = ot->srna;
+  ot->prop = srna.add_bool("all")
+                 .label("All")
+                 .description("Expand all channels (not just selected ones)")
+                 .default_value(true);
 }
 
 /** \} */
@@ -3571,8 +3569,11 @@ static void ANIM_OT_channels_collapse(wmOperatorType *ot)
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 
   /* props */
-  ot->prop = RNA_def_boolean(
-      ot->srna, "all", true, "All", "Collapse all channels (not just selected ones)");
+  rna::StructBuilder srna = ot->srna;
+  ot->prop = srna.add_bool("all")
+                 .label("All")
+                 .description("Collapse all channels (not just selected ones)")
+                 .default_value(true);
 }
 
 /** \} */
@@ -5132,8 +5133,6 @@ static wmOperatorStatus animchannels_mouseclick_invoke(bContext *C,
 
 static void ANIM_OT_channels_click(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Mouse Click on Channels";
   ot->idname = "ANIM_OT_channels_click";
@@ -5150,19 +5149,16 @@ static void ANIM_OT_channels_click(wmOperatorType *ot)
   /* NOTE: don't save settings, otherwise, can end up with some weird behavior (sticky extend)
    *
    * Key-map: Enable with `Shift`. */
-  prop = RNA_def_boolean(ot->srna, "extend", false, "Extend Select", "");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("extend").label("Extend Select").skip_save();
 
-  prop = RNA_def_boolean(ot->srna,
-                         "extend_range",
-                         false,
-                         "Extend Range",
-                         "Selection of active channel to clicked channel");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  srna.add_bool("extend_range")
+      .label("Extend Range")
+      .description("Selection of active channel to clicked channel")
+      .skip_save();
 
   /* Key-map: Enable with `Ctrl-Shift`. */
-  prop = RNA_def_boolean(ot->srna, "children_only", false, "Select Children Only", "");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  srna.add_bool("children_only").label("Select Children Only").skip_save();
 }
 
 static bool select_anim_channel_keys(bAnimContext *ac, int channel_index, bool extend)
@@ -5172,7 +5168,6 @@ static bool select_anim_channel_keys(bAnimContext *ac, int channel_index, bool e
   int filter;
   bool success = false;
   FCurve *fcu;
-  int i;
 
   /* get the channel that was clicked on */
   /* filter channels */
@@ -5207,8 +5202,6 @@ static bool select_anim_channel_keys(bAnimContext *ac, int channel_index, bool e
 
   /* F-Curve may not have any keyframes */
   if (fcu && fcu->bezt) {
-    BezTriple *bezt;
-
     if (!extend) {
       filter = (ANIMFILTER_DATA_VISIBLE);
       ANIM_animdata_filter(
@@ -5216,9 +5209,9 @@ static bool select_anim_channel_keys(bAnimContext *ac, int channel_index, bool e
       for (bAnimListElem &ale : anim_data) {
         FCurve *fcu_inner = static_cast<FCurve *>(ale.key_data);
 
-        if (fcu_inner != nullptr && fcu_inner->bezt != nullptr) {
-          for (i = 0, bezt = fcu_inner->bezt; i < fcu_inner->totvert; i++, bezt++) {
-            bezt->f2 = bezt->f1 = bezt->f3 = eBezTriple_Flag{};
+        if (fcu_inner) {
+          for (BezTriple &bezt : fcu_inner->bezt_span()) {
+            bezt.f2 = bezt.f1 = bezt.f3 = eBezTriple_Flag{};
           }
         }
       }
@@ -5226,8 +5219,8 @@ static bool select_anim_channel_keys(bAnimContext *ac, int channel_index, bool e
       ANIM_animdata_freelist(&anim_data);
     }
 
-    for (i = 0, bezt = fcu->bezt; i < fcu->totvert; i++, bezt++) {
-      bezt->f2 = bezt->f1 = bezt->f3 = BEZT_FLAG_SELECT;
+    for (BezTriple &bezt : fcu->bezt_span()) {
+      bezt.f2 = bezt.f1 = bezt.f3 = BEZT_FLAG_SELECT;
     }
   }
 
@@ -5269,8 +5262,6 @@ static wmOperatorStatus animchannels_channel_select_keys_invoke(bContext *C,
 
 static void ANIM_OT_channel_select_keys(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
   /* identifiers */
   ot->name = "Select Channel Keyframes";
   ot->idname = "ANIM_OT_channel_select_keys";
@@ -5282,8 +5273,8 @@ static void ANIM_OT_channel_select_keys(wmOperatorType *ot)
 
   ot->flag = OPTYPE_UNDO;
 
-  prop = RNA_def_boolean(ot->srna, "extend", false, "Extend", "Extend selection");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("extend").label("Extend").description("Extend selection").skip_save();
 }
 
 /** \} */
@@ -5333,23 +5324,18 @@ static wmOperatorStatus graphkeys_view_selected_channels_exec(bContext *C, wmOpe
 
   if (USER_EXPERIMENTAL_TEST(&U, use_new_animfilter)) {
     using namespace ed::animfilter;
-    ChannelArenaMaybeOwner arena = get_summary_tree_for_context(*C);
-    if (!arena.has_value()) {
-      return OPERATOR_CANCELLED;
-    }
-    if (!arena->root()) {
-      return OPERATOR_CANCELLED;
-    }
     bDopeSheet *dope_sheet = get_dopesheet_data_from_space(*C);
     if (!dope_sheet) {
       BLI_assert_unreachable();
       return OPERATOR_CANCELLED;
     }
+
+    ChannelArenaMaybeOwner arena = get_summary_tree_for_context(*C);
     const ChannelVisitRule visit_rule = ChannelVisitRule::VISIBLE | ChannelVisitRule::SELECTED |
                                         ChannelVisitRule::IGNORE_CHILDREN_OF_VISITED;
     Set<AnimationChannel *> visited_channels;
     ScrArea *area = CTX_wm_area(C);
-    foreach_channel(*arena->root(), visit_rule, [&](AnimationChannel &channel) {
+    foreach_channel(arena, visit_rule, [&](AnimationChannel &channel) {
       ChannelTag *id_tag = channel.tags().first_by_type(ChannelTagType::ANIMATED_ID);
       ID *id = id_tag ? id_tag->source_data().owner_id : nullptr;
       std::optional<rctf> channel_data_bounds = get_channel_data_bounds(
@@ -5421,17 +5407,16 @@ static void ANIM_OT_channels_view_selected(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  ot->prop = RNA_def_boolean(ot->srna,
-                             "include_handles",
-                             true,
-                             "Include Handles",
-                             "Include handles of keyframes when calculating extents");
+  rna::StructBuilder srna = ot->srna;
+  ot->prop = srna.add_bool("include_handles")
+                 .label("Include Handles")
+                 .description("Include handles of keyframes when calculating extents")
+                 .default_value(true);
 
-  ot->prop = RNA_def_boolean(ot->srna,
-                             "use_preview_range",
-                             true,
-                             "Use Preview Range",
-                             "Ignore frames outside of the preview range");
+  ot->prop = srna.add_bool("use_preview_range")
+                 .label("Use Preview Range")
+                 .description("Ignore frames outside of the preview range")
+                 .default_value(true);
 }
 
 static wmOperatorStatus graphkeys_channel_view_pick_invoke(bContext *C,
@@ -5542,17 +5527,16 @@ static void ANIM_OT_channel_view_pick(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  ot->prop = RNA_def_boolean(ot->srna,
-                             "include_handles",
-                             true,
-                             "Include Handles",
-                             "Include handles of keyframes when calculating extents");
+  rna::StructBuilder srna = ot->srna;
+  ot->prop = srna.add_bool("include_handles")
+                 .label("Include Handles")
+                 .description("Include handles of keyframes when calculating extents")
+                 .default_value(true);
 
-  ot->prop = RNA_def_boolean(ot->srna,
-                             "use_preview_range",
-                             true,
-                             "Use Preview Range",
-                             "Ignore frames outside of the preview range");
+  ot->prop = srna.add_bool("use_preview_range")
+                 .label("Use Preview Range")
+                 .description("Ignore frames outside of the preview range")
+                 .default_value(true);
 }
 
 /** \} */
@@ -5565,7 +5549,6 @@ static const EnumPropertyItem channel_bake_key_options[] = {
     {BEZT_IPO_BEZ, "BEZIER", 0, "Bézier", "New keys will be Bézier"},
     {BEZT_IPO_LIN, "LIN", 0, "Linear", "New keys will be linear"},
     {BEZT_IPO_CONST, "CONST", 0, "Constant", "New keys will be constant"},
-    {0, nullptr, 0, nullptr, nullptr},
 };
 
 static void bake_fcurve(FCurve *fcu,
@@ -5670,12 +5653,9 @@ static wmOperatorStatus channels_bake_exec(bContext *C, wmOperator *op)
   if (USER_EXPERIMENTAL_TEST(&U, use_new_animfilter)) {
     using namespace ed::animfilter;
     ChannelArenaMaybeOwner arena = get_summary_tree_for_context(*C);
-    if (!arena.has_value()) {
-      return OPERATOR_CANCELLED;
-    }
     const ChannelVisitRule visit_rule = ChannelVisitRule::VISIBLE | ChannelVisitRule::SELECTED |
                                         ChannelVisitRule::IGNORE_CHILDREN_OF_VISITED;
-    foreach_channel(*arena->root(), visit_rule, [&](AnimationChannel &channel) {
+    foreach_channel(arena, visit_rule, [&](AnimationChannel &channel) {
       /* Iterate all datachannels that are children of selected channels and bake them. This means
        * that any selected summary channel will bake all child data channels. */
       foreach_channel(
@@ -5688,7 +5668,7 @@ static wmOperatorStatus channels_bake_exec(bContext *C, wmOperator *op)
               return;
             }
             FCurveChannel &fcurve_channel = static_cast<FCurveChannel &>(data_channel);
-            FCurve *fcurve = data_channel.get_source<FCurve>();
+            FCurve *fcurve = data_channel.source().data_as<FCurve>();
             const TimeMapping fcurve_to_scene_time = fcurve_channel.get_time_mapping();
             const int2 fcurve_range(fcurve_to_scene_time.unmap(frame_range[0]),
                                     fcurve_to_scene_time.unmap(frame_range[1]));
@@ -5750,53 +5730,42 @@ static void ANIM_OT_channels_bake(wmOperatorType *ot)
   ot->poll_property = channels_bake_poll_property;
 
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
-  RNA_def_boolean(
-      ot->srna,
-      "use_scene_range",
-      true,
-      "Use Scene Range",
-      "If enabled, the scene start and end frame will be used to determine the bake range");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("use_scene_range")
+      .label("Use Scene Range")
+      .description(
+          "If enabled, the scene start and end frame will be used to determine the bake range")
+      .default_value(true);
 
-  RNA_def_int_array(
-      ot->srna,
-      "range",
-      2,
-      nullptr,
-      INT_MIN,
-      INT_MAX,
-      "Frame Range",
-      "The custom range in which to create new keys. Only used when not using the scene range",
-      0,
-      INT_MAX);
+  srna.add_int_array("range", 2)
+      .label("Frame Range")
+      .description(
+          "The custom range in which to create new keys. Only used when not using the scene range")
+      .range(INT_MIN, INT_MAX)
+      .soft_range(0, INT_MAX);
 
-  RNA_def_float(ot->srna,
-                "step",
-                1.0f,
-                0.01f,
-                FLT_MAX,
-                "Frame Step",
-                "At which interval to add keys",
-                1.0f,
-                16.0f);
+  srna.add_float("step")
+      .label("Frame Step")
+      .description("At which interval to add keys")
+      .default_value(1.0f)
+      .range(0.01f, FLT_MAX)
+      .soft_range(1.0f, 16.0f)
+      .step(1);
 
-  RNA_def_boolean(ot->srna,
-                  "remove_outside_range",
-                  false,
-                  "Remove Outside Range",
-                  "Removes keys outside the given range, leaving only the newly baked");
+  srna.add_bool("remove_outside_range")
+      .label("Remove Outside Range")
+      .description("Removes keys outside the given range, leaving only the newly baked");
 
-  RNA_def_enum(ot->srna,
-               "interpolation_type",
-               channel_bake_key_options,
-               BEZT_IPO_BEZ,
-               "Interpolation Type",
-               "Choose the interpolation type with which new keys will be added");
+  srna.add_enum("interpolation_type")
+      .label("Interpolation Type")
+      .description("Choose the interpolation type with which new keys will be added")
+      .items(channel_bake_key_options)
+      .default_value(BEZT_IPO_BEZ);
 
-  RNA_def_boolean(ot->srna,
-                  "bake_modifiers",
-                  true,
-                  "Bake Modifiers",
-                  "Bake Modifiers into keyframes and delete them after");
+  srna.add_bool("bake_modifiers")
+      .label("Bake Modifiers")
+      .description("Bake Modifiers into keyframes and delete them after")
+      .default_value(true);
 }
 
 /** \} */
@@ -5819,11 +5788,8 @@ static wmOperatorStatus slot_channels_move_to_new_action_exec(bContext *C, wmOpe
   if (USER_EXPERIMENTAL_TEST(&U, use_new_animfilter)) {
     using namespace ed::animfilter;
     ChannelArenaMaybeOwner arena = get_summary_tree_for_context(*C);
-    if (!arena.has_value()) {
-      return OPERATOR_CANCELLED;
-    }
     const ChannelVisitRule visit_rule = ChannelVisitRule::SELECTED | ChannelVisitRule::VISIBLE;
-    foreach_channel(*arena->root(), visit_rule, [&](AnimationChannel &channel) {
+    foreach_channel(arena, visit_rule, [&](AnimationChannel &channel) {
       if (!channel.source_is_type(RNA_ActionSlot)) {
         return;
       }
@@ -6323,17 +6289,13 @@ static void ANIM_OT_view_curve_in_graph_editor(wmOperatorType *ot)
   /* API callbacks */
   ot->exec = view_curve_in_graph_editor_exec;
 
-  RNA_def_boolean(ot->srna,
-                  "all",
-                  false,
-                  "Show All",
-                  "Frame the whole array property instead of only the index under the cursor");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("all")
+      .label("Show All")
+      .description("Frame the whole array property instead of only the index under the cursor");
 
-  RNA_def_boolean(ot->srna,
-                  "isolate",
-                  false,
-                  "Isolate",
-                  "Hides all F-Curves other than the ones being framed");
+  srna.add_bool("isolate").label("Isolate").description(
+      "Hides all F-Curves other than the ones being framed");
 }
 
 /** \} */
@@ -6388,7 +6350,7 @@ void delete_datachannel_source(DataChannel &data_channel, Set<void *> &deleted_d
 {
   switch (data_channel.data_type()) {
     case DataChannelType::DRIVER: {
-      FCurve *fcurve = data_channel.get_source<FCurve>();
+      FCurve *fcurve = data_channel.source().data_as<FCurve>();
       ID *id = data_channel.tags().data_of_first_tag<ID>(ChannelTagType::ANIMATED_ID);
       if (!id) {
         BLI_assert_unreachable();
@@ -6403,7 +6365,7 @@ void delete_datachannel_source(DataChannel &data_channel, Set<void *> &deleted_d
     }
 
     case DataChannelType::FCURVE: {
-      FCurve *fcurve = data_channel.get_source<FCurve>();
+      FCurve *fcurve = data_channel.source().data_as<FCurve>();
       const ChannelTag *action_tag = data_channel.tags().first_by_type(ChannelTagType::ACTION);
       if (!action_tag) {
         /* This can happen for NLA curves since they are not part of an action. */
@@ -6426,7 +6388,7 @@ void delete_datachannel_source(DataChannel &data_channel, Set<void *> &deleted_d
         return;
       }
       GreasePencil *grease_pencil = id_cast<GreasePencil *>(id_tag->source_data().owner_id);
-      Layer &layer = data_channel.get_source<GreasePencilLayer>()->wrap();
+      Layer &layer = data_channel.source().data_as<GreasePencilLayer>()->wrap();
       if (!deleted_data.add(&layer)) {
         return;
       }

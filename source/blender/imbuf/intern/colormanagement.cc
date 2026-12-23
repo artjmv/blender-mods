@@ -54,7 +54,9 @@
 #include "BKE_colortools.hh"
 #include "BKE_context.hh"
 #include "BKE_idtype.hh"
+#include "BKE_image.hh"
 #include "BKE_image_format.hh"
+#include "BKE_image_render.hh"
 #include "BKE_library.hh"
 #include "BKE_main.hh"
 #include "BKE_node.hh"
@@ -709,8 +711,9 @@ void IMB_colormanagement_display_settings_from_ctx(
   *r_view_settings = &scene->view_settings;
   *r_display_settings = &scene->display_settings;
 
-  if (sima && sima->image) {
-    if ((sima->image->flag & IMA_VIEW_AS_RENDER) == 0) {
+  const Image *image = (sima) ? BKE_image_space_image_get(sima) : nullptr;
+  if (image) {
+    if (!BKE_image_view_as_render(image, &sima->iuser)) {
       *r_view_settings = nullptr;
     }
   }
@@ -1159,11 +1162,11 @@ void IMB_colormanagement_check_file_config(Main *bmain)
   }
 
   /* Check image and movie input colorspace. */
-  for (Image &image : bmain->images) {
+  BKE_image_foreach(*bmain, [&](Image &image) {
     const bool ok = colormanage_check_colorspace_settings(
         &image.colorspace_settings, "image", log_level);
     is_missing_opencolorio_config |= (!ok && !ID_IS_LINKED(&image.id));
-  }
+  });
 
   for (MovieClip &clip : bmain->movieclips) {
     const bool ok = colormanage_check_colorspace_settings(
@@ -3116,7 +3119,7 @@ const char *IMB_colormanagement_working_space_get_indexed_name(int index)
   return IMB_colormanagement_colorspace_get_indexed_name(index);
 }
 
-void IMB_colormanagement_working_space_items_add(EnumPropertyItem **items, int *totitem)
+void IMB_colormanagement_working_space_items_add(Vector<EnumPropertyItem> &items)
 {
   const ColorSpace *scene_linear = g_config()->get_color_space(global_role_scene_linear_default);
 
@@ -3144,7 +3147,7 @@ void IMB_colormanagement_working_space_items_add(EnumPropertyItem **items, int *
     item.icon = 0;
     item.description = colorspace->description().c_str();
 
-    RNA_enum_item_add(items, totitem, &item);
+    items.append(item);
   }
 }
 
@@ -3553,7 +3556,7 @@ void IMB_colormanagement_undo_read_post(Main *bmain, const MainColorspace &old_c
 /** \name RNA Helper Functions
  * \{ */
 
-void IMB_colormanagement_display_items_add(EnumPropertyItem **items, int *totitem)
+void IMB_colormanagement_display_items_add(Vector<EnumPropertyItem> &items)
 {
   /* Group by SDR/HDR, to help communicate what obscure Rec.XXXX names do. */
   for (const bool hdr : {false, true}) {
@@ -3573,7 +3576,7 @@ void IMB_colormanagement_display_items_add(EnumPropertyItem **items, int *totite
         item.identifier = "";
         item.icon = 0;
         item.description = "";
-        RNA_enum_item_add(items, totitem, &item);
+        items.append(item);
 
         first = false;
       }
@@ -3586,14 +3589,12 @@ void IMB_colormanagement_display_items_add(EnumPropertyItem **items, int *totite
       item.icon = 0;
       item.description = display->description().c_str();
 
-      RNA_enum_item_add(items, totitem, &item);
+      items.append(item);
     }
   }
 }
 
-void IMB_colormanagement_view_items_add(EnumPropertyItem **items,
-                                        int *totitem,
-                                        const char *display_name)
+void IMB_colormanagement_view_items_add(Vector<EnumPropertyItem> &items, const char *display_name)
 {
   const ocio::Display *display = g_config()->get_display_by_name(display_name);
   if (!display) {
@@ -3611,13 +3612,11 @@ void IMB_colormanagement_view_items_add(EnumPropertyItem **items,
     item.icon = 0;
     item.description = view->description().c_str();
 
-    RNA_enum_item_add(items, totitem, &item);
+    items.append(item);
   }
 }
 
-void IMB_colormanagement_look_items_add(EnumPropertyItem **items,
-                                        int *totitem,
-                                        const char *view_name)
+void IMB_colormanagement_look_items_add(Vector<EnumPropertyItem> &items, const char *view_name)
 {
   const StringRef view_filter = view_filter_for_look(view_name);
 
@@ -3635,11 +3634,11 @@ void IMB_colormanagement_look_items_add(EnumPropertyItem **items,
     item.icon = 0;
     item.description = look->description().c_str();
 
-    RNA_enum_item_add(items, totitem, &item);
+    items.append(item);
   }
 }
 
-void IMB_colormanagement_interop_id_items_add(EnumPropertyItem **items, int *totitem)
+void IMB_colormanagement_interop_id_items_add(Vector<EnumPropertyItem> &items)
 {
   /* Same color spaces as #IMB_colormanagement_colorspace_items_add, with Primary
    * interop IDs only to avoid duplicates. */
@@ -3661,7 +3660,7 @@ void IMB_colormanagement_interop_id_items_add(EnumPropertyItem **items, int *tot
     item.identifier = colorspace->interop_id().c_str();
     item.icon = 0;
     item.description = colorspace->name().c_str();
-    RNA_enum_item_add(items, totitem, &item);
+    items.append(item);
   }
 
   /* Alternate interop IDs, for example srgb_rec709_scene for srgb_rec709_display. */
@@ -3676,11 +3675,11 @@ void IMB_colormanagement_interop_id_items_add(EnumPropertyItem **items, int *tot
     item.identifier = colorspace->alternate_interop_id().c_str();
     item.icon = 0;
     item.description = colorspace->name().c_str();
-    RNA_enum_item_add(items, totitem, &item);
+    items.append(item);
   }
 }
 
-void IMB_colormanagement_colorspace_items_add(EnumPropertyItem **items, int *totitem)
+void IMB_colormanagement_colorspace_items_add(Vector<EnumPropertyItem> &items)
 {
   /* Regular color spaces. */
   for (const int colorspace_index : IndexRange(g_config()->get_num_active_color_spaces())) {
@@ -3694,7 +3693,7 @@ void IMB_colormanagement_colorspace_items_add(EnumPropertyItem **items, int *tot
     item.icon = 0;
     item.description = colorspace->description().c_str();
 
-    RNA_enum_item_add(items, totitem, &item);
+    items.append(item);
   }
 
   /* Scene linear role. This is useful for example to create compositing convert colorspace
@@ -3707,7 +3706,7 @@ void IMB_colormanagement_colorspace_items_add(EnumPropertyItem **items, int *tot
   item.icon = 0;
   item.description = "Working color space of the current file";
 
-  RNA_enum_item_add(items, totitem, &item);
+  items.append(item);
 }
 
 /** \} */

@@ -287,6 +287,8 @@ NODE_DEFINE(ImageTextureNode)
   SOCKET_INT_ARRAY(tiles, "Tiles", array<int>());
   SOCKET_BOOLEAN(animated, "Animated", false);
 
+  SOCKET_STRING(subimage_name, "Subimage Name", ustring());
+
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_TEXTURE_UV);
   SOCKET_IN_COLOR(missing, "Missing", IMAGE_MISSING_RGB);
   SOCKET_IN_FLOAT(missing_alpha, "Missing Alpha", 1.0f);
@@ -315,7 +317,8 @@ ImageParams ImageTextureNode::image_params() const
   ImageParams params;
   params.animated = animated;
   params.interpolation = interpolation;
-  params.extension = extension;
+  params.extension_s = extension;
+  params.extension_t = extension;
   params.alpha_type = alpha_type;
   params.colorspace = colorspace;
   return params;
@@ -418,12 +421,14 @@ void ImageTextureNode::update_images(const SVMCompiler &compiler)
       cull_tiles(compiler.scene, compiler.current_graph);
     }
 
-    handle = image_manager->add_image(filename.string(), image_params(), tiles);
+    handle = image_manager->add_image(
+        filename.string(), image_params(), tiles, subimage_name.string());
 
     if (use_cache && !tiles.empty() && !image_manager->get_auto_texture_cache()) {
       if (!handle.all_udim_tiled(compiler.progress)) {
         cull_tiles(compiler.scene, compiler.current_graph);
-        handle = image_manager->add_image(filename.string(), image_params(), tiles);
+        handle = image_manager->add_image(
+            filename.string(), image_params(), tiles, subimage_name.string());
       }
     }
   }
@@ -507,12 +512,14 @@ void ImageTextureNode::compile(OSLCompiler &compiler)
       cull_tiles(compiler.scene, compiler.current_graph);
     }
 
-    handle = image_manager->add_image(filename.string(), image_params(), tiles);
+    handle = image_manager->add_image(
+        filename.string(), image_params(), tiles, subimage_name.string());
 
     if (use_cache && !tiles.empty() && !image_manager->get_auto_texture_cache()) {
       if (!handle.all_udim_tiled(*compiler.progress)) {
         cull_tiles(compiler.scene, compiler.current_graph);
-        handle = image_manager->add_image(filename.string(), image_params(), tiles);
+        handle = image_manager->add_image(
+            filename.string(), image_params(), tiles, subimage_name.string());
       }
     }
   }
@@ -572,6 +579,8 @@ NODE_DEFINE(EnvironmentTextureNode)
 
   SOCKET_BOOLEAN(animated, "Animated", false);
 
+  SOCKET_STRING(subimage_name, "Subimage Name", ustring());
+
   SOCKET_IN_POINT(vector, "Vector", zero_float3(), SocketType::LINK_POSITION);
   SOCKET_IN_COLOR(missing, "Missing", IMAGE_MISSING_RGB);
   SOCKET_IN_FLOAT(missing_alpha, "Missing Alpha", 1.0f);
@@ -600,7 +609,8 @@ ImageParams EnvironmentTextureNode::image_params() const
   ImageParams params;
   params.animated = animated;
   params.interpolation = interpolation;
-  params.extension = EXTENSION_REPEAT;
+  params.extension_s = EXTENSION_REPEAT;
+  params.extension_t = EXTENSION_REPEAT;
   params.alpha_type = alpha_type;
   params.colorspace = colorspace;
   return params;
@@ -623,7 +633,7 @@ void EnvironmentTextureNode::update_images(const SVMCompiler &compiler)
 {
   if (handle.empty()) {
     ImageManager *image_manager = compiler.scene->image_manager.get();
-    handle = image_manager->add_image(filename.string(), image_params());
+    handle = image_manager->add_image(filename.string(), image_params(), subimage_name.string());
   }
 
   const ImageMetaData metadata = handle.metadata(compiler.progress);
@@ -668,7 +678,7 @@ void EnvironmentTextureNode::compile(OSLCompiler &compiler)
 {
   if (handle.empty()) {
     ImageManager *image_manager = compiler.scene->image_manager.get();
-    handle = image_manager->add_image(filename.string(), image_params());
+    handle = image_manager->add_image(filename.string(), image_params(), subimage_name.string());
   }
 
   tex_mapping.compile(compiler);
@@ -1014,7 +1024,8 @@ void SkyTextureNode::compile(SVMCompiler &compiler)
     ImageManager *image_manager = compiler.scene->image_manager.get();
     ImageParams impar;
     impar.interpolation = INTERPOLATION_LINEAR;
-    impar.extension = EXTENSION_EXTEND;
+    impar.extension_s = EXTENSION_EXTEND;
+    impar.extension_t = EXTENSION_EXTEND;
 
     /* Precompute sky texture */
     if (handle.empty()) {
@@ -1097,7 +1108,8 @@ void SkyTextureNode::compile(OSLCompiler &compiler)
     ImageManager *image_manager = compiler.scene->image_manager.get();
     ImageParams impar;
     impar.interpolation = INTERPOLATION_LINEAR;
-    impar.extension = EXTENSION_EXTEND;
+    impar.extension_s = EXTENSION_EXTEND;
+    impar.extension_t = EXTENSION_EXTEND;
 
     /* Precompute sky texture */
     {

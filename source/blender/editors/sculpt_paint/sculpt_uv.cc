@@ -25,6 +25,7 @@
 #include "BKE_customdata.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_image.hh"
+#include "BKE_image_tiles.hh"
 #include "BKE_mesh_mapping.hh"
 #include "BKE_paint.hh"
 
@@ -39,6 +40,7 @@
 #include "WM_types.hh"
 
 #include "RNA_access.hh"
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 
 #include "paint_intern.hh"
@@ -812,7 +814,7 @@ static UvSculptData *uv_sculpt_stroke_init(bContext *C, wmOperator *op, const wm
 
   SpaceImage *sima = CTX_wm_space_image(C);
   data->constrain_to_bounds = (sima->flag & SI_CLIP_UV);
-  BKE_image_find_nearest_tile_with_offset(sima->image, co, data->uv_base_offset);
+  BKE_image_tile_find_nearest(ED_space_image(sima), co, data->uv_base_offset);
 
   /* Allocate initial selection for grab tool */
   if (data->tool == UV_SCULPT_BRUSH_TYPE_GRAB) {
@@ -926,11 +928,11 @@ static wmOperatorStatus uv_sculpt_stroke_modal(bContext *C, wmOperator *op, cons
 
 static void register_common_props(wmOperatorType *ot)
 {
-  PropertyRNA *prop;
-
-  prop = RNA_def_boolean(
-      ot->srna, "use_invert", false, "Invert", "Invert action for the duration of the stroke");
-  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  rna::StructBuilder srna = ot->srna;
+  srna.add_bool("use_invert")
+      .label("Invert")
+      .description("Invert action for the duration of the stroke")
+      .skip_save();
 }
 
 void SCULPT_OT_uv_sculpt_grab(wmOperatorType *ot)
@@ -974,15 +976,14 @@ void SCULPT_OT_uv_sculpt_relax(wmOperatorType *ot)
        0,
        "Geometry",
        "Use Geometry (cotangent) relaxation, making UVs follow the underlying 3D geometry"},
-      {0, nullptr, 0, nullptr, nullptr},
   };
 
-  RNA_def_enum(ot->srna,
-               "relax_method",
-               relax_method_items,
-               UV_SCULPT_BRUSH_TYPE_RELAX_LAPLACIAN,
-               "Relax Method",
-               "Algorithm used for UV relaxation");
+  rna::StructBuilder srna = ot->srna;
+  srna.add_enum("relax_method")
+      .label("Relax Method")
+      .description("Algorithm used for UV relaxation")
+      .items(relax_method_items)
+      .default_value(UV_SCULPT_BRUSH_TYPE_RELAX_LAPLACIAN);
 }
 
 void SCULPT_OT_uv_sculpt_pinch(wmOperatorType *ot)
