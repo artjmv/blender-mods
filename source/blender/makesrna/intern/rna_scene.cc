@@ -9388,7 +9388,6 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   srna.add_float("bake_curvature_radius")
       .sdna("bake_curvature_radius")
       .range(0.00001f, 1000.0f)
-      .default_value(0.01f)
       .label("Radius")
       .description("Spatial scale of the curvature probes in world units, or as a fraction of the " "object bounding box when Relative to Bounding Box is enabled")
       .update(NC_SCENE | ND_RENDER_OPTIONS);

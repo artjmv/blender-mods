@@ -1432,7 +1432,7 @@ static bool bake_ao_alpha_check(const BakeAPIRender *bkr,
   for (const BakeImage &bk_image : targets->images) {
     Image *image = bk_image.image;
     ImageUser iuser;
-    BKE_imageuser_default(&iuser);
+    BKE_image_user_default(&iuser);
     iuser.tile = bk_image.tile_number;
     void *lock;
     ImBuf *ibuf = BKE_image_acquire_ibuf(image, &iuser, &lock);

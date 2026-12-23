@@ -23,8 +23,12 @@ static int node_shader_gpu(GPUMaterial *mat,
                            GPUNodeStack *out)
 {
   GPU_material_flag_set(mat, GPU_MATFLAG_RAYCAST);
-  return GPU_stack_link(
-      mat, node, "node_scene_depth", in, out, GPU_kernel_globals(), GPU_shading_data());
+  return GPU_node_graph_stack_link(GPU_material_node_graph(*mat),
+                                   node,
+                                   "node_scene_depth",
+                                   in,
+                                   out,
+                                   {GPU_kernel_globals(), GPU_shading_data()});
 }
 
 }  // namespace nodes::node_shader_scene_depth_cc
