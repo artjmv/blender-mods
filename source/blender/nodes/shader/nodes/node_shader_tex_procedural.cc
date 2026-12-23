@@ -343,16 +343,20 @@ static void set_gpu_fallback(GPUMaterial *mat, GPUNodeStack &target, const short
     return;
   }
   if (socket_type == SOCK_FLOAT) {
-    const float error = 1.0f;
-    GPU_link(mat, "set_value", GPU_constant(&error), &target.link);
+    GPU_node_graph_link(
+        GPU_material_node_graph(*mat), "set_value", {GPU_constant(1.0f)}, {&target.link});
   }
   else if (socket_type == SOCK_VECTOR) {
-    const float error[3] = {1.0f, 0.0f, 1.0f};
-    GPU_link(mat, "set_rgb", GPU_constant(error), &target.link);
+    GPU_node_graph_link(GPU_material_node_graph(*mat),
+                        "set_rgb",
+                        {GPU_constant(float3(1.0f, 0.0f, 1.0f))},
+                        {&target.link});
   }
   else {
-    const float error[4] = {1.0f, 0.0f, 1.0f, 1.0f};
-    GPU_link(mat, "set_rgba", GPU_constant(error), &target.link);
+    GPU_node_graph_link(GPU_material_node_graph(*mat),
+                        "set_rgba",
+                        {GPU_constant(float4(1.0f, 0.0f, 1.0f, 1.0f))},
+                        {&target.link});
   }
 }
 

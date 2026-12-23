@@ -574,6 +574,8 @@ struct ButtonHSVCube : public Button {
 /** Derived struct for #ButtonType::ColorBand. */
 struct ButtonColorBand : public Button {
   ColorBand *edit_coba = nullptr;
+  bool is_preview = false;
+  std::function<void(bContext &)> preview_on_click;
 };
 
 /** Derived struct for #ButtonType::CurveProfile. */
@@ -585,6 +587,9 @@ struct ButtonCurveProfile : public Button {
 struct ButtonCurveMapping : public Button {
   CurveMapping *edit_cumap = nullptr;
   eButGradientType gradient_type = GRAD_SV;
+  bool is_preview = false;
+  CurveMappingLabels preview_labels = CurveMappingLabels::None;
+  std::function<void(bContext &)> preview_on_click;
 };
 
 /** Derived struct for #ButtonType::HotkeyEvent. */
@@ -1271,8 +1276,7 @@ void pie_menu_level_create(Block *block,
                            wmOperatorType *ot,
                            StringRefNull propname,
                            IDProperty *properties,
-                           const EnumPropertyItem *items,
-                           int totitem,
+                           Span<EnumPropertyItem> items,
                            wm::OpCallContext context,
                            eUI_Item_Flag flag);
 
@@ -1496,6 +1500,9 @@ const uiWidgetColors *tooltip_get_theme();
 void draw_widget_menu_back_color(const rcti *rect, bool use_shadow, const float color[4]);
 void draw_widget_menu_back(const rcti *rect, bool use_shadow);
 void draw_tooltip_background(const uiStyle *style, Block *block, const rcti *rect);
+
+/** Change the colors to indicate that the button is active/hovered. */
+void widget_color_hover(uiWidgetColors *wcol);
 
 /**
  * Conversion from old to new buttons, so still messy.

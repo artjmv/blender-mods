@@ -22,6 +22,7 @@
 #include "BLI_string.hh"
 
 #include "BKE_image.hh"
+#include "BKE_image_pack.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_main.hh"
 #include "BKE_main_invariants.hh"
@@ -330,7 +331,7 @@ bool ntreeTexBakeImageOutput(Main *bmain,
                                                             IMA_ALPHA_STRAIGHT;
   storage.owns_image = 1;
 
-  if (!BKE_image_memorypack(ima)) {
+  if (!BKE_image_pack_buffers(ima, nullptr)) {
     if (r_error && r_error_size > 96) {
       BLI_strncpy(r_error, "Failed to pack generated image into the blend file", r_error_size);
     }

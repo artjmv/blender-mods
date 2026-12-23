@@ -21,6 +21,7 @@
 #include "BKE_context.hh"
 #include "BKE_curve.hh"
 #include "BKE_image.hh"
+#include "BKE_image_render.hh"
 #include "BKE_main.hh"
 #include "BKE_main_invariants.hh"
 #include "BKE_node.hh"
@@ -47,6 +48,7 @@
 #include "DRW_engine.hh"
 
 #include "RNA_access.hh"
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 #include "RNA_prototypes.hh"
 
@@ -63,6 +65,7 @@
 #include "IMB_colormanagement.hh"
 #include "IMB_imbuf_types.hh"
 
+#include "NOD_caller_ui.hh"
 #include "NOD_geometry.hh"
 #include "NOD_geometry_nodes_bundle.hh"
 #include "NOD_geometry_nodes_gizmos.hh"
@@ -1106,7 +1109,7 @@ static void node_socket_template_properties_update(bke::bNodeType *ntype,
   PropertyRNA *prop = RNA_struct_type_find_property(srna, stemp->identifier);
 
   if (prop) {
-    RNA_def_property_update_runtime(prop, node_property_update_default);
+    rna::PropertyBuilder(prop).update(node_property_update_default);
   }
 }
 
@@ -1781,6 +1784,41 @@ static void std_node_socket_draw(
 
       break;
     }
+    case SOCK_CLOSURE: {
+      const bNodeSocketValueClosure *default_value =
+          sock->default_value_typed<bNodeSocketValueClosure>();
+      const ClosureSocketValueType closure_type = ClosureSocketValueType(default_value->type);
+      const bool has_widget_value = (closure_type == ClosureSocketValueType::ColorRamp &&
+                                     default_value->color_ramp) ||
+                                    (ELEM(closure_type,
+                                          ClosureSocketValueType::FloatCurve,
+                                          ClosureSocketValueType::VectorCurves,
+                                          ClosureSocketValueType::RGBCurves) &&
+                                     default_value->curve_mapping);
+      if (!has_widget_value) {
+        draw_node_socket_without_value(layout, sock, label_or_empty);
+        break;
+      }
+      ui::Layout &col = layout->column(false);
+      const auto *closure_decl = dynamic_cast<const nodes::decl::Closure *>(socket_decl);
+      if (closure_decl && closure_decl->always_expanded) {
+        if (!optional_label) {
+          col.label(label, ICON_NONE);
+        }
+        nodes::draw_builtin_closure_value(col, *ptr, closure_type, false, "show_expanded");
+        break;
+      }
+      const bool is_open = !(sock->flag & SOCK_COLLAPSED);
+      const int icon = is_open ? ICON_DOWNARROW_HLT : ICON_RIGHTARROW;
+      ui::Layout &header = is_open ? col.row(false) : col.split(0.5f, false);
+      ui::Layout &toggle = header.row(false);
+      toggle.alignment_set(ui::LayoutAlign::Left);
+      toggle.emboss_set(ui::EmbossType::None);
+      toggle.prop(ptr, "show_expanded", UI_ITEM_NONE, label, icon);
+      nodes::draw_builtin_closure_value(
+          is_open ? col : header, *ptr, closure_type, !is_open, "show_expanded");
+      break;
+    }
     default:
       draw_node_socket_without_value(layout, sock, label_or_empty);
       break;
@@ -1793,7 +1831,7 @@ static void std_node_socket_draw(
 
 static void std_node_socket_interface_draw(ID *id,
                                            bNodeTreeInterfaceSocket *interface_socket,
-                                           bContext * /*C*/,
+                                           bContext *C,
                                            ui::Layout *layout)
 {
   PointerRNA ptr = RNA_pointer_create_discrete(id, RNA_NodeTreeInterfaceSocket, interface_socket);
@@ -1874,11 +1912,19 @@ static void std_node_socket_interface_draw(ID *id,
       col->prop(&ptr, "menu_expanded", DEFAULT_FLAGS, IFACE_("Expanded"), ICON_NONE);
       break;
     }
+    case SOCK_CLOSURE: {
+      col->prop(&ptr, "closure_type", DEFAULT_FLAGS, IFACE_("Subtype"), ICON_NONE);
+      col->prop(&ptr, "always_expanded", DEFAULT_FLAGS, IFACE_("Always Expanded"), ICON_NONE);
+      const bNodeSocketValueClosure &socket_data = *static_cast<bNodeSocketValueClosure *>(
+          interface_socket->socket_data);
+      nodes::draw_builtin_closure_value(
+          layout->column(false), ptr, ClosureSocketValueType(socket_data.type), false, "");
+      break;
+    }
     case SOCK_SHADER:
     case SOCK_GEOMETRY:
     case SOCK_MATRIX:
     case SOCK_BUNDLE:
-    case SOCK_CLOSURE:
     case SOCK_DYNAMIC:
       break;
 
@@ -1890,19 +1936,22 @@ static void std_node_socket_interface_draw(ID *id,
   col = &layout->column(false);
 
   const bNodeTree *node_tree = reinterpret_cast<const bNodeTree *>(id);
-  if (interface_socket->flag & NODE_INTERFACE_SOCKET_INPUT &&
-      ELEM(node_tree->type, NTREE_GEOMETRY, NTREE_COMPOSIT))
-  {
-    if (ELEM(type, SOCK_INT, SOCK_FLOAT, SOCK_VECTOR, SOCK_MATRIX) ||
-        (node_tree->type == NTREE_GEOMETRY && type == SOCK_OBJECT))
-    {
-      col->prop(&ptr, "default_input", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+  const bool is_input = interface_socket->flag & NODE_INTERFACE_SOCKET_INPUT;
+  if (is_input) {
+    /* Only show when there are other choices than the input value. */
+    PropertyRNA *prop = RNA_struct_find_property(&ptr, "default_input");
+    Vector<EnumPropertyItem> items_buffer;
+    if (RNA_property_enum_items(C, &ptr, prop, items_buffer).size() > 1) {
+      col->prop(&ptr, prop, -1, 0, DEFAULT_FLAGS, std::nullopt, ICON_NONE);
     }
   }
 
-  if (interface_socket->flag & NODE_INTERFACE_SOCKET_INPUT) {
+  if (is_input) {
     col->prop(&ptr, "optional_label", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
   }
+  /* Hide value is the same as the automatic default input where supported. */
+  if (!(is_input &&
+        nodes::default_input_auto_supported(node_tree->type, interface_socket->socket_typeinfo())))
   {
     ui::Layout *sub = &col->column(false);
     sub->active_set(interface_socket->default_input == NODE_DEFAULT_INPUT_VALUE);
@@ -1994,7 +2043,7 @@ void draw_nodespace_back_pix(const bContext &C,
                              SpaceNode &snode,
                              bNodeInstanceKey parent_key)
 {
-  Main *bmain = CTX_data_main(&C);
+  Scene *scene = CTX_data_scene(&C);
   bNodeInstanceKey active_viewer_key = (snode.nodetree ? snode.nodetree->active_viewer_key :
                                                          bke::NODE_INSTANCE_KEY_NONE);
 
@@ -2036,7 +2085,7 @@ void draw_nodespace_back_pix(const bContext &C,
   GPU_depth_test(GPU_DEPTH_NONE);
 
   void *lock;
-  Image *ima = BKE_image_ensure_viewer(bmain, IMA_TYPE_COMPOSITE, "Viewer Node");
+  Image *ima = BKE_image_scene_viewer_get(scene);
   ImBuf *ibuf = BKE_image_acquire_ibuf_gpu(ima, nullptr, &lock);
   if (ibuf) {
     /* somehow the offset has to be calculated inverse */

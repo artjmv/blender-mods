@@ -2715,6 +2715,10 @@ void template_preview(Layout *layout,
                       MTex *slot,
                       const char *preview_id);
 void template_color_ramp(Layout *layout, PointerRNA *ptr, StringRefNull propname, bool expand);
+void template_color_ramp_preview(Layout *layout,
+                                 PointerRNA *ptr,
+                                 StringRefNull propname,
+                                 std::function<void(bContext &)> on_click = {});
 /**
  * \param icon_scale: Scale of the icon, 1x == button height.
  */
@@ -2753,6 +2757,11 @@ void template_curve_mapping(Layout *layout,
                             bool neg_slope,
                             bool tone,
                             bool presets);
+void template_curve_mapping_preview(Layout *layout,
+                                    PointerRNA *ptr,
+                                    StringRefNull propname,
+                                    CurveMappingLabels labels,
+                                    std::function<void(bContext &)> on_click = {});
 /**
  * Template for a path creation widget intended for custom bevel profiles.
  * This section is quite similar to #template_curve_mapping, but with reduced complexity.
@@ -2830,12 +2839,12 @@ bool template_event_from_keymap_item(Layout *layout,
                                      const wmKeyMapItem *kmi,
                                      bool text_fallback);
 
-/* Draw keymap item for status bar. Returns number of items consumed,
+/* Draw keymap item for status bar, the first of \a items. Returns number of items consumed,
  * as X/Y/Z items may get merged to use less space. */
 int template_status_bar_modal_item(Layout *layout,
                                    wmOperator *op,
                                    const wmKeyMap *keymap,
-                                   const EnumPropertyItem *item);
+                                   Span<EnumPropertyItem> items);
 
 void template_component_menu(Layout *layout,
                              PointerRNA *ptr,

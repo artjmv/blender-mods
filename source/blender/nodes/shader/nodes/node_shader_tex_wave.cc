@@ -33,10 +33,7 @@ static void sh_node_tex_wave_declare(NodeDeclarationBuilder &b)
 {
   b.is_function_node();
 
-  const bool is_compositor = b.tree_or_null() && b.tree_or_null()->type == NTREE_COMPOSIT;
-  const NodeDefaultInputType default_input_type =
-      is_compositor ? NODE_DEFAULT_INPUT_UNIFORM_IMAGE_COORDINATES :
-                      NODE_DEFAULT_INPUT_POSITION_FIELD;
+  const NodeDefaultInputType default_input_type = node_shader_texture_default_input(b);
   b.add_input<decl::Vector>("Vector"_ustr).default_input_type(default_input_type);
 
   b.add_input<decl::Float>("Scale"_ustr)
@@ -112,22 +109,21 @@ static int node_shader_gpu_tex_wave(GPUMaterial *mat,
   node_shader_gpu_tex_mapping(mat, node, in, out);
 
   NodeTexWave *tex = static_cast<NodeTexWave *>(node->storage);
-  float wave_type = tex->wave_type;
-  float bands_direction = tex->bands_direction;
-  float rings_direction = tex->rings_direction;
-  float wave_profile = tex->wave_profile;
+  GPUNodeGraph &graph = GPU_material_node_graph(*mat);
 
   float tile_axes = 0.0f;
-  return GPU_stack_link(mat,
-                        node,
-                        "node_tex_wave",
-                        in,
-                        out,
-                        GPU_constant(&wave_type),
-                        GPU_constant(&bands_direction),
-                        GPU_constant(&rings_direction),
-                        GPU_constant(&wave_profile),
-                        GPU_constant(&tile_axes));
+  return GPU_node_graph_stack_link(graph,
+                                   node,
+                                   "node_tex_wave",
+                                   in,
+                                   out,
+                                   {
+                                       GPU_constant(float(tex->wave_type)),
+                                       GPU_constant(float(tex->bands_direction)),
+                                       GPU_constant(float(tex->rings_direction)),
+                                       GPU_constant(float(tex->wave_profile)),
+                                       GPU_constant(tile_axes),
+                                   });
 }
 
 class WaveFunction : public mf::MultiFunction {

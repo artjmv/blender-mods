@@ -335,7 +335,7 @@ static void init(bNodeTree * /*ntree*/, bNode *node)
 {
   ImageUser *iuser = MEM_new<ImageUser>("node image");
   node->storage = iuser;
-  BKE_imageuser_default(iuser);
+  BKE_image_user_default(iuser);
   iuser->sfra = 1;
   iuser->flag |= IMA_ANIM_ALWAYS;
   node->custom1 = SHD_INTERP_LINEAR;

@@ -28,10 +28,7 @@ static void sh_node_tex_magic_declare(NodeDeclarationBuilder &b)
 {
   b.is_function_node();
 
-  const bool is_compositor = b.tree_or_null() && b.tree_or_null()->type == NTREE_COMPOSIT;
-  const NodeDefaultInputType default_input_type =
-      is_compositor ? NODE_DEFAULT_INPUT_UNIFORM_IMAGE_COORDINATES :
-                      NODE_DEFAULT_INPUT_POSITION_FIELD;
+  const NodeDefaultInputType default_input_type = node_shader_texture_default_input(b);
   b.add_input<decl::Vector>("Vector"_ustr).default_input_type(default_input_type);
 
   b.add_input<decl::Float>("Scale"_ustr)
@@ -76,8 +73,12 @@ static int node_shader_gpu_tex_magic(GPUMaterial *mat,
   node_shader_gpu_tex_mapping(mat, node, in, out);
 
   float tile_axes = 0.0f;
-  return GPU_stack_link(
-      mat, node, "node_tex_magic", in, out, GPU_constant(&depth), GPU_constant(&tile_axes));
+  return GPU_node_graph_stack_link(GPU_material_node_graph(*mat),
+                                   node,
+                                   "node_tex_magic",
+                                   in,
+                                   out,
+                                   {GPU_constant(depth), GPU_constant(tile_axes)});
 }
 
 class MagicFunction : public mf::MultiFunction {

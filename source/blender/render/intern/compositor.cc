@@ -24,8 +24,8 @@
 #include "BKE_compositor.hh"
 #include "BKE_compute_context_cache.hh"
 #include "BKE_cryptomatte.hh"
-#include "BKE_global.hh"
 #include "BKE_image.hh"
+#include "BKE_image_metadata.hh"
 #include "BKE_node.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_scene.hh"
@@ -251,13 +251,9 @@ class Context : public compositor::Context {
       return;
     }
 
-    Result realize_input = this->create_result(result.type(), result.precision());
-    realize_input.share_data(result);
-    realization_operation->map_input_to_result(&realize_input);
+    realization_operation->map_input_to_result(&result);
     realization_operation->evaluate();
-    Result &realized_result = realization_operation->get_result();
-    this->write_output_image(realized_result);
-    realized_result.release();
+    this->write_output_image(realization_operation->get_result());
     delete realization_operation;
   }
 
@@ -288,7 +284,10 @@ class Context : public compositor::Context {
 
   void write_viewer_image(const compositor::Result &viewer_result)
   {
-    Image *image = BKE_image_ensure_viewer(G.main, IMA_TYPE_COMPOSITE, "Viewer Node");
+    Image *image = input_data_.viewer_image;
+    if (image == nullptr) {
+      return;
+    }
 
     ImageUser image_user = {};
     const int view_identifier = BKE_scene_multiview_view_id_get(&input_data_.render_data,
@@ -415,7 +414,7 @@ class Context : public compositor::Context {
     viewer_was_written_ = true;
   }
 
-  void write_viewer(compositor::Result &viewer_result) override
+  void write_viewer(const compositor::Result &viewer_result) override
   {
     using namespace compositor;
 
@@ -430,14 +429,10 @@ class Context : public compositor::Context {
       return;
     }
 
-    Result realize_input = this->create_result(ResultType::Color, viewer_result.precision());
-    realize_input.share_data(viewer_result);
-    realization_operation->map_input_to_result(&realize_input);
+    realization_operation->map_input_to_result(&viewer_result);
     realization_operation->evaluate();
 
-    Result &realized_viewer_result = realization_operation->get_result();
-    this->write_viewer_image(realized_viewer_result);
-    realized_viewer_result.release();
+    this->write_viewer_image(realization_operation->get_result());
     delete realization_operation;
   }
 
@@ -522,6 +517,10 @@ class Context : public compositor::Context {
       return this->get_invalid_pass();
     }
 
+    /* Compute before acquiring the result lock, since this acquires it too. Recursive read locks
+     * can deadlock if a writer is waiting. */
+    const compositor::Domain compositing_domain = this->get_compositing_domain();
+
     BLI_SCOPED_DEFER([&]() { RE_ReleaseResult(render); });
 
     RenderResult *render_result = RE_AcquireResultRead(render);
@@ -572,14 +571,11 @@ class Context : public compositor::Context {
       conversion_operation.map_input_to_result(&pass_data);
       conversion_operation.evaluate();
       pass.share_data(conversion_operation.get_result());
-      conversion_operation.get_result().release();
     }
     else {
       pass.share_data(pass_data);
-      pass_data.release();
     }
 
-    const compositor::Domain compositing_domain = this->get_compositing_domain();
     pass.domain().pixel_size = compositing_domain.pixel_size;
     pass.domain().transformation = compositing_domain.transformation;
 
@@ -678,6 +674,11 @@ class Context : public compositor::Context {
    * true. */
   bool write_frame_cache()
   {
+    Image *image = input_data_.viewer_image;
+    if (image == nullptr) {
+      return false;
+    }
+
     const Scene *original_scene = DEG_get_original(&this->get_scene());
     const int view_identifier = BKE_scene_multiview_view_id_get(&input_data_.render_data,
                                                                 input_data_.view_name.c_str());
@@ -686,8 +687,6 @@ class Context : public compositor::Context {
     if (!cached_buffer) {
       return false;
     }
-
-    Image *image = BKE_image_ensure_viewer(G.main, IMA_TYPE_COMPOSITE, "Viewer Node");
 
     ImageUser image_user = {};
     image_user.view = view_identifier;
@@ -767,10 +766,10 @@ class Context : public compositor::Context {
        * viewer was written, we free the stale viewer image data. This can happen for instance if
        * the active viewer node is inside a repeat zone whose iterations is zero and thus didn't
        * run. */
-      if (this->viewer_compute_context() && needs_viewer_output && !viewer_was_written_ &&
+      Image *image = input_data_.viewer_image;
+      if (image && this->viewer_compute_context() && needs_viewer_output && !viewer_was_written_ &&
           !this->is_canceled())
       {
-        Image *image = BKE_image_ensure_viewer(G.main, IMA_TYPE_COMPOSITE, "Viewer Node");
         BLI_thread_lock(LOCK_DRAW_IMAGE);
         BKE_image_free_buffers_ex(image, true);
         BLI_thread_unlock(LOCK_DRAW_IMAGE);
@@ -778,7 +777,6 @@ class Context : public compositor::Context {
     });
 
     if (!operation.has_output()) {
-      operation.free_results();
       return;
     }
 
@@ -793,8 +791,6 @@ class Context : public compositor::Context {
     if (this->render_context()) {
       this->write_output(output_result);
     }
-
-    output_result.release();
   }
 };
 

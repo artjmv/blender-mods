@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "RNA_builder.hh"
 #include "RNA_define.hh"
 
 #include "rna_internal.hh" /* own include */
@@ -50,48 +51,36 @@ static void texture_eval_cache_clear(Tex * /*tex*/)
 
 namespace blender {
 
-void RNA_api_texture(StructRNA *srna)
+void RNA_api_texture(rna::StructBuilder srna)
 {
-  FunctionRNA *func;
-  PropertyRNA *parm;
+  rna::FunctionBuilder func = srna.add_function("evaluate", "texture_evaluate");
+  func.description("Evaluate the texture at the given coordinate and returns the result");
 
-  func = RNA_def_function(srna, "evaluate", "texture_evaluate");
-  RNA_def_function_ui_description(
-      func, "Evaluate the texture at the given coordinate and returns the result");
-
-  parm = RNA_def_float_vector(
-      func,
-      "value",
-      3,
-      nullptr,
-      -FLT_MAX,
-      FLT_MAX,
-      "The coordinates (x,y,z) of the texture, in case of a 3D texture, the z value is the slice "
-      "of the texture that is evaluated. For 2D textures such as images, the z value is ignored.",
-      "",
-      -1e4,
-      1e4);
-  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  func.add_float_array("value", 3, PROP_XYZ)
+      .label(
+          "The coordinates (x,y,z) of the texture, in case of a 3D texture, the z value is the "
+          "slice "
+          "of the texture that is evaluated. For 2D textures such as images, the z value is "
+          "ignored.")
+      .range(-FLT_MAX, FLT_MAX)
+      .soft_range(-1e4, 1e4)
+      .step(1)
+      .required();
 
   /* return location and normal */
-  parm = RNA_def_float_vector(
-      func,
-      "result",
-      4,
-      nullptr,
-      -FLT_MAX,
-      FLT_MAX,
-      "The result of the texture where (x,y,z,w) are (red, green, blue, intensity). "
-      "For grayscale textures, often intensity only will be used.",
-      nullptr,
-      -1e4,
-      1e4);
-  RNA_def_parameter_flags(parm, PROP_THICK_WRAP, ParameterFlag(0));
-  RNA_def_function_output(func, parm);
+  func.add_float_array("result", 4, PROP_XYZ)
+      .label(
+          "The result of the texture where (x,y,z,w) are (red, green, blue, intensity). "
+          "For grayscale textures, often intensity only will be used.")
+      .description(nullptr)
+      .range(-FLT_MAX, FLT_MAX)
+      .soft_range(-1e4, 1e4)
+      .step(1)
+      .function_output();
 
-  func = RNA_def_function(srna, "eval_cache_clear", "texture_eval_cache_clear");
-  RNA_def_function_ui_description(
-      func,
+  rna::FunctionBuilder cache_func = srna.add_function("eval_cache_clear",
+                                                       "texture_eval_cache_clear");
+  cache_func.description(
       "Drop the cached GPU shaders, cached evaluation results and pooled textures so the next "
       "evaluation runs cold");
 }

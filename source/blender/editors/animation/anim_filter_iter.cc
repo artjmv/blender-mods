@@ -49,25 +49,6 @@ int foreach_expanded(AnimationChannel &root,
   return row_index;
 }
 
-static void foreach_channel_recursive(AnimationChannel &channel,
-                                      const ForEachChannelCallback callback)
-{
-  callback(channel);
-  if (channel.type() != AnimationChannelType::SUMMARY) {
-    return;
-  }
-
-  SummaryChannel &summary = static_cast<SummaryChannel &>(channel);
-  for (AnimationChannel *child : summary.children()) {
-    foreach_channel_recursive(*child, callback);
-  }
-}
-
-void foreach_channel(SummaryChannel &root, const ForEachChannelCallback callback)
-{
-  foreach_channel_recursive(root, callback);
-}
-
 void foreach_channel(AnimationChannel &channel,
                      const ChannelVisitRule visit_rule,
                      const ForEachChannelCallback callback)
@@ -80,6 +61,9 @@ void foreach_channel(AnimationChannel &channel,
   }
   if (visit_rule & ChannelVisitRule::DATACHANNEL) {
     execute_callback &= channel.type() == AnimationChannelType::DATA;
+  }
+  if (visit_rule & ChannelVisitRule::SUMMARYCHANNEL) {
+    execute_callback &= channel.type() == AnimationChannelType::SUMMARY;
   }
   if (visit_rule & ChannelVisitRule::DATA_EDITABLE) {
     execute_callback &= !channel.is_setting_on(ChannelSettingKey::LOCKED);
@@ -105,6 +89,31 @@ void foreach_channel(AnimationChannel &channel,
   for (AnimationChannel *child : summary_channel.children()) {
     foreach_channel(*child, visit_rule, callback);
   }
+}
+
+void foreach_channel(ChannelArena &arena,
+                     const ChannelVisitRule visit_rule,
+                     const ForEachChannelCallback callback)
+{
+  SummaryChannel *root = arena.root();
+  if (!root) {
+    return;
+  }
+  foreach_channel(*root, visit_rule, callback);
+}
+
+void foreach_channel(ChannelArenaMaybeOwner &arena,
+                     const ChannelVisitRule visit_rule,
+                     const ForEachChannelCallback callback)
+{
+  if (!arena.has_value()) {
+    return;
+  }
+  SummaryChannel *root = arena->root();
+  if (!root) {
+    return;
+  }
+  foreach_channel(*root, visit_rule, callback);
 }
 
 }  // namespace blender::ed::animfilter

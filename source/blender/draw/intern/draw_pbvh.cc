@@ -260,6 +260,11 @@ class DrawCacheImpl : public DrawCache {
     gpu::VertBufPtr vbo;
 
     /**
+     * \brief Set when previous buffer was recreated (grown).
+     */
+    bool vbo_recreated = false;
+
+    /**
      * A separate "dirty" bit per node. We track the dirty value separately from deleting the VBO
      * for a node in order to avoid recreating batches with new VBOs. It's also a necessary
      * addition to the flags stored in the PBVH which are cleared after it's used for drawing
@@ -515,23 +520,6 @@ BLI_NOINLINE static void free_ibos(const MutableSpan<gpu::IndexBufPtr> ibos,
   IndexMaskMemory memory;
   const IndexMask mask = IndexMask::from_intersection(node_mask, ibos.index_range(), memory);
   mask.foreach_index([&](const int node_index) { ibos[node_index].reset(); });
-}
-
-/**
- * Upload a node's index data to the shared IBO. Zero-length ranges (a leaf with no visible
- * geometry) are skipped.
- */
-static void update_ibos_subrange(gpu::IndexBuf &ibo_shared,
-                                 const IndexRange dst_range,
-                                 const uint32_t *host_data)
-{
-  if (dst_range.is_empty()) {
-    return;
-  }
-  GPU_indexbuf_update_sub(&ibo_shared,
-                          uint(dst_range.start()) * sizeof(uint32_t),
-                          uint(dst_range.size()) * sizeof(uint32_t),
-                          host_data);
 }
 
 static ScratchOffsets build_scratch_offsets(const Buffer &buffer, const IndexMask &node_mask)
@@ -1107,6 +1095,7 @@ void DrawCacheImpl::AttributeData::ensure_buffer_capacity(const uint64_t needed_
      * buffer. */
     new_vbo->copy_sub(*vbo, 0, 0, vbo->vertex_len);
     vbo.swap(new_vbo);
+    this->vbo_recreated = true;
   }
 }
 
@@ -3436,6 +3425,10 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
   dirty_mask.foreach_index_optimized<int>(
       [&](const int node_index) { attr_vbo.dirty_nodes[node_index].reset(); });
 
+  if (attr_vbo.vbo_recreated) {
+    attr_vbo.vbo_recreated = false;
+    this->tag_batches_dirty();
+  }
   return attr_vbo;
 }
 
@@ -3535,13 +3528,22 @@ void DrawCacheImpl::IBOFamily::commit_subranges(const IndexMask &node_mask,
                                                 const ScratchOffsets &scratch_offsets,
                                                 const Span<uint32_t> scratch_buffer)
 {
+  Vector<gpu::IndexBufUpdateRange> ranges;
+  ranges.reserve(node_mask.size());
   node_mask.foreach_index([&](const int node_index, const int scratch_index) {
     const IndexRange dst_range = buffer.index_range(node_index);
-    update_ibos_subrange(
-        *ibo, dst_range, scratch_buffer.data() + scratch_offsets.offsets[scratch_index]);
+    if (!dst_range.is_empty()) {
+      ranges.append(gpu::IndexBufUpdateRange{
+          .source_start = uint(scratch_offsets.offsets[scratch_index] * sizeof(uint32_t)),
+          .dest_start = uint(dst_range.start() * sizeof(uint32_t)),
+          .size = uint(dst_range.size() * sizeof(uint32_t))});
+    }
     ibos[node_index] = gpu::IndexBufPtr(
         GPU_indexbuf_create_subrange(ibo.get(), uint(dst_range.start()), uint(dst_range.size())));
   });
+  if (!ranges.is_empty()) {
+    ibo->update_sub(ranges, scratch_buffer.data());
+  }
 }
 
 void DrawCacheImpl::IBOFamily::ensure_capacity()
