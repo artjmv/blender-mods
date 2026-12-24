@@ -597,7 +597,7 @@ void node_noise_tex_fbm_4d(float3 co,
     color = float4(rgb, 1.0f);
     return;
   }
-  noise_fractal_distorted<float4, NoiseFBM<float4>>(float4(co, w),
+  noise_fractal_distorted<float4, NoiseFBM<float4>>(float4(co, w) * scale,
                                                     detail,
                                                     roughness,
                                                     lacunarity,
@@ -738,7 +738,7 @@ void node_noise_tex_multi_fractal_4d(float3 co,
     color = float4(rgb, 1.0f);
     return;
   }
-  noise_fractal_distorted<float4, NoiseMultiFractal<float4>>(float4(co, w),
+  noise_fractal_distorted<float4, NoiseMultiFractal<float4>>(float4(co, w) * scale,
                                                              detail,
                                                              roughness,
                                                              lacunarity,
@@ -879,7 +879,7 @@ void node_noise_tex_hetero_terrain_4d(float3 co,
     color = float4(rgb, 1.0f);
     return;
   }
-  noise_fractal_distorted<float4, NoiseHeteroTerrain<float4>>(float4(co, w),
+  noise_fractal_distorted<float4, NoiseHeteroTerrain<float4>>(float4(co, w) * scale,
                                                               detail,
                                                               roughness,
                                                               lacunarity,
@@ -1020,7 +1020,7 @@ void node_noise_tex_hybrid_multi_fractal_4d(float3 co,
     color = float4(rgb, 1.0f);
     return;
   }
-  noise_fractal_distorted<float4, NoiseHybridMultiFractal<float4>>(float4(co, w),
+  noise_fractal_distorted<float4, NoiseHybridMultiFractal<float4>>(float4(co, w) * scale,
                                                                    detail,
                                                                    roughness,
                                                                    lacunarity,
@@ -1161,7 +1161,7 @@ void node_noise_tex_ridged_multi_fractal_4d(float3 co,
     color = float4(rgb, 1.0f);
     return;
   }
-  noise_fractal_distorted<float4, NoiseRidgedMultiFractal<float4>>(float4(co, w),
+  noise_fractal_distorted<float4, NoiseRidgedMultiFractal<float4>>(float4(co, w) * scale,
                                                                    detail,
                                                                    roughness,
                                                                    lacunarity,

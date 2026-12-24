@@ -98,9 +98,10 @@ std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get(TexEvalCache *cache,
                                                            const int resolution_y,
                                                            const int cfra,
                                                            const float z_offset,
-                                                           const TexEvalGridFill &fill)
+                                                           const TexEvalGridFill &fill,
+                                                           const int channels)
 {
-  if (cache == nullptr || width <= 0 || height <= 0) {
+  if (cache == nullptr || width <= 0 || height <= 0 || channels <= 0) {
     return nullptr;
   }
   const uint64_t key = tex_eval_grid_key(
@@ -121,7 +122,8 @@ std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get(TexEvalCache *cache,
   auto buffer = std::make_shared<TexEvalGridBuffer>();
   buffer->width = width;
   buffer->height = height;
-  buffer->values.resize(size_t(width) * size_t(height));
+  buffer->channels = channels;
+  buffer->values.resize(size_t(width) * size_t(height) * size_t(channels));
   if (!fill(buffer->values)) {
     return nullptr;
   }

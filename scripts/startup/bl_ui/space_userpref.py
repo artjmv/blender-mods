@@ -807,6 +807,16 @@ class USERPREF_PT_system_display_graphics(SystemPanel, CenterAlignMixIn, Panel):
                 col.label(text="\u2022 Windows on ARM requires driver 31.0.112.0 or higher", icon='BLANK1')
 
 
+class USERPREF_PT_system_texture_evaluation(SystemPanel, CenterAlignMixIn, Panel):
+    bl_label = "Texture Evaluation"
+
+    def draw_centered(self, context, layout):
+        system = context.preferences.system
+        col = layout.column()
+        col.prop(system, "texture_eval_backend", text="Backend")
+        col.label(text="Used by procedural textures; Auto prefers GPU when supported")
+
+
 class USERPREF_PT_system_os_settings(SystemPanel, CenterAlignMixIn, Panel):
     bl_label = "Operating System Settings"
 
@@ -3145,6 +3155,7 @@ classes = (
 
     USERPREF_PT_system_cycles_devices,
     USERPREF_PT_system_display_graphics,
+    USERPREF_PT_system_texture_evaluation,
     USERPREF_PT_system_os_settings,
     USERPREF_PT_system_network,
     USERPREF_PT_system_memory,

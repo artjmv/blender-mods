@@ -777,6 +777,32 @@ Vector<StringRefNull> gpu_shader_dependency_get_resolved_source(
   return result;
 }
 
+Vector<StringRefNull> gpu_shader_dependency_get_resolved_sources(
+    const Vector<StringRefNull> &shader_source_names,
+    const shader::GeneratedSourceList &generated_sources,
+    const StringRefNull shader_name)
+{
+  Vector<StringRefNull> result;
+  /* Shared visited list: headers included by several roots are emitted only once. */
+  Vector<StringRefNull> included;
+  CLOG_TRACE(&LOG, "Resolved Source Tree (Mermaid flowchart) %s", shader_name.c_str());
+  if (CLOG_CHECK(&LOG, CLG_LEVEL_TRACE)) {
+    CLG_log_raw(LOG.type, "flowchart LR\n");
+  }
+  for (const StringRefNull &source_name : shader_source_names) {
+    GPUSource *src = g_sources->lookup_default(source_name, nullptr);
+    if (src == nullptr) {
+      std::cerr << "Error source not found : " << source_name << std::endl;
+      continue;
+    }
+    src->source_get(result, included, generated_sources, *g_sources, *src);
+  }
+  if (CLOG_CHECK(&LOG, CLG_LEVEL_TRACE)) {
+    CLG_log_raw(LOG.type, "\n");
+  }
+  return result;
+}
+
 StringRefNull gpu_shader_dependency_get_source(const StringRefNull shader_source_name)
 {
   GPUSource *src = g_sources->lookup_default(shader_source_name, nullptr);

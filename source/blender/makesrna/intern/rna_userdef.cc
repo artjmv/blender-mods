@@ -11,6 +11,7 @@
 
 #include "DNA_scene_types.h"
 #include "DNA_sequence_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_userdef_types.h"
 
 #include "BLI_math_base_c.hh"
@@ -24,6 +25,8 @@
 #include "BLT_lang.hh"
 #include "BLT_translation.hh"
 
+#include "BKE_main_invariants.hh"
+#include "BKE_node_tree_update.hh"
 #include "BKE_studiolight.h"
 
 #include "BLF_enums.hh"
@@ -213,6 +216,11 @@ static const EnumPropertyItem rna_enum_preference_gpu_backend_items[] = {
     {GPU_BACKEND_OPENGL, "OPENGL", 0, "OpenGL", "Use OpenGL backend"},
     {GPU_BACKEND_METAL, "METAL", 0, "Metal", "Use Metal backend"},
     {GPU_BACKEND_VULKAN, "VULKAN", 0, "Vulkan", "Use Vulkan backend"},
+};
+static const EnumPropertyItem rna_enum_texture_eval_backend_items[] = {
+    {0, "AUTO", 0, "Auto", "Use the GPU evaluator when supported, else fall back to CPU"},
+    {1, "CPU", 0, "CPU", "Force the CPU procedural evaluator"},
+    {2, "GPU", 0, "GPU", "Force the GPU procedural evaluator"},
 };
 static const EnumPropertyItem rna_enum_preference_video_decoding_device_items[] = {
     {USER_VIDEO_DECODING_DEVICE_AUTOMATIC,
@@ -1137,6 +1145,25 @@ static void rna_UserDef_subdivision_update(Main *bmain, Scene *scene, PointerRNA
     }
   }
 
+  rna_userdef_update(bmain, scene, ptr);
+}
+
+/* Changing the global texture evaluation backend invalidates every cached procedural payload
+ * and preview, just like editing a texture property does. */
+static void rna_UserDef_texture_eval_backend_update(Main *bmain,
+                                                   Scene *scene,
+                                                   PointerRNA *ptr)
+{
+  for (Tex *tex = bmain->textures.first(); tex; tex = static_cast<Tex *>(tex->id.next)) {
+    if (tex->nodetree != nullptr) {
+      BKE_ntree_update_tag_all(tex->nodetree);
+      BKE_main_ensure_invariants(*bmain, tex->nodetree->id);
+    }
+    DEG_id_tag_update(&tex->id, 0);
+    DEG_id_tag_update(&tex->id, ID_RECALC_EDITORS);
+  }
+  WM_main_add_notifier(NC_TEXTURE, nullptr);
+  WM_main_add_notifier(NC_MATERIAL | ND_SHADING_DRAW, nullptr);
   rna_userdef_update(bmain, scene, ptr);
 }
 
@@ -6048,6 +6075,14 @@ static void rna_def_userdef_system(BlenderRNA *brna)
           "Enable GPU acceleration for evaluating the last subdivision surface "
           "modifiers in the stack")
       .update("rna_UserDef_subdivision_update");
+
+  /* Procedural texture evaluation backend. */
+  srna.add_enum("texture_eval_backend")
+      .sdna("texture_eval_backend")
+      .items(rna_enum_texture_eval_backend_items)
+      .label("Texture Evaluation")
+      .description("Backend used to evaluate procedural textures")
+      .update("rna_UserDef_texture_eval_backend_update");
 
   /* GPU backend selection */
   srna.add_enum("gpu_backend")

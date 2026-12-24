@@ -55,6 +55,13 @@ Vector<StringRefNull> gpu_shader_dependency_get_resolved_source(
     StringRefNull source_name,
     const GeneratedSourceList &generated_sources,
     StringRefNull shader_name = "");
+
+/** Resolve several root shader sources sharing one include-visited set.
+ * Headers required by more than one root are emitted only once. */
+Vector<StringRefNull> gpu_shader_dependency_get_resolved_sources(
+    const Vector<StringRefNull> &source_names,
+    const GeneratedSourceList &generated_sources,
+    StringRefNull shader_name = "");
 StringRefNull gpu_shader_dependency_get_source(StringRefNull source_name);
 
 /**

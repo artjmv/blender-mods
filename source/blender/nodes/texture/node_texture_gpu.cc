@@ -98,6 +98,9 @@
 
 #include "gpu_shader_create_info.hh"
 
+#include "gpu_material_library.hh"
+#include "gpu_shader_dependency_private.hh"
+
 #include "WM_api.hh"
 
 namespace blender {
@@ -1283,6 +1286,8 @@ class ProgramBuilder {
   {
   }
 
+  bool is_node_supported(const bNode *node) { return node_supported(node); }
+
   bNodeTree &ntree_;
   bool material_mode_ = false;
   const bNode *consumer_ = nullptr;
@@ -1949,10 +1954,17 @@ class ProgramBuilder {
     if (node->is_group()) {
       return false;
     }
-    /* Modern procedural nodes are lowered to the Shader Editor GPU functions for materials.
-     * The compute/preview backend stays on the CPU shared multi-function path for now. */
+    /* Modern procedural nodes are lowered to the Shader Editor GPU functions. The compute and
+     * preview backend share those GLSL libraries with the material backend, so a node is enabled
+     * here as soon as its emit branch registers the matching material library. */
     if (gpu_node_is_modern_procedural(node)) {
-      return material_mode_;
+      switch (node->type_legacy) {
+        case TEX_NODE_MODERN_NOISE:
+        case TEX_NODE_MODERN_VORONOI:
+          return true;
+        default:
+          return material_mode_;
+      }
     }
     if (node->type_legacy == TEX_NODE_BLUR || node->type_legacy == TEX_NODE_BILATERAL_BLUR ||
         node->type_legacy == TEX_NODE_DILATE_ERODE || node->type_legacy == TEX_NODE_FILTER ||
@@ -2292,6 +2304,7 @@ class CodeGenerator {
 
     std::string out;
     out += kTexEvalGlslLib;
+    out += material_libraries_source();
     if (program_uses_shape()) {
       out += texture_shape::glsl_library();
     }
@@ -2357,6 +2370,7 @@ class CodeGenerator {
     }
     std::string out;
     out += kTexEvalGlslLib;
+    out += material_libraries_source();
     if (program_uses_shape()) {
       out += texture_shape::glsl_library();
     }
@@ -3515,6 +3529,7 @@ void main()
     std::string out;
     out += generate_lut_decls();
     out += generate_param_struct();
+    out += material_libraries_source();
     if (program_uses_shape()) {
       out += texture_shape::glsl_library();
     }
@@ -3563,6 +3578,9 @@ void main()
   const ProgramBuilder &prog_;
   std::string prefix_;
   mutable int tmp_counter_ = 0;
+  /* Shader Editor material libraries resolved into the generated GLSL, sorted for stable
+   * shader cache keys. */
+  mutable Set<StringRefNull> used_material_libs_;
   mutable bool used_periodic_math_ = false;
   mutable bool used_periodic_noise_ = false;
   mutable bool used_periodic_voronoi_ = false;
@@ -3573,8 +3591,32 @@ void main()
   mutable bool dilate_erode_helper_emitted_ = false;
   mutable bool dirt_helper_emitted_ = false;
 
+  std::string material_libraries_source() const
+  {
+    std::string out;
+    if (used_material_libs_.is_empty()) {
+      return out;
+    }
+    /* Stable order so equal trees always produce the same shader source. */
+    Vector<StringRefNull> names;
+    for (StringRefNull name : used_material_libs_) {
+      names.append(name);
+    }
+    std::sort(names.begin(), names.end(), [](StringRefNull a, StringRefNull b) {
+      return a < b;
+    });
+    out += "\n/* --- Shader Editor material libraries --- */\n";
+    /* Resolve all libraries in one dependency pass so shared headers are emitted once. */
+    for (StringRefNull chunk : gpu::shader::gpu_shader_dependency_get_resolved_sources(names, {})) {
+      out += chunk;
+      out += "\n";
+    }
+    return out;
+  }
+
   void reset_periodic_usage()
   {
+    used_material_libs_.clear();
     used_periodic_math_ = false;
     used_periodic_noise_ = false;
     used_periodic_voronoi_ = false;
@@ -5152,14 +5194,15 @@ float bl_ts_de_falloff(int type, float t)
     out += "}\n\n";
   }
 
-  /* Slope Blur (WRP04): Global pass node. Every output pixel computes the central-difference
-   * gradient of the Slope input in normalized UV units (slope change per tile width/height),
-   * scales it by the dimensionless Intensity into a UV displacement fraction clamped to
-   * +/-kMaxDisplacementUV, then takes `samples` bilinear samples of the materialized Color
-   * image sweeping progressively from the pixel center to the full displacement, combining
-   * them channel-wise (Average, Maximum or Minimum stored in `custom1`). The sample count is
-   * stored in `custom2` bits [4..11]. Borders are Repeat when the Tileable flag in `custom2`
-   * bit 0 is set and Extend otherwise. The formulas mirror `node_texture_slope_blur_math.hh`. */
+  /* Slope Blur (WRP04): Global pass node. Every output pixel computes the gradient of the
+   * Slope input (separable 5-tap binomial low-pass followed by a 7-tap central difference in
+   * normalized UV units, slope change per tile width/height), scales it by the non-negative
+   * dimensionless Intensity into a UV displacement fraction clamped to +/-kMaxDisplacementUV,
+   * then takes `samples` one-sided bilinear samples of the materialized Color image over the
+   * window [0, d]. Average is the Gaussian-weighted mean of the samples; Maximum/Minimum are the
+   * unweighted mean of max(center, tap) / min(center, tap) per channel. The sample count is
+   * stored in `custom2` bits [4..11]. Borders are Repeat when the Tileable flag in `custom2` bit
+   * 0 is set and Extend otherwise. The formulas mirror `node_texture_slope_blur_math.hh`. */
   void emit_slope_blur_node(const int idx, const CNode &cn, std::string &out)
   {
     if (cn.outputs.is_empty()) {
@@ -5214,16 +5257,40 @@ float bl_ts_de_falloff(int type, float t)
       }
       return "vec3(" + x + ", " + y + ", co.z)";
     };
-    const std::string s_left =
-        read_input(cn.inputs[1], VType::Float, neighbor_co(-1, 0), "sb_sl", decls);
-    const std::string s_right =
-        read_input(cn.inputs[1], VType::Float, neighbor_co(1, 0), "sb_sr", decls);
-    const std::string s_down =
-        read_input(cn.inputs[1], VType::Float, neighbor_co(0, -1), "sb_sd", decls);
-    const std::string s_up =
-        read_input(cn.inputs[1], VType::Float, neighbor_co(0, 1), "sb_su", decls);
+    /* Read the 7x7 neighborhood needed by the pair of separable smoothed-derivative stencils
+     * (7-tap derivative x 5-tap binomial smooth). Corners contribute to neither gradient. */
+    std::string grad_decls;
+    for (int j = -3; j <= 3; j++) {
+      for (int i = -3; i <= 3; i++) {
+        const bool use_x = std::abs(j) <= 2 && i != 0;
+        const bool use_y = std::abs(i) <= 2 && j != 0;
+        if (!use_x && !use_y) {
+          continue;
+        }
+        const std::string raw = read_input(
+            cn.inputs[1],
+            VType::Float,
+            neighbor_co(i, j),
+            "sb_s" + std::to_string(i + 3) + "_" + std::to_string(j + 3),
+            decls);
+        const std::string var = "sb_v" + std::to_string(i + 3) + "_" + std::to_string(j + 3);
+        grad_decls += "  float " + var + " = " + raw + ";\n";
+        grad_decls += "  " + var + " = (abs(" + var + ") <= 1.0e38) ? " + var + " : 0.0;\n";
+        if (use_x) {
+          const float coef_x = texture_slope_blur::kSlopeDerivative[i + 3] *
+                               texture_slope_blur::kSlopeSmooth[j + 2];
+          grad_decls += "  sb_gx += " + glsl_float(coef_x) + " * " + var + ";\n";
+        }
+        if (use_y) {
+          const float coef_y = texture_slope_blur::kSlopeSmooth[i + 2] *
+                               texture_slope_blur::kSlopeDerivative[j + 3];
+          grad_decls += "  sb_gy += " + glsl_float(coef_y) + " * " + var + ";\n";
+        }
+      }
+    }
 
     const std::string max_int = glsl_float(texture_slope_blur::kMaxIntensity);
+    const std::string int_scale = glsl_float(texture_slope_blur::kIntensityScale);
     const std::string max_disp_uv = glsl_float(texture_slope_blur::kMaxDisplacementUV);
 
     std::string body;
@@ -5234,27 +5301,28 @@ float bl_ts_de_falloff(int type, float t)
             "vec2(params[9], params[11]), dims);\n";
     body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
     body += "  float sb_int = " + intensity_val + ";\n";
-    body += "  sb_int = (abs(sb_int) <= 1.0e38) ? clamp(sb_int, -" + max_int + ", " + max_int +
+    body += "  sb_int = (abs(sb_int) <= 1.0e38) ? clamp(sb_int, 0.0, " + max_int +
             ") : 0.0;\n";
-    body += "  float sb_sl = " + s_left + ";\n";
-    body += "  float sb_sr = " + s_right + ";\n";
-    body += "  float sb_sd = " + s_down + ";\n";
-    body += "  float sb_su = " + s_up + ";\n";
-    body += "  sb_sl = (abs(sb_sl) <= 1.0e38) ? sb_sl : 0.0;\n";
-    body += "  sb_sr = (abs(sb_sr) <= 1.0e38) ? sb_sr : 0.0;\n";
-    body += "  sb_sd = (abs(sb_sd) <= 1.0e38) ? sb_sd : 0.0;\n";
-    body += "  sb_su = (abs(sb_su) <= 1.0e38) ? sb_su : 0.0;\n";
-    body += "  vec2 sb_grad = vec2((sb_sr - sb_sl) * 0.5 * dims.x, "
-            "(sb_su - sb_sd) * 0.5 * dims.y);\n";
+    body += "  sb_int *= " + int_scale + ";\n";
+    body += "  float sb_gx = 0.0;\n";
+    body += "  float sb_gy = 0.0;\n";
+    body += grad_decls;
+    /* kSlopeDerivative already carries the 0.5 factor of the central difference. */
+    body += "  vec2 sb_grad = vec2(sb_gx * dims.x, sb_gy * dims.y);\n";
     body += "  vec2 sb_disp = sb_int * sb_grad;\n";
     body += "  sb_disp = clamp(sb_disp, vec2(-" + max_disp_uv + "), vec2(" + max_disp_uv +
             "));\n";
     body += "  sb_disp = vec2((abs(sb_disp.x) <= 1.0e38) ? sb_disp.x : 0.0, "
             "(abs(sb_disp.y) <= 1.0e38) ? sb_disp.y : 0.0);\n";
+    body += "  vec4 sb_center = bl_ts_sample_pixel_center(" + color_sampler +
+            ", vec2(center), nominal, " + std::to_string(pi_color.halo) + ", 3, 1, " +
+            std::to_string(ext_x) + ", " + std::to_string(ext_y) + ");\n";
     body += "  vec4 sb_acc = vec4(0.0);\n";
+    body += "  float sb_wsum = 0.0;\n";
     body += "  for (int sb_k = 0; sb_k < " + std::to_string(samples) + "; sb_k++) {\n";
     if (samples > 1) {
-      body += "    float sb_f = float(sb_k) / " + glsl_float(float(samples - 1)) + ";\n";
+      body += "    float sb_f = float(sb_k) / " +
+              glsl_float(float(samples - 1)) + ";\n";
     }
     else {
       body += "    float sb_f = 0.0;\n";
@@ -5264,18 +5332,21 @@ float bl_ts_de_falloff(int type, float t)
             ", vec2(center) + sb_off, nominal, " + std::to_string(pi_color.halo) +
             ", 3, 1, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ");\n";
     if (combine == TEX_SB_COMBINE_MAXIMUM) {
-      body += "    sb_acc = (sb_k == 0) ? sb_sample : max(sb_acc, sb_sample);\n";
+      body += "    sb_acc += max(sb_center, sb_sample);\n";
+      body += "    sb_wsum += 1.0;\n";
     }
     else if (combine == TEX_SB_COMBINE_MINIMUM) {
-      body += "    sb_acc = (sb_k == 0) ? sb_sample : min(sb_acc, sb_sample);\n";
+      body += "    sb_acc += min(sb_center, sb_sample);\n";
+      body += "    sb_wsum += 1.0;\n";
     }
     else {
-      body += "    sb_acc += sb_sample;\n";
+      body += "    float sb_x = sb_f / " + glsl_float(texture_slope_blur::kKernelSigma) + ";\n";
+      body += "    float sb_w = exp(-0.5 * sb_x * sb_x);\n";
+      body += "    sb_acc += sb_sample * sb_w;\n";
+      body += "    sb_wsum += sb_w;\n";
     }
     body += "  }\n";
-    if (combine == TEX_SB_COMBINE_AVERAGE) {
-      body += "  sb_acc /= " + glsl_float(float(samples)) + ";\n";
-    }
+    body += "  if (sb_wsum > 0.0) { sb_acc /= sb_wsum; }\n";
     body += "  return " + convert_expr("sb_acc", VType::Color, cn.outputs[0]) + ";\n";
 
     out += begin(0);
@@ -5845,6 +5916,22 @@ float bl_ts_de_falloff(int type, float t)
 
       const int tile_axes_all = (tile_flags & TEX_TILE_ON) ? ((~tile_flags >> 1) & 7) : 0;
 
+      /* Modern procedural nodes take the implicit texture coordinate through an unlinked
+       * Vector socket (matching CPU `modern_uses_implicit_coords`); a linked Vector input
+       * overrides it. */
+      std::string vec_co = "co";
+      for (const bNodeSocket &sock : node->inputs) {
+        if (int(sock.type) == SOCK_VECTOR && STREQ(sock.identifier, "Vector")) {
+          const bNodeLink *link = sock.link;
+          if (link != nullptr && !(link->flag & NODE_LINK_MUTED) &&
+              (link->flag & NODE_LINK_VALID))
+          {
+            vec_co = input_var("Vector", SOCK_VECTOR, "co");
+          }
+          break;
+        }
+      }
+
       auto call_with_co = [](const std::string &call, const std::string &co_expr) {
         std::string c = call;
         const size_t pos = c.find("(co, ");
@@ -5862,10 +5949,10 @@ float bl_ts_de_falloff(int type, float t)
           return;
         }
         std::string body = decls_extra;
-        std::string vector = "co";
+        std::string vector = vec_co;
         if (tile_flags & TEX_TILE_ON) {
           vector = "tile_co";
-          body += "  vec3 tile_co = co;\n";
+          body += "  vec3 tile_co = " + vec_co + ";\n";
           const int disabled[] = {TEX_TILE_X_OFF, TEX_TILE_Y_OFF, TEX_TILE_Z_OFF};
           for (int axis = 0; axis < 3; axis++) {
             if (!(tile_flags & disabled[axis])) {
@@ -5906,6 +5993,8 @@ float bl_ts_de_falloff(int type, float t)
                "node_noise_tex_hetero_terrain_3d",
                "node_noise_tex_hetero_terrain_4d"},
           };
+          /* Reuse the Shader Editor BSL noise library instead of duplicating the math. */
+          gpu_material_library_use_function(used_material_libs_, names[ti][dims - 1]);
           const std::string call = std::string(names[ti][dims - 1]) + "(co, " +
               input_var("W", SOCK_FLOAT, "0.0") + ", " +
               input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
@@ -5926,12 +6015,33 @@ float bl_ts_de_falloff(int type, float t)
         case TEX_NODE_MODERN_VORONOI: {
           const NodeTexVoronoi *tex = static_cast<const NodeTexVoronoi *>(node->storage);
           const int dims = std::clamp(int(tex->dimensions), 1, 4);
-          static const char *feat_names[5] = {
-              "f1", "f2", "smooth_f1", "distance_to_edge", "n_sphere_radius"};
+          static const char *names[5][4] = {
+              {"node_tex_voronoi_f1_1d",
+               "node_tex_voronoi_f1_2d",
+               "node_tex_voronoi_f1_3d",
+               "node_tex_voronoi_f1_4d"},
+              {"node_tex_voronoi_f2_1d",
+               "node_tex_voronoi_f2_2d",
+               "node_tex_voronoi_f2_3d",
+               "node_tex_voronoi_f2_4d"},
+              {"node_tex_voronoi_smooth_f1_1d",
+               "node_tex_voronoi_smooth_f1_2d",
+               "node_tex_voronoi_smooth_f1_3d",
+               "node_tex_voronoi_smooth_f1_4d"},
+              {"node_tex_voronoi_distance_to_edge_1d",
+               "node_tex_voronoi_distance_to_edge_2d",
+               "node_tex_voronoi_distance_to_edge_3d",
+               "node_tex_voronoi_distance_to_edge_4d"},
+              {"node_tex_voronoi_n_sphere_radius_1d",
+               "node_tex_voronoi_n_sphere_radius_2d",
+               "node_tex_voronoi_n_sphere_radius_3d",
+               "node_tex_voronoi_n_sphere_radius_4d"},
+          };
           const int fi = std::clamp(int(tex->feature), 0, 4);
-          const std::string fname = std::string("node_tex_voronoi_") + feat_names[fi] + "_" +
-                                    std::to_string(dims) + "d";
-          const std::string call = fname + "(co, " +
+          const char *fname = names[fi][dims - 1];
+          /* Reuse the Shader Editor BSL voronoi library instead of duplicating the math. */
+          gpu_material_library_use_function(used_material_libs_, fname);
+          const std::string call = std::string(fname) + "(co, " +
               input_var("W", SOCK_FLOAT, "0.0") + ", " +
               input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
               input_var("Detail", SOCK_FLOAT, "0.0") + ", " +
@@ -8181,6 +8291,16 @@ void clear_output_cache_runtime()
 
 }  // namespace
 
+bool tex_gpu_node_supported(const bNode *node)
+{
+  if (node == nullptr) {
+    return false;
+  }
+  ProgramBuilder builder(const_cast<bNodeTree &>(node->owner_tree()),
+                         /*material_mode=*/false);
+  return builder.is_node_supported(node);
+}
+
 bool tex_gpu_graph_supported(bNodeTree *ntree, Span<TexEvalTarget> targets, int *r_fallback_reason)
 {
   if (ntree == nullptr) {
@@ -8459,6 +8579,14 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
   }
   CodeGenerator gen(builder);
   const std::string glsl = gen.generate_compute();
+  if (const char *dump_dir = std::getenv("TEXTURE_GPU_DUMP_GLSL")) {
+    char path[512];
+    SNPRINTF(path, "%spass_fast.glsl", dump_dir);
+    if (FILE *dump_file = fopen(path, "wb")) {
+      fwrite(glsl.data(), 1, glsl.size(), dump_file);
+      fclose(dump_file);
+    }
+  }
   stats.nodes_evaluated = int(builder.nodes.size());
 
   bool shader_hit = false;

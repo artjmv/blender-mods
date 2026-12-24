@@ -103,8 +103,13 @@ int voronoi_wrap_index(int key, int period)
   if (period <= 0) {
     return key;
   }
-  int m = key % period;
-  return m < 0 ? m + period : m;
+  /* Use `%` only on non-negative operands: the result for negative operands is
+   * undefined in GLSL and some drivers return zero, collapsing the hash key. */
+  if (key >= 0) {
+    return key % period;
+  }
+  int a = (-key) % period;
+  return a == 0 ? 0 : period - a;
 }
 
 int2 voronoi_key(VoronoiParams params, int2 key)

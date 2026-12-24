@@ -303,7 +303,16 @@ static void modern_eval_output_index(float *out,
           if (linked) {
             /* Linked stacks may have no settled `sockettype`; read raw values through the legacy
              * delegate and use the actual source socket type for conversions. */
+            const bool encoded_vector = stack != nullptr && stack->sockettype == SOCK_VECTOR;
             tex_input_rgba(src, stack, params, thread);
+            if (encoded_vector) {
+              /* `tex_input_rgba` encodes linked Vector outputs as RGBA (v * 0.5 + 0.5). Undo it
+               * so the conversions below and the GPU shader path see the raw vector; Vector ->
+               * RGBA is still encoded once by the `source_type == SOCK_VECTOR` branch. */
+              for (int k = 0; k < 3; k++) {
+                src[k] = (src[k] - 0.5f) * 2.0f;
+              }
+            }
             if (link->fromsock != nullptr) {
               source_type = short(link->fromsock->type);
             }

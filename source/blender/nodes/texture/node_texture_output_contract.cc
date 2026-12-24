@@ -462,7 +462,7 @@ bool tex_texture_result_get(const Tex &texture,
                       tex_material_tree_dependency_state(ntree);
 
   r_result.revision = hash_bytes(r_result.revision, &r_result.z_offset, sizeof(float));
-  r_result.revision = hash_u32(r_result.revision, uint32_t(texture.eval_backend));
+  r_result.revision = hash_u32(r_result.revision, uint32_t(tex_eval_backend_setting()));
 
   TexMaterializedOutput materialized;
   char error[256] = "";

@@ -13,30 +13,48 @@
  * - The Slope input is a scalar field materialized on the evaluated `W x H` pixel grid. The
  *   node works in normalized texture coordinates `t = (u, v) in [0, 1]^2` (the [-1, 1] texture
  *   domain mapped to [0, 1], one tile wide) so its result is resolution independent. The
- *   gradient is the central difference in normalized UV units:
- *       gx = (S(x + 1, y) - S(x - 1, y)) * 0.5 * W
- *       gy = (S(x, y + 1) - S(x, y - 1)) * 0.5 * H
- *   so the gradient unit is "slope units per tile width/height". Non-finite slope taps count
- *   as 0.
- * - The Intensity input is linkable and dimensionless: it is the fraction of one image tile
- *   of total displacement per unit of normalized slope gradient. It is clamped to
- *   +/-kMaxIntensity and non-finite values count as 0.
- * - The total displacement in UV fraction is
- *       d_uv = clamp(Intensity * (gx, gy), -kMaxDisplacementUV, +kMaxDisplacementUV)
+ *   gradient is the central difference of the slope field after a separable 5x5 binomial
+ *   low-pass, computed in normalized UV units:
+ *       Ss(x, y) = sum_{i=-2..2} sum_{j=-2..2} k_i * k_j * S(x + i, y + j),
+ *                  k = (1, 4, 6, 4, 1) / 16
+ *       gx = (Ss(x + 1, y) - Ss(x - 1, y)) * 0.5 * W
+ *       gy = (Ss(x, y + 1) - Ss(x, y - 1)) * 0.5 * H
+ *   which is evaluated directly as the separable 7-tap derivative x 5-tap smooth stencil
+ *   (`kSlopeDerivative` and `kSlopeSmooth`) over the extended slope field (clamped or wrapped
+ *   according to Tileable). The low-pass removes the staircase of quantized
+ *   (for example 8-bit) slope maps so the displacement field is continuous; it has no bias on
+ *   linear slopes and keeps the gradient unit "slope units per tile width/height". Non-finite
+ *   slope taps count as 0.
+ * - The gradient magnitude drives the displacement, not only its direction:
+ *       d_uv = clamp(Intensity * kIntensityScale * (gx, gy), -kMaxDisplacementUV, +kMaxDisplacementUV)
  *   per axis (non-finite components -> 0), which corresponds to `d_uv * (W, H)` pixels.
+ *   Flat regions of the Slope field therefore stay untouched (zero gradient -> exact
+ *   identity), while steep regions deform proportionally to their slope. The Intensity input
+ *   is linkable, dimensionless and non-negative; it is measured in milli-tile units of
+ *   displacement per unit UV slope (`effective = Intensity * kIntensityScale`, with
+ *   kIntensityScale = 0.001) and is clamped to [0, kMaxIntensity]; non-finite or negative
+ *   values count as 0.
  * - The node takes `samples` (integer property `samples`, clamped to [kMinSamples,
- *   kMaxSamples], default kDefaultSamples) iterative bilinear samples of the Color input along
- *   `d_uv`. For sample index `k = 0 .. samples-1` the sample position in pixels is
- *       p_k = (x, y) + d_uv * (W, H) * (k / max(samples - 1, 1))
- *   so the samples sweep progressively from the pixel center (k = 0, unchanged input) to the
- *   full displacement `d` (k = samples - 1). With samples == 1 the only sample is the center,
- *   making the node an exact identity. A constant Slope has zero gradient, which also makes the
- *   node an exact identity for any Samples, Intensity and combination mode.
- * - The `samples` RGBA samples are combined channel-wise using the mode stored in
+ *   kMaxSamples], default kDefaultSamples) bilinear samples of the Color input on a one-sided
+ *   window starting at the pixel and extending along `d_uv`. For sample index
+ *   `k = 0 .. samples-1` the sample position in pixels is
+ *       t_k = k / (samples - 1)                    (in [0, 1], t_0 = 0)
+ *       p_k = (x, y) + d_uv * (W, H) * t_k
+ *   Samples are weighted by a Gaussian falloff
+ *       w_k = exp(-0.5 * (t_k / kKernelSigma)^2)
+ *   so the current pixel dominates and distant samples contribute progressively less. With
+ *   samples == 1 the only sample is the center, making the node an exact identity. A constant
+ *   Slope has zero gradient, which also makes the node an exact identity for any Samples,
+ *   Intensity and combination mode.
+ * - The RGBA samples are combined channel-wise using the mode stored in
  *   #bNode::custom1 (#eTex_SlopeBlurCombine):
- *       Average: arithmetic mean `(sum_k tap_k) / samples`
- *       Maximum: per-channel maximum over k
- *       Minimum: per-channel minimum over k
+ *       Average: Gaussian-weighted mean `(sum_k w_k * tap_k) / (sum_k w_k)`
+ *       Maximum: mean over k of `max(center, tap_k)` (unweighted)
+ *       Minimum: mean over k of `min(center, tap_k)` (unweighted)
+ *   The Maximum/Minimum modes are therefore directional dilation/erosion filters averaged
+ *   along the one-sided window instead of hard extrema: they keep the dark/bright side of the
+ *   slope without producing single-sample streak artifacts. With samples == 1 all three modes
+ *   return the center pixel.
  * - Borders:
  *   - Tileable wraps both the slope gradient taps and every displaced Color sample with a
  *     period of one image width/height (Repeat).
@@ -60,17 +78,24 @@
 
 namespace blender::texture_slope_blur {
 
-/** Largest absolute Intensity accepted by CPU and GPU (dimensionless UV displacement scale). */
-constexpr float kMaxIntensity = 16.0f;
+/** Scale from the displayed Intensity socket value to UV displacement per unit UV slope.
+ * One Intensity unit equals 0.001 of one tile width/height per unit slope. */
+constexpr float kIntensityScale = 0.001f;
 
-/** Largest absolute displacement per axis, as a fraction of one image tile (UV units). */
+/** Largest Intensity accepted by CPU and GPU (in displayed milli-tile units). */
+constexpr float kMaxIntensity = 1000.0f;
+
+/** Largest displacement per axis, as a fraction of one image tile (UV units). */
 constexpr float kMaxDisplacementUV = 1.0f;
 
-/** Default Intensity socket value (UV displacement per unit normalized slope gradient). */
-constexpr float kDefaultIntensity = 0.05f;
+/** Default Intensity socket value (20 -> 0.02 tile displacement per unit UV slope). */
+constexpr float kDefaultIntensity = 20.0f;
 
 /** Soft UI range of the Intensity socket. */
-constexpr float kSoftIntensity = 1.0f;
+constexpr float kSoftIntensity = 1000.0f;
+
+/** Standard deviation of the Gaussian sample weights on the one-sided window t in [0, 1]. */
+constexpr float kKernelSigma = 0.5f;
 
 /** Sanitize a slope value: non-finite values count as 0 (flat). */
 inline float sanitize_slope(const float slope)
@@ -78,40 +103,47 @@ inline float sanitize_slope(const float slope)
   return std::isfinite(slope) ? slope : 0.0f;
 }
 
-/** Sanitize Intensity: non-finite values become 0 (identity), finite values are clamped. */
+/** Sanitize Intensity: non-finite or negative values become 0 (identity), finite values clamp
+ * to [0, kMaxIntensity]. */
 inline float clamp_intensity(const float intensity)
 {
-  if (!std::isfinite(intensity)) {
+  if (!std::isfinite(intensity) || !(intensity > 0.0f)) {
     return 0.0f;
   }
-  return std::clamp(intensity, -kMaxIntensity, kMaxIntensity);
+  return std::min(intensity, kMaxIntensity);
 }
 
-/** Central-difference slope gradient in normalized UV units for an evaluation grid of
- * `width x height` pixels. Non-finite taps count as 0. */
-inline void slope_gradient_uv(const float s_left,
-                              const float s_right,
-                              const float s_down,
-                              const float s_up,
-                              const int width,
-                              const int height,
-                              float &gx,
-                              float &gy)
-{
-  gx = (sanitize_slope(s_right) - sanitize_slope(s_left)) * 0.5f * float(width);
-  gy = (sanitize_slope(s_up) - sanitize_slope(s_down)) * 0.5f * float(height);
-}
+/** Separable 5-tap binomial low-pass applied to the Slope field before differentiation. */
+inline constexpr float kSlopeSmooth[5] = {1.0f / 16.0f,
+                                          4.0f / 16.0f,
+                                          6.0f / 16.0f,
+                                          4.0f / 16.0f,
+                                          1.0f / 16.0f};
 
-/** Displacement as a fraction of the image tile (UV units) for a normalized gradient and
- * dimensionless Intensity. Components clamp to +/-kMaxDisplacementUV and non-finite values
- * become 0. */
+/** 7-tap central-difference derivative of the 5-tap smoothed slope field. Indices map to
+ * offsets -3..+3 pixels; the odd kernel has zero bias on linear ramps. */
+inline constexpr float kSlopeDerivative[7] = {-1.0f / 32.0f,
+                                              -4.0f / 32.0f,
+                                              -5.0f / 32.0f,
+                                              0.0f,
+                                              5.0f / 32.0f,
+                                              4.0f / 32.0f,
+                                              1.0f / 32.0f};
+
+/** Displacement as a fraction of the image tile (UV units), proportional to the gradient
+ * magnitude. Components clamp to +/-kMaxDisplacementUV and non-finite values become 0. */
 inline void displacement_uv(const float gx,
                             const float gy,
                             const float intensity,
                             float &dx_uv,
                             float &dy_uv)
 {
-  const float scale = clamp_intensity(intensity);
+  const float scale = clamp_intensity(intensity) * kIntensityScale;
+  if (!std::isfinite(gx) || !std::isfinite(gy)) {
+    dx_uv = 0.0f;
+    dy_uv = 0.0f;
+    return;
+  }
   dx_uv = std::clamp(scale * gx, -kMaxDisplacementUV, kMaxDisplacementUV);
   dy_uv = std::clamp(scale * gy, -kMaxDisplacementUV, kMaxDisplacementUV);
   if (!std::isfinite(dx_uv)) {
@@ -180,7 +212,7 @@ inline int combine_from_node(const bNode *node)
   return node == nullptr ? kDefaultCombine : combine_from_custom1(int(node->custom1));
 }
 
-/** Fraction of the total displacement used by sample `index` out of `samples`. */
+/** Position on the one-sided kernel window in [0, 1] (0 = current pixel, 1 = full displacement). */
 inline float sample_fraction(const int index, const int samples)
 {
   if (samples <= 1) {
@@ -189,39 +221,54 @@ inline float sample_fraction(const int index, const int samples)
   return float(index) / float(samples - 1);
 }
 
-/** Combine a single sample into an accumulator. The caller initializes the accumulator with
- * zeros and, after the loop, divides Average by `samples`. This exact operation order
- * (k = 0 .. samples-1, initialize zero, divide Average at the end) is mirrored by the GPU GLSL
- * code generator and the numpy reference. */
+/** Gaussian weight of a sample at normalized window position `t`. */
+inline float kernel_weight(const float t)
+{
+  const float x = t / kKernelSigma;
+  return std::exp(-0.5f * x * x);
+}
+
+/** Combine a sample into an accumulator. Average scales every sample by its Gaussian `weight`;
+ * Maximum/Minimum accumulate `max(center, sample)` / `min(center, sample)` with unit weight so
+ * the final mean averages the directional extrema along the window. `index` is kept for
+ * operation-order parity with the GPU loop. Callers mirror this exact operation in GPU GLSL and
+ * the numpy reference. */
 inline void combine_accumulate(float accum[4],
+                               const float center[4],
                                const float sample[4],
                                const int index,
-                               const int combine)
+                               const int combine,
+                               const float weight,
+                               float &weight_sum)
 {
   if (combine == TEX_SB_COMBINE_MAXIMUM) {
     for (int c = 0; c < 4; c++) {
-      accum[c] = (index == 0) ? sample[c] : std::max(accum[c], sample[c]);
+      accum[c] += std::max(center[c], sample[c]);
     }
+    weight_sum += 1.0f;
   }
   else if (combine == TEX_SB_COMBINE_MINIMUM) {
     for (int c = 0; c < 4; c++) {
-      accum[c] = (index == 0) ? sample[c] : std::min(accum[c], sample[c]);
+      accum[c] += std::min(center[c], sample[c]);
     }
+    weight_sum += 1.0f;
   }
   else {
     for (int c = 0; c < 4; c++) {
-      accum[c] += sample[c];
+      accum[c] += sample[c] * weight;
     }
+    weight_sum += weight;
   }
+  (void)index;
 }
 
-/** Finalize an accumulator produced by `combine_accumulate` for `count` samples. */
-inline void combine_finalize(float accum[4], const int count, const int combine)
+/** Finalize an accumulator produced by `combine_accumulate`; all modes produce an unnormalized
+ * mean and divide by `weight_sum`. */
+inline void combine_finalize(float accum[4], const float weight_sum, const int /*combine*/)
 {
-  if (combine == TEX_SB_COMBINE_AVERAGE) {
-    const float n = float(count);
+  if (weight_sum > 0.0f) {
     for (int c = 0; c < 4; c++) {
-      accum[c] /= n;
+      accum[c] /= weight_sum;
     }
   }
 }

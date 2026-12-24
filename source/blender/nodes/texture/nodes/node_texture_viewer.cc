@@ -583,7 +583,7 @@ bool ntreeTexPreviewEval(Tex *tex,
                                        target->name,
                                        width,
                                        height,
-                                       int(tex->eval_backend),
+                                       int(tex_eval_backend_setting()),
                                        request_id);
     }
     tex_profiler_set_thread_session(prof_session);

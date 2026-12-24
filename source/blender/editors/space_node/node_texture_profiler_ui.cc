@@ -68,6 +68,15 @@ static const char *profiler_backend_label(int backend)
   }
 }
 
+static const char *profiler_node_backend_label(const TexProfilerNodeRow &node)
+{
+  /* Consumer job rows track session jobs, not shader evaluation; they have no backend. */
+  if (STRPREFIX(node.key, "job:")) {
+    return "Job";
+  }
+  return profiler_backend_label(node.backend);
+}
+
 static const char *profiler_status_label(int status)
 {
   switch (status) {
@@ -206,7 +215,7 @@ static void texture_profiler_panel_draw(const bContext *C, Panel *panel)
           node.shared_cost ? " (shared)" : "",
           node.self_ms,
           static_cast<long long>(node.evaluations),
-          profiler_backend_label(node.backend));
+          profiler_node_backend_label(node));
       if (node.cache_hits > 0 || node.cache_misses > 0) {
         line += fmt::format(" · cache {} / {}",
                             static_cast<long long>(node.cache_hits),

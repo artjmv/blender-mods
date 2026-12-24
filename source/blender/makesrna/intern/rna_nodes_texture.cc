@@ -784,7 +784,7 @@ static void def_tex_slope_blur(BlenderRNA * /*brna*/, rna::StructBuilder srna)
        "AVERAGE",
        0,
        "Average",
-       "Arithmetic mean of the iterative samples (identity when Samples is 1)"},
+       "Gaussian-weighted mean of the one-sided samples (identity when Samples is 1)"},
       {TEX_SB_COMBINE_MAXIMUM,
        "MAXIMUM",
        0,
@@ -808,7 +808,9 @@ static void def_tex_slope_blur(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p54.funcs("rna_TextureNodeSlopeBlur_samples_get", "rna_TextureNodeSlopeBlur_samples_set", nullptr);
   p54.range(1, 64);
   p54.default_value(8);
-  p54.label("Samples").description("Number of iterative samples taken along the slope gradient direction");
+  p54.label("Samples").description(
+      "Number of one-sided samples taken along the slope gradient, weighted by a Gaussian "
+      "falloff");
   p54.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
   auto p55 = srna.add_bool("tileable", PROP_NONE);;

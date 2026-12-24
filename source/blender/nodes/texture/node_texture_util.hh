@@ -57,6 +57,9 @@ struct TexBevelField {
 struct TexEvalGridBuffer {
   int width = 0;
   int height = 0;
+  /* Number of interleaved float channels per grid cell. Scalar grids use 1; RGBA grids use 4
+   * with channel c of cell (px, py) stored at (py * width + px) * channels + c. */
+  int channels = 1;
   std::vector<float> values;
 };
 
@@ -82,6 +85,10 @@ struct TexEvalCache {
 enum TexEvalGridKind : int {
   TEX_EVAL_GRID_COLOR = 0,
   TEX_EVAL_GRID_EDGE = 1,
+  /* Scalar field (e.g. the Slope input of Slope Blur). */
+  TEX_EVAL_GRID_VALUE = 2,
+  /* Interleaved RGBA grid (4 channels per cell). */
+  TEX_EVAL_GRID_RGBA = 3,
 };
 
 /** Build the cache key of one grid evaluation of \a owner (a node pointer). */
@@ -98,8 +105,9 @@ uint64_t tex_eval_grid_key(const void *owner,
 
 /** Return (materializing once per pass) the float grid identified by \a owner, \a kind,
  * dimensions, resolution, frame and z offset. \a fill populates \a values with
- * width * height samples and returns false when cancelled; a cancelled fill is not cached.
- * Returns null when \a cache is null or the fill was cancelled. */
+ * width * height * channels interleaved samples and returns false when cancelled; a cancelled
+ * fill is not cached. Returns null when \a cache is null, a dimension is non-positive or the
+ * fill was cancelled. */
 using TexEvalGridFill = std::function<bool(std::vector<float> &values)>;
 std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get(TexEvalCache *cache,
                                                            const void *owner,
@@ -110,7 +118,8 @@ std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get(TexEvalCache *cache,
                                                            int resolution_y,
                                                            int cfra,
                                                            float z_offset,
-                                                           const TexEvalGridFill &fill);
+                                                           const TexEvalGridFill &fill,
+                                                           int channels = 1);
 
 struct TexCallData {
   TexResult *target;

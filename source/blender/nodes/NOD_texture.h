@@ -19,6 +19,7 @@
 
 #include "DNA_texture_types.h"
 #include "DNA_space_enums.h"
+#include "DNA_userdef_types.h"
 
 struct Main;
 struct Image;
@@ -127,12 +128,12 @@ enum TexEvalBackendSetting : uint8_t {
   TEX_EVAL_BACKEND_GPU = 2,
 };
 
-/** Backend requested by a texture data-block (#Tex::eval_backend), without collapsing GPU to
+/** Backend requested by the global texture evaluation preference, without collapsing GPU to
  * AUTO: the explicit request is preserved so it can be part of the cache identity and reported
  * back through the evaluation diagnostics. */
-inline TexEvalBackendSetting tex_eval_backend_setting(const Tex &texture)
+inline TexEvalBackendSetting tex_eval_backend_setting()
 {
-  switch (texture.eval_backend) {
+  switch (U.texture_eval_backend) {
     case TEX_EVAL_BACKEND_CPU:
       return TEX_EVAL_BACKEND_CPU;
     case TEX_EVAL_BACKEND_GPU:
@@ -508,6 +509,9 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
 bool tex_gpu_graph_supported(bNodeTree *ntree,
                              Span<TexEvalTarget> targets,
                              int *r_fallback_reason = nullptr);
+
+/** Per-node GPU support in texture trees (compute/preview backend, non-material mode). */
+bool tex_gpu_node_supported(const bNode *node);
 
 /** Store evaluation diagnostics in the texture runtime (for RNA/UI). */
 void tex_gpu_store_stats(Tex *tex, const TexEvalStats &stats, uint8_t backend_used);

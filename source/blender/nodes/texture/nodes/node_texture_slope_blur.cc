@@ -5,25 +5,25 @@
 /** \file
  * \ingroup texnodes
  *
- * Slope Blur image deformation for the Texture Node Editor (task WRP04), inspired by the
- * Substance Designer Slope Blur node: the Slope input drives a central-difference gradient and
- * the Color input is sampled iteratively along that gradient direction, combining the samples
- * channel-wise.
+ * Slope Blur image deformation for the Texture Node Editor (task WRP04): the Slope input drives
+ * a smoothed central-difference gradient in normalized UV units and the Color input is sampled
+ * over a one-sided Gaussian-weighted window starting at the current pixel and extending along
+ * the gradient, combining the samples channel-wise.
  *
  * Sockets:
  * - Color (Color): image to blur.
- * - Slope (Float): slope field; its gradient drives the direction and extent of every sample.
+ * - Slope (Float): slope field; its gradient magnitude and direction drive the sample window.
  *   Flat (default 0) is the identity.
- * - Intensity (Float, dimensionless): signed total displacement as a fraction of one image tile
- *   per unit of normalized slope gradient. Negative values invert the direction. Clamped to
- *   +/-kMaxIntensity, non-finite values act as 0.
+ * - Intensity (Float, dimensionless, non-negative): displacement per unit UV slope, displayed
+ *   in milli-tile units (`effective displacement fraction = Intensity * 0.001`). Clamped to
+ *   [0, 1000], non-finite/negative values act as 0. Default 20 (0.02 of a tile per unit slope).
  *
  * Properties:
- * - samples: number of iterative samples along the gradient direction, clamped to [1, 64],
- *   default 8. The samples sweep from the pixel center to the full Intensity-scaled
- *   displacement, so samples == 1 is the identity.
- * - combine: channel-wise combination of the iterative samples: Average (default), Maximum or
- *   Minimum.
+ * - samples: number of one-sided samples over the window, clamped to [1, 64], default 8. The
+ *   samples are weighted by a Gaussian falloff; samples == 1 is the identity.
+ * - combine: channel-wise combination of the iterative samples: Average (Gaussian-weighted
+ *   mean, default), Maximum (mean of max(center, sample)) or Minimum (mean of
+ *   min(center, sample)).
  * - tileable: wraps the slope taps and every displaced Color sample across the tile boundaries
  *   (period of one image width/height) instead of clamping to the border.
  *
@@ -31,9 +31,11 @@
  * `node_texture_slope_blur_math.hh`.
  *
  * Backends:
- * - CPU (`evaluate` below): classic per-coordinate evaluator. When the consumer fills
- *   #TexParams::resolution_x / resolution_y (Image Output and Viewer) it uses the real pixel
- *   grid, otherwise the shared 1024x1024 reference grid of COM01-COM04.
+ * - CPU (`evaluate` below): materializes the Slope and Color inputs once per evaluation pass as
+ *   float grids (through #TexEvalCache), so the upstream graph runs once per grid cell instead
+ *   of once per iterative sample, then samples the cached Color grid bilinearly. When the
+ *   consumer fills #TexParams::resolution_x / resolution_y (Image Output and Viewer) it uses the
+ *   real pixel grid, otherwise the shared 1024x1024 reference grid of COM01-COM04.
  * - GPU compute: classified `OpClass::Global`; the Color input is materialized whole and sampled
  *   through the GPU04 sampling library with bilinear filtering once per iterative sample, while
  *   Slope neighbor taps and Intensity are read at pixel centers (nearest pass tap or pointwise
@@ -73,7 +75,7 @@ static bke::bNodeSocketTemplate inputs[] = {
      0.0f,
      0.0f,
      0.0f,
-     -kSoftIntensity,
+     0.0f,
      kSoftIntensity,
      PROP_NONE},
     {-1, ""},
@@ -84,19 +86,134 @@ static bke::bNodeSocketTemplate outputs[] = {
     {-1, ""},
 };
 
-/** Bilinear sample of the Color input at `(center + (dx, dy))`, copying the Warp border
- * semantics: taps wrap when Tileable, clamp to the border pixel otherwise. */
-static void sample_color(float out[4],
-                         bNodeStack **in,
-                         const TexParams *p,
-                         const short thread,
-                         const int width,
-                         const int height,
-                         const int center_x,
-                         const int center_y,
-                         const float dx,
-                         const float dy,
+/** Materialize the whole evaluation grid once per pass, or privately when no shared cache is
+ * present. Returns null only when the pass was cancelled. */
+static std::shared_ptr<const TexEvalGridBuffer> grid_get_or_local(
+    const TexParams *p,
+    bNode *node,
+    const TexEvalGridKind kind,
+    const int width,
+    const int height,
+    const int channels,
+    const TexEvalGridFill &fill)
+{
+  if (auto cached = tex_eval_grid_get(p->eval_cache,
+                                     node,
+                                     kind,
+                                     width,
+                                     height,
+                                     p->resolution_x,
+                                     p->resolution_y,
+                                     p->cfra,
+                                     p->co[2],
+                                     fill,
+                                     channels))
+  {
+    return cached;
+  }
+  if (tex_eval_is_cancelled()) {
+    return nullptr;
+  }
+  auto buffer = std::make_shared<TexEvalGridBuffer>();
+  buffer->width = width;
+  buffer->height = height;
+  buffer->channels = channels;
+  buffer->values.assign(size_t(width) * size_t(height) * size_t(channels), 0.0f);
+  if (!fill(buffer->values)) {
+    return nullptr;
+  }
+  return buffer;
+}
+
+/** Materialize the Slope input as a scalar grid (one `tex_input_value` per grid cell). */
+static std::shared_ptr<const TexEvalGridBuffer> materialize_slope(const TexParams *p,
+                                                                  bNode *node,
+                                                                  bNodeStack **in,
+                                                                  const short thread,
+                                                                  const int width,
+                                                                  const int height)
+{
+  const TexEvalGridFill fill = [&](std::vector<float> &values) -> bool {
+    for (int py = 0; py < height; py++) {
+      if (tex_eval_is_cancelled()) {
+        return false;
+      }
+      for (int px = 0; px < width; px++) {
+        float co[3];
+        co[0] = texture_blur::grid_coordinate(px, width);
+        co[1] = texture_blur::grid_coordinate(py, height);
+        co[2] = p->co[2];
+        TexParams np = *p;
+        np.co = co;
+        np.previewco = co;
+        values[size_t(py) * size_t(width) + size_t(px)] = tex_input_value(in[1], &np, thread);
+      }
+    }
+    return true;
+  };
+  return grid_get_or_local(
+      p, node, TEX_EVAL_GRID_VALUE, width, height, 1, fill);
+}
+
+/** Materialize the Color input as an interleaved RGBA grid (one `tex_input_rgba` per grid cell). */
+static std::shared_ptr<const TexEvalGridBuffer> materialize_color(const TexParams *p,
+                                                                  bNode *node,
+                                                                  bNodeStack **in,
+                                                                  const short thread,
+                                                                  const int width,
+                                                                  const int height)
+{
+  const TexEvalGridFill fill = [&](std::vector<float> &values) -> bool {
+    for (int py = 0; py < height; py++) {
+      if (tex_eval_is_cancelled()) {
+        return false;
+      }
+      for (int px = 0; px < width; px++) {
+        float co[3];
+        co[0] = texture_blur::grid_coordinate(px, width);
+        co[1] = texture_blur::grid_coordinate(py, height);
+        co[2] = p->co[2];
+        TexParams np = *p;
+        np.co = co;
+        np.previewco = co;
+        float rgba[4];
+        tex_input_rgba(rgba, in[0], &np, thread);
+        const size_t base = (size_t(py) * size_t(width) + size_t(px)) * 4;
+        for (int c = 0; c < 4; c++) {
+          values[base + c] = rgba[c];
+        }
+      }
+    }
+    return true;
+  };
+  return grid_get_or_local(
+      p, node, TEX_EVAL_GRID_RGBA, width, height, 4, fill);
+}
+
+/** Read one materialized scalar grid value with Tileable wrapping or border clamping. */
+static float grid_scalar(const TexEvalGridBuffer &grid,
+                         const int index_x,
+                         const int index_y,
                          const bool tileable)
+{
+  const int x = texture_blur::grid_resolve(index_x, grid.width, tileable);
+  const int y = texture_blur::grid_resolve(index_y, grid.height, tileable);
+  return grid.values[size_t(y) * size_t(grid.width) + size_t(x)];
+}
+
+/** Bilinear sample of the materialized Color grid at `(center + (dx, dy))` pixel units.
+ * Mirrors the Warp border semantics: taps wrap when Tileable, clamp to the border pixel
+ * otherwise. Reading from the materialized grid avoids re-evaluating the upstream graph for
+ * every iterative sample. */
+static void sample_color_grid(float out[4],
+                              const TexEvalGridBuffer &grid,
+                              const int width,
+                              const int height,
+                              const int center_x,
+                              const int center_y,
+                              const float dx,
+                              const float dy,
+                              const bool tileable)
 {
   const float sample_x = float(center_x) + dx;
   const float sample_y = float(center_y) + dy;
@@ -120,17 +237,9 @@ static void sample_color(float out[4],
         continue;
       }
       const int tx = texture_blur::grid_resolve(x0 + i, width, tileable);
-      float co[3];
-      co[0] = texture_blur::grid_coordinate(tx, width);
-      co[1] = texture_blur::grid_coordinate(ty, height);
-      co[2] = p->co[2];
-      TexParams np = *p;
-      np.co = co;
-      np.previewco = co;
-      float tap[4];
-      tex_input_rgba(tap, in[0], &np, thread);
+      const size_t base = (size_t(ty) * size_t(width) + size_t(tx)) * 4;
       for (int c = 0; c < 4; c++) {
-        out[c] += tap[c] * weight;
+        out[c] += grid.values[base + c] * weight;
       }
     }
   }
@@ -149,58 +258,87 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int center_x = texture_blur::grid_index(p->co[0], width);
   const int center_y = texture_blur::grid_index(p->co[1], height);
 
-  auto sample_slope = [&](const int dx, const int dy) -> float {
-    float co[3];
-    co[0] = texture_blur::grid_coordinate(
-        texture_blur::grid_resolve(center_x + dx, width, tileable), width);
-    co[1] = texture_blur::grid_coordinate(
-        texture_blur::grid_resolve(center_y + dy, height, tileable), height);
-    co[2] = p->co[2];
-    TexParams np = *p;
-    np.co = co;
-    np.previewco = co;
-    return tex_input_value(in[1], &np, thread);
-  };
+  if (tex_eval_is_cancelled()) {
+    for (int c = 0; c < 4; c++) {
+      out[c] = 0.0f;
+    }
+    return;
+  }
 
-  float gx, gy;
-  slope_gradient_uv(sample_slope(-1, 0),
-                    sample_slope(1, 0),
-                    sample_slope(0, -1),
-                    sample_slope(0, 1),
-                    width,
-                    height,
-                    gx,
-                    gy);
+  const std::shared_ptr<const TexEvalGridBuffer> slope_grid = materialize_slope(
+      p, node, in, thread, width, height);
+  if (!slope_grid) {
+    for (int c = 0; c < 4; c++) {
+      out[c] = 0.0f;
+    }
+    return;
+  }
+  /* Smoothed 7x5 / 5x7 derivative stencil in normalized UV units. */
+  float gx = 0.0f, gy = 0.0f;
+  for (int j = -3; j <= 3; j++) {
+    for (int i = -3; i <= 3; i++) {
+      const float smooth_x = (std::abs(i) <= 2) ? kSlopeSmooth[i + 2] : 0.0f;
+      const float smooth_y = (std::abs(j) <= 2) ? kSlopeSmooth[j + 2] : 0.0f;
+      const float deriv_x = kSlopeDerivative[i + 3];
+      const float deriv_y = kSlopeDerivative[j + 3];
+      if ((smooth_y == 0.0f || deriv_x == 0.0f) && (smooth_x == 0.0f || deriv_y == 0.0f)) {
+        continue;
+      }
+      const float value = grid_scalar(*slope_grid, center_x + i, center_y + j, tileable);
+      gx += deriv_x * smooth_y * value;
+      gy += smooth_x * deriv_y * value;
+    }
+  }
+  /* kSlopeDerivative already carries the 0.5 factor of the central difference. */
+  gx *= float(width);
+  gy *= float(height);
   const float intensity = tex_input_value(in[2], p, thread);
   float dx_uv, dy_uv;
   displacement_uv(gx, gy, intensity, dx_uv, dy_uv);
   const float dx = dx_uv * float(width);
   const float dy = dy_uv * float(height);
 
+  const std::shared_ptr<const TexEvalGridBuffer> color_grid = materialize_color(
+      p, node, in, thread, width, height);
+  if (!color_grid) {
+    for (int c = 0; c < 4; c++) {
+      out[c] = 0.0f;
+    }
+    return;
+  }
+
+  const size_t center_base = (size_t(center_y) * size_t(width) + size_t(center_x)) * 4;
+  float center[4];
+  for (int c = 0; c < 4; c++) {
+    center[c] = color_grid->values[center_base + c];
+  }
+
   if (dx == 0.0f && dy == 0.0f) {
-    /* Exact identity for a flat Slope or zero/negligible Intensity, for any Samples/Combine. */
-    tex_input_rgba(out, in[0], p, thread);
+    /* Exact identity for a flat Slope or zero Intensity, for any Samples/Combine. */
+    for (int c = 0; c < 4; c++) {
+      out[c] = center[c];
+    }
     return;
   }
 
   float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float weight_sum = 0.0f;
   for (int k = 0; k < samples; k++) {
     const float fraction = sample_fraction(k, samples);
     float sample[4];
-    sample_color(sample,
-                 in,
-                 p,
-                 thread,
-                 width,
-                 height,
-                 center_x,
-                 center_y,
-                 dx * fraction,
-                 dy * fraction,
-                 tileable);
-    combine_accumulate(accum, sample, k, combine);
+    sample_color_grid(sample,
+                      *color_grid,
+                      width,
+                      height,
+                      center_x,
+                      center_y,
+                      dx * fraction,
+                      dy * fraction,
+                      tileable);
+    combine_accumulate(
+        accum, center, sample, k, combine, kernel_weight(fraction), weight_sum);
   }
-  combine_finalize(accum, samples, combine);
+  combine_finalize(accum, weight_sum, combine);
   for (int c = 0; c < 4; c++) {
     out[c] = accum[c];
   }
@@ -239,8 +377,8 @@ void register_node_type_tex_slope_blur()
   tex_node_type_base(&ntype, "TextureNodeSlopeBlur"_ustr, TEX_NODE_SLOPE_BLUR);
   ntype.ui_name = "Slope Blur";
   ntype.ui_description =
-      "Blur an image by sampling iteratively along the gradient of a slope field and combining "
-      "the samples";
+      "Blur an image over a one-sided Gaussian-weighted window along the gradient of a slope "
+      "field, combining the samples";
   ntype.nclass = NODE_CLASS_OP_FILTER;
   ntype.default_width = 200;
   ntype.draw_buttons = draw_buttons;

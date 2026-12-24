@@ -1817,18 +1817,6 @@ static void rna_def_texture(BlenderRNA *brna)
       .update(NC_TEXTURE | NA_EDITED, "rna_Texture_update");
 
   /* Texture evaluation (procedural GPU evaluator) */
-  static const EnumPropertyItem rna_enum_texture_eval_backend_items[] = {
-      {0, "AUTO", 0, "Auto", "Use the GPU evaluator when supported, else fall back to CPU"},
-      {1, "CPU", 0, "CPU", "Force the CPU procedural evaluator"},
-      {2, "GPU", 0, "GPU", "Force the GPU procedural evaluator"},
-  };
-  srna.add_enum("eval_backend")
-      .sdna("eval_backend")
-      .items(rna_enum_texture_eval_backend_items)
-      .label("Evaluation Backend")
-      .description("Backend used to evaluate the procedural texture")
-      .update("rna_Texture_update");
-
   static const EnumPropertyItem rna_enum_texture_eval_precision_items[] = {
       {0, "FLOAT32", 0, "Float32", "Full single precision evaluation"},
   };

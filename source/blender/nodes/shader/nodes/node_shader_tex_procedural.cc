@@ -56,7 +56,7 @@ static void declare_node(NodeDeclarationBuilder &b)
   const bNode *node = b.node_or_null();
   const Tex *texture = node_texture(node);
   if (texture != nullptr && texture->use_nodes && texture->nodetree != nullptr &&
-      texture->eval_backend != TEX_EVAL_BACKEND_CPU)
+      tex_eval_backend_setting() != TEX_EVAL_BACKEND_CPU)
   {
     /* Node declarations are built on the main thread. Initialize the GPU evaluation context
      * here so Geometry Nodes worker threads can materialize GPU-backed textures. */

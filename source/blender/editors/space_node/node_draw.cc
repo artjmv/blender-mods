@@ -2269,6 +2269,29 @@ static ui::Button *add_error_message_button(ui::Block &block,
   return but;
 }
 
+/** Draw the permanent texture GPU support dot to the left of the header icons. */
+static void node_draw_texture_gpu_indicator(const bNodeTree &ntree,
+                                            const bNode &node,
+                                            const float center_y,
+                                            float &iconofs)
+{
+  if (ntree.type != NTREE_TEXTURE) {
+    return;
+  }
+  const float slot = NODE_HEADER_ICON_SIZE * 0.72f;
+  iconofs -= slot;
+  const float size = 0.36f * U.widget_unit;
+  rctf dot_rect = {iconofs + (slot - size) * 0.5f,
+                   iconofs + (slot + size) * 0.5f,
+                   center_y - size * 0.5f,
+                   center_y + size * 0.5f};
+  draw_roundbox_corner_set(ui::CNR_ALL);
+  const float gpu_color[4] = {0.20f, 0.84f, 0.34f, 1.0f};
+  const float no_gpu_color[4] = {0.46f, 0.46f, 0.46f, 1.0f};
+  ui::draw_roundbox_4fv(
+      &dot_rect, true, size * 0.5f, tex_gpu_node_supported(&node) ? gpu_color : no_gpu_color);
+}
+
 static void node_add_error_message_button(const TreeDrawContext &tree_draw_ctx,
                                           const bNodeTree &ntree,
                                           const bNode &node,
@@ -3288,6 +3311,7 @@ static void node_draw_basis(const bContext &C,
   }
 
   node_add_error_message_button(tree_draw_ctx, ntree, node, block, rct, iconofs);
+  node_draw_texture_gpu_indicator(ntree, node, rct.ymax - NODE_DY * 0.5f, iconofs);
 
   /* Title. */
   if (node.is_selected()) {
@@ -3506,6 +3530,7 @@ static void node_draw_collapsed(const bContext &C,
 
   float iconofs = rct.xmax - 0.35f * U.widget_unit;
   node_add_error_message_button(tree_draw_ctx, ntree, node, block, header_rect, iconofs);
+  node_draw_texture_gpu_indicator(ntree, node, centy, iconofs);
 
   /* Collapse/expand icon. */
   {

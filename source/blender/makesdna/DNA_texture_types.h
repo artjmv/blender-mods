@@ -650,10 +650,9 @@ struct Tex {
   char use_nodes = 0;
   /** #TEX_TILE_ON and axis-off bits; zero disables periodic generation (default). */
   char tile_flags = 0;
-  /** Texture evaluation backend: 0 Auto, 1 CPU, 2 GPU. */
-  char eval_backend = 0;
   /** Texture evaluation precision: 0 Float32. */
   char eval_precision = 0;
+  char _pad_eval = 0;
   /** Persistent identifier of the selected classic Output node. Zero follows the default. */
   int texture_output_id = 0;
 

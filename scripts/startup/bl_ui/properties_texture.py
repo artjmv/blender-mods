@@ -115,7 +115,6 @@ class TEXTURE_PT_evaluation(TextureButtonsPanel, Panel):
         tex = context.texture
 
         col = layout.column(align=True)
-        col.prop(tex, "eval_backend", text="Backend")
         col.prop(tex, "eval_precision", text="Precision")
 
         if context.preferences.view.show_developer_ui:

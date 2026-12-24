@@ -149,7 +149,7 @@ inline float hash_value(const int ix, const int iy, const int cells)
   return float(hash_cell(ix, iy, cells) & 0xFFFFFFu) * (1.0f / 16777216.0f);
 }
 
-inline float fade(const float t)
+inline float bl_dirt_fade(const float t)
 {
   return t * t * (3.0f - 2.0f * t);
 }
@@ -177,8 +177,8 @@ inline float noise_value(const int width,
   const int iy0 = positive_mod(int(fv), cells);
   const int ix1 = (ix0 + 1) % cells;
   const int iy1 = (iy0 + 1) % cells;
-  const float tx = fade(u - fu);
-  const float ty = fade(v - fv);
+  const float tx = bl_dirt_fade(u - fu);
+  const float ty = bl_dirt_fade(v - fv);
   const float n00 = hash_value(ix0, iy0, cells);
   const float n10 = hash_value(ix1, iy0, cells);
   const float n01 = hash_value(ix0, iy1, cells);

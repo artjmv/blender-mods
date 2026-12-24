@@ -560,7 +560,7 @@ bool tex_material_materialize_output(const Tex &texture,
   /* The requested backend setting is part of the cache identity: AUTO, CPU and GPU never share a
    * materialized payload, so a GPU request is never served from a CPU (or AUTO) result and the
    * effective backend reported to telemetry always matches what was asked for. */
-  const int backend_setting = int(tex_eval_backend_setting(texture));
+  const int backend_setting = int(tex_eval_backend_setting());
 
   MaterializeCache &cache = preview_cache ? *preview_cache : materialize_cache();
   std::lock_guard<std::recursive_mutex> lock(cache.mutex);
@@ -933,6 +933,22 @@ bool tex_material_materialize_output(const Tex &texture,
     eval_stats.backend_requested = uint8_t(backend_setting);
     eval_stats.backend_used = backend_used;
     eval_stats.fallback_reason = evaluated ? TEX_EVAL_FALLBACK_NONE : fallback_reason;
+    if (prof_session != nullptr) {
+      /* Report the resolved backend on the published output row as well as on the shader
+       * nodes: consumers inspect this row for the target, so it must not stay Unknown.
+       * Explicit CPU selection is a completed CPU evaluation, not a fallback. */
+      const int prof_backend = backend_used == TEX_EVAL_USED_GPU ? TEX_PROF_BACKEND_GPU :
+                               fallback_reason == TEX_EVAL_FALLBACK_CPU_FORCED ?
+                                   TEX_PROF_BACKEND_CPU :
+                                   TEX_PROF_BACKEND_CPU_FALLBACK;
+      tex_profiler_node_set_backend(prof_session,
+                                    prof_key,
+                                    prof_backend,
+                                    fallback_reason == TEX_EVAL_FALLBACK_CPU_FORCED ? 0 :
+                                                                                      fallback_reason,
+                                    nullptr);
+      tex_profiler_node_set_resolution(prof_session, prof_key, width, height);
+    }
 
     /* Publish the contract storage representation without changing the evaluated value contract:
      * straight alpha, alpha disabled outputs forced opaque, and sRGB gamma only for byte sRGB
@@ -1318,7 +1334,7 @@ void tex_output_job_publish(void *data)
   src->texture = r.texture;
   uint64_t current;
   if (!materialize_entry_state_current(*src, current) || current != r.state ||
-      src->backend_setting != int(tex_eval_backend_setting(*r.texture))) {
+      src->backend_setting != int(tex_eval_backend_setting())) {
     cache.requests.erase(cache.requests.begin());
     DEG_id_tag_update(const_cast<ID *>(&r.texture->id), 0);
     return;
