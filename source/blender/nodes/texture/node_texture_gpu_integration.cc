@@ -542,8 +542,11 @@ void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param
               h.value(static_cast<const NodeTexBrick *>(node.storage)->squash);
               break;
             case TEX_NODE_MODERN_CHECKER:
+              hash_base(node.storage);
+              break;
             case TEX_NODE_MODERN_MAGIC:
               hash_base(node.storage);
+              h.value(static_cast<const NodeTexMagic *>(node.storage)->depth);
               break;
             default:
               break;

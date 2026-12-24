@@ -1961,6 +1961,14 @@ class ProgramBuilder {
       switch (node->type_legacy) {
         case TEX_NODE_MODERN_NOISE:
         case TEX_NODE_MODERN_VORONOI:
+        case TEX_NODE_MODERN_GABOR:
+          return true;
+        case TEX_NODE_MODERN_WHITE_NOISE:
+        case TEX_NODE_MODERN_WAVE:
+        case TEX_NODE_MODERN_GRADIENT:
+        case TEX_NODE_MODERN_MAGIC:
+        case TEX_NODE_MODERN_CHECKER:
+        case TEX_NODE_MODERN_BRICK:
           return true;
         default:
           return material_mode_;
@@ -6068,6 +6076,7 @@ float bl_ts_de_falloff(int type, float t)
           const NodeTexGabor *tex = static_cast<const NodeTexGabor *>(node->storage);
           std::string orient2d = input_var("Orientation", SOCK_FLOAT, "0.785398163");
           std::string orient3d = input_var("Orientation", SOCK_VECTOR, "vec3(1.41421356, 1.41421356, 0.0)");
+          gpu_material_library_use_function(used_material_libs_, "node_tex_gabor");
           const std::string call = "node_tex_gabor(co, " +
               input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
               input_var("Frequency", SOCK_FLOAT, "2.0") + ", " +
@@ -6084,6 +6093,7 @@ float bl_ts_de_falloff(int type, float t)
         }
         case TEX_NODE_MODERN_WHITE_NOISE: {
           const int dims = std::clamp(int(node->custom1), 1, 4);
+          gpu_material_library_use_function(used_material_libs_, ("node_white_noise_" + std::to_string(dims) + "d").c_str());
           const std::string call = "node_white_noise_" + std::to_string(dims) + "d(co, " +
               input_var("W", SOCK_FLOAT, "0.0") + ", " +
               glsl_float(float(dims == 1 ? 0 : tile_axes_all)) + ", wn_val, wn_col);\n";
@@ -6093,6 +6103,7 @@ float bl_ts_de_falloff(int type, float t)
           break;
         }
         case TEX_NODE_MODERN_WAVE: {
+          gpu_material_library_use_function(used_material_libs_, "node_tex_wave");
           const NodeTexWave *tex = static_cast<const NodeTexWave *>(node->storage);
           const std::string call = "node_tex_wave(co, " +
               input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
@@ -6112,6 +6123,7 @@ float bl_ts_de_falloff(int type, float t)
           break;
         }
         case TEX_NODE_MODERN_GRADIENT: {
+          gpu_material_library_use_function(used_material_libs_, "node_tex_gradient");
           const NodeTexGradient *tex = static_cast<const NodeTexGradient *>(node->storage);
           const std::string call = "node_tex_gradient(co, " +
               glsl_float(float(tex->gradient_type)) + ", " +
@@ -6122,6 +6134,7 @@ float bl_ts_de_falloff(int type, float t)
           break;
         }
         case TEX_NODE_MODERN_MAGIC: {
+          gpu_material_library_use_function(used_material_libs_, "node_tex_magic");
           const NodeTexMagic *tex = static_cast<const NodeTexMagic *>(node->storage);
           const std::string call = "node_tex_magic(co, " +
               input_var("Scale", SOCK_FLOAT, "5.0") + ", " +
@@ -6134,6 +6147,7 @@ float bl_ts_de_falloff(int type, float t)
           break;
         }
         case TEX_NODE_MODERN_BRICK: {
+          gpu_material_library_use_function(used_material_libs_, "node_tex_brick");
           const NodeTexBrick *tex = static_cast<const NodeTexBrick *>(node->storage);
           const std::string call = "node_tex_brick(co, " +
               input_var("Color1", SOCK_RGBA, "vec4(0.8)") + ", " +
@@ -6177,6 +6191,7 @@ float bl_ts_de_falloff(int type, float t)
           break;
         }
         case TEX_NODE_MODERN_CHECKER: {
+          gpu_material_library_use_function(used_material_libs_, "node_tex_checker");
           const std::string call = "node_tex_checker(co, " +
               input_var("Color1", SOCK_RGBA, "vec4(0.8)") + ", " +
               input_var("Color2", SOCK_RGBA, "vec4(0.2)") + ", " +

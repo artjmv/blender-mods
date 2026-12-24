@@ -68,11 +68,16 @@ float2 calc_brick_texture(float3 co,
   float offset = 0.0f;
   bool squashed_row = false;
   if (offset_frequency != 0 && squash_frequency != 0) {
-    squashed_row = (rownum_key % squash_frequency) == 0;
+    squashed_row = bl_tile_wrap_index(rownum_key, squash_frequency) == 0;
     if (squashed_row) {
       row_width = (periodic && tx) ? bw_squash : bw_base * squash_amount;
     }
-    offset = (rownum_key % offset_frequency != 0) ? 0.0f : (row_width * offset_amount);
+    if (bl_tile_wrap_index(rownum_key, offset_frequency) != 0) {
+      offset = 0.0f;
+    }
+    else {
+      offset = row_width * offset_amount;
+    }
   }
   if (!(row_width > 1.0e-20f)) {
     row_width = 1.0e-20f;

@@ -84,8 +84,7 @@ float tile_perlin(float4 local, int dims, int axes, float frequency, float scale
     int k = int(base);
     if (repeat_axis) {
       k = k + seed_int;
-      k = k % cells;
-      k = k < 0 ? k + cells : k;
+      k = bl_tile_wrap_index(k, cells);
       upper[a] = k + 1 == cells ? 0 : k + 1;
     }
     else {
