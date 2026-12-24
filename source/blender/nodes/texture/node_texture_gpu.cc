@@ -1969,6 +1969,7 @@ class ProgramBuilder {
         case TEX_NODE_MODERN_MAGIC:
         case TEX_NODE_MODERN_CHECKER:
         case TEX_NODE_MODERN_BRICK:
+        case TEX_NODE_MODERN_VECTORMATH:
           return true;
         default:
           return material_mode_;
@@ -6180,6 +6181,7 @@ float bl_ts_de_falloff(int type, float t)
               "vector_math_refract", "vector_math_faceforward", "vector_math_multiply_add",
               "vector_math_power", "vector_math_sign", "vector_math_round"};
           const int op = std::clamp(int(node->custom1), 0, 29);
+          gpu_material_library_use_function(used_material_libs_, op_names[op]);
           const std::string call = std::string(op_names[op]) + "(" +
               input_var("Vector", SOCK_VECTOR, "vec3(0.0)") + ", " +
               input_var("Vector_001", SOCK_VECTOR, "vec3(0.0)") + ", " +

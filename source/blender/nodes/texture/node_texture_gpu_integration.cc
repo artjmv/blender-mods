@@ -548,6 +548,10 @@ void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param
               hash_base(node.storage);
               h.value(static_cast<const NodeTexMagic *>(node.storage)->depth);
               break;
+            case TEX_NODE_MODERN_VECTORMATH:
+              /* Sin storage: la operacion seleccionada vive en node.custom1. */
+              h.value(int(node.custom1));
+              break;
             default:
               break;
           }
