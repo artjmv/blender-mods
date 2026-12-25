@@ -3297,6 +3297,32 @@ class TexTreeLower {
         }
         break;
       }
+      case TEX_NODE_NORMAL_TO_HEIGHT: {
+        /* PBR07 Normal to Height integrates tangent-space slopes over a whole pixel grid; the
+         * SVM graph is evaluated per shading point without one. Fail explicitly until GPU06
+         * materialization. */
+        fail("Normal to Height (TextureNodeNormalToHeight) is not supported in Cycles materials");
+        return zero_outs();
+      }
+      case TEX_NODE_HEIGHT_TO_NORMAL: {
+        /* PBR02 Height to Normal needs a pixel grid (3x3 Scharr neighborhood); the SVM graph is
+         * evaluated per shading point without one. Fail explicitly until GPU06 materialization. */
+        fail("Height to Normal (TextureNodeHeightToNormal) is not supported in Cycles materials");
+        return zero_outs();
+      }
+      case TEX_NODE_VALUE_TO_NORMAL: {
+        /* PBR09 Value to Normal shares the PBR02 pixel-grid Scharr kernel; fail explicitly in
+         * Cycles materials until GPU06 materialization. */
+        fail("Value to Normal (TextureNodeValueToNormal) is not supported in Cycles materials");
+        return zero_outs();
+      }
+      case TEX_NODE_HEIGHT_TO_AO: {
+        /* PBR03 Height to AO needs a pixel grid (directional horizon sampling over the height
+         * field); the SVM graph is evaluated per shading point without one. Fail explicitly
+         * until GPU06 materialization. */
+        fail("Height to AO (TextureNodeHeightToAO) is not supported in Cycles materials");
+        return zero_outs();
+      }
       case TEX_NODE_BLUR: {
         /* COM01 Blur needs a pixel grid (pixel-radius neighborhood filter); the SVM graph is
          * evaluated per shading point without one. Fail explicitly instead of returning a
@@ -3704,12 +3730,20 @@ class TexTreeLower {
         break;
       }
       case TEX_NODE_NORMAL_BLEND: {
+        /* PBR04 Normal Blend: Normal Format bits in custom2 (bit 0 A, bit 1 B, bit 2 output;
+         * set = DirectX -Y). Keep in sync with node_texture_normal_blend_math.hh and the GLSL
+         * emitter in node_texture_gpu.cc. */
         int mode = int(node.custom1);
         if (mode < 0 || mode > 3) {
           mode = 0;
         }
-        ShaderOutput *mask_in = as_float_input(in(2));
-        ShaderOutput *opacity_in = as_float_input(in(3));
+        const bool directx_a = (int(node.custom2) & (1 << 0)) != 0;
+        const bool directx_b = (int(node.custom2) & (1 << 1)) != 0;
+        const bool directx_out = (int(node.custom2) & (1 << 2)) != 0;
+        const TVal ca = as_color(in(0));
+        const TVal cb = as_color(in(1));
+        ShaderOutput *factor_in = as_float_input(in(2));
+        ShaderOutput *mask_in = as_float_input(in(3));
         auto safe_normalize = [&](ShaderOutput *v) -> ShaderOutput * {
           ShaderOutput *l2 = vec_math(NODE_VECTOR_MATH_DOT_PRODUCT, v, v)->output("Value");
           ShaderOutput *valid = math_out(NODE_MATH_GREATER_THAN, l2, float_const(1e-12f));
@@ -3721,6 +3755,20 @@ class TexTreeLower {
           graph_->connect(valid, mix->input("Factor"));
           return mix->output("Result");
         };
+        auto decode_safe = [&](ShaderOutput *rgb, const bool directx) -> ShaderOutput * {
+          ShaderOutput *scaled = vec_mul_scalar(rgb, float_const(2.0f));
+          ShaderOutput *v = vec_math(NODE_VECTOR_MATH_SUBTRACT,
+                                     scaled,
+                                     vector_const(make_float3(1.0f)))
+                                ->output("Vector");
+          if (directx) {
+            v = vec_math(NODE_VECTOR_MATH_MULTIPLY,
+                         v,
+                         vector_const(make_float3(1.0f, -1.0f, 1.0f)))
+                    ->output("Vector");
+          }
+          return safe_normalize(v);
+        };
         auto mix_vec = [&](ShaderOutput *a, ShaderOutput *b, ShaderOutput *fac) -> ShaderOutput * {
           MixVectorNode *mix = graph_->create_node<MixVectorNode>();
           mix->set_use_clamp(false);
@@ -3729,9 +3777,9 @@ class TexTreeLower {
           graph_->connect(fac, mix->input("Factor"));
           return mix->output("Result");
         };
-        ShaderOutput *a = safe_normalize(as_vector(in(0)).value);
-        ShaderOutput *b = safe_normalize(as_vector(in(1)).value);
-        ShaderOutput *w = clamp_float(math_out(NODE_MATH_MULTIPLY, mask_in, opacity_in), 0.0f, 1.0f);
+        ShaderOutput *a = decode_safe(ca.value, directx_a);
+        ShaderOutput *b = decode_safe(cb.value, directx_b);
+        ShaderOutput *w = clamp_float(math_out(NODE_MATH_MULTIPLY, factor_in, mask_in), 0.0f, 1.0f);
         ShaderOutput *r;
         if (mode == 3) {
           r = mix_vec(a, b, w);
@@ -3767,19 +3815,28 @@ class TexTreeLower {
           blended = safe_normalize(blended);
           r = mix_vec(a, blended, w);
         }
-        outs[0] = vector_val(safe_normalize(r));
+        r = safe_normalize(r);
+        ShaderOutput *encoded = vec_math(NODE_VECTOR_MATH_ADD,
+                                         vec_mul_scalar(r, float_const(0.5f)),
+                                         vector_const(make_float3(0.5f)))
+                                    ->output("Vector");
+        if (directx_out) {
+          ShaderOutput *ex, *ey, *ez;
+          separate_xyz(encoded, ex, ey, ez);
+          encoded = combine_xyz(ex, math_out(NODE_MATH_SUBTRACT, float_const(1.0f), ey), ez);
+        }
+        outs[0] = color_val(encoded, alpha_or_one(ca));
         break;
       }
-      case TEX_NODE_NORMAL_COMBINE: {
+      case TEX_NODE_NORMAL_INTENSITY: {
+        /* PBR06 Normal Intensity: Normal Format bits in custom2 (bit 0 input, bit 1 output;
+         * set = DirectX -Y). Keep in sync with node_texture_normal_intensity_math.hh and the GLSL
+         * emitter in node_texture_gpu.cc. */
+        const bool directx_in = (int(node.custom2) & (1 << 0)) != 0;
+        const bool directx_out = (int(node.custom2) & (1 << 1)) != 0;
         const TVal ca = as_color(in(0));
-        const TVal cb = as_color(in(1));
-        ShaderOutput *strength = as_float_input(in(2));
-        auto decode_safe = [&](ShaderOutput *rgb) -> ShaderOutput * {
-          ShaderOutput *scaled = vec_mul_scalar(rgb, float_const(2.0f));
-          ShaderOutput *v = vec_math(NODE_VECTOR_MATH_SUBTRACT,
-                                     scaled,
-                                     vector_const(make_float3(1.0f)))
-                                ->output("Vector");
+        ShaderOutput *intensity = as_float_input(in(1));
+        auto safe_normalize = [&](ShaderOutput *v) -> ShaderOutput * {
           ShaderOutput *l2 = vec_math(NODE_VECTOR_MATH_DOT_PRODUCT, v, v)->output("Value");
           ShaderOutput *valid = math_out(NODE_MATH_GREATER_THAN, l2, float_const(1e-12f));
           ShaderOutput *n = vec_math(NODE_VECTOR_MATH_NORMALIZE, v)->output("Vector");
@@ -3790,8 +3847,99 @@ class TexTreeLower {
           graph_->connect(valid, mix->input("Factor"));
           return mix->output("Result");
         };
-        ShaderOutput *a = decode_safe(ca.value);
-        ShaderOutput *b = decode_safe(cb.value);
+        ShaderOutput *scaled = vec_mul_scalar(ca.value, float_const(2.0f));
+        ShaderOutput *v = vec_math(NODE_VECTOR_MATH_SUBTRACT,
+                                   scaled,
+                                   vector_const(make_float3(1.0f)))
+                              ->output("Vector");
+        if (directx_in) {
+          v = vec_math(NODE_VECTOR_MATH_MULTIPLY,
+                       v,
+                       vector_const(make_float3(1.0f, -1.0f, 1.0f)))
+                  ->output("Vector");
+        }
+        v = vec_math(NODE_VECTOR_MATH_MULTIPLY,
+                     v,
+                     combine_xyz(intensity, intensity, float_const(1.0f)))
+                ->output("Vector");
+        ShaderOutput *n = safe_normalize(v);
+        ShaderOutput *near_zero = math_out(NODE_MATH_LESS_THAN,
+                                           math_out(NODE_MATH_ABSOLUTE, intensity),
+                                           float_const(1e-12f));
+        MixVectorNode *flat_mix = graph_->create_node<MixVectorNode>();
+        flat_mix->set_use_clamp(false);
+        graph_->connect(vector_const(make_float3(0.0f, 0.0f, 1.0f)), flat_mix->input("A"));
+        graph_->connect(n, flat_mix->input("B"));
+        graph_->connect(near_zero, flat_mix->input("Factor"));
+        n = flat_mix->output("Result");
+        ShaderOutput *enc = vec_math(NODE_VECTOR_MATH_ADD,
+                                     vec_mul_scalar(n, float_const(0.5f)),
+                                     vector_const(make_float3(0.5f)))
+                                ->output("Vector");
+        if (directx_out) {
+          ShaderOutput *ex, *ey, *ez;
+          separate_xyz(enc, ex, ey, ez);
+          enc = combine_xyz(ex, math_out(NODE_MATH_SUBTRACT, float_const(1.0f), ey), ez);
+        }
+        outs[0] = color_val(enc, alpha_or_one(ca));
+        break;
+      }
+      case TEX_NODE_NORMAL_FORMAT_CONVERT: {
+        /* PBR08 Normal Format Convert: Source/Target Normal Format bits in custom2 (bit 0 source,
+         * bit 1 target; set = DirectX -Y). Keep in sync with
+         * node_texture_normal_format_convert_math.hh and the GLSL emitter in
+         * node_texture_gpu.cc. */
+        const bool directx_source = (int(node.custom2) & (1 << 0)) != 0;
+        const bool directx_target = (int(node.custom2) & (1 << 1)) != 0;
+        const TVal ca = as_color(in(0));
+        if (directx_source == directx_target) {
+          outs[0] = color_val(ca.value, alpha_or_one(ca));
+          break;
+        }
+        ShaderOutput *ex, *ey, *ez;
+        separate_xyz(ca.value, ex, ey, ez);
+        ShaderOutput *enc = combine_xyz(
+            ex, math_out(NODE_MATH_SUBTRACT, float_const(1.0f), ey), ez);
+        outs[0] = color_val(enc, alpha_or_one(ca));
+        break;
+      }
+      case TEX_NODE_NORMAL_COMBINE: {
+        /* PBR05 Normal Combine: Normal Format bits in custom2 (bit 0 A, bit 1 B, bit 2 output;
+         * set = DirectX -Y). Keep in sync with node_texture_normal_combine_math.hh and the GLSL
+         * emitter in node_texture_gpu.cc. */
+        const bool directx_a = (int(node.custom2) & (1 << 0)) != 0;
+        const bool directx_b = (int(node.custom2) & (1 << 1)) != 0;
+        const bool directx_out = (int(node.custom2) & (1 << 2)) != 0;
+        const TVal ca = as_color(in(0));
+        const TVal cb = as_color(in(1));
+        ShaderOutput *strength = as_float_input(in(2));
+        auto safe_normalize = [&](ShaderOutput *v) -> ShaderOutput * {
+          ShaderOutput *l2 = vec_math(NODE_VECTOR_MATH_DOT_PRODUCT, v, v)->output("Value");
+          ShaderOutput *valid = math_out(NODE_MATH_GREATER_THAN, l2, float_const(1e-12f));
+          ShaderOutput *n = vec_math(NODE_VECTOR_MATH_NORMALIZE, v)->output("Vector");
+          MixVectorNode *mix = graph_->create_node<MixVectorNode>();
+          mix->set_use_clamp(false);
+          graph_->connect(vector_const(make_float3(0.0f, 0.0f, 1.0f)), mix->input("A"));
+          graph_->connect(n, mix->input("B"));
+          graph_->connect(valid, mix->input("Factor"));
+          return mix->output("Result");
+        };
+        auto decode_safe = [&](ShaderOutput *rgb, const bool directx) -> ShaderOutput * {
+          ShaderOutput *scaled = vec_mul_scalar(rgb, float_const(2.0f));
+          ShaderOutput *v = vec_math(NODE_VECTOR_MATH_SUBTRACT,
+                                     scaled,
+                                     vector_const(make_float3(1.0f)))
+                                ->output("Vector");
+          if (directx) {
+            v = vec_math(NODE_VECTOR_MATH_MULTIPLY,
+                         v,
+                         vector_const(make_float3(1.0f, -1.0f, 1.0f)))
+                    ->output("Vector");
+          }
+          return safe_normalize(v);
+        };
+        ShaderOutput *a = decode_safe(ca.value, directx_a);
+        ShaderOutput *b = decode_safe(cb.value, directx_b);
         ShaderOutput *ax, *ay, *az, *bx, *by, *bz;
         separate_xyz(a, ax, ay, az);
         separate_xyz(b, bx, by, bz);
@@ -3814,32 +3962,13 @@ class TexTreeLower {
                                      vec_mul_scalar(n, float_const(0.5f)),
                                      vector_const(make_float3(0.5f)))
                                 ->output("Vector");
+        if (directx_out) {
+          ShaderOutput *ex, *ey, *ez;
+          separate_xyz(enc, ex, ey, ez);
+          enc = combine_xyz(ex, math_out(NODE_MATH_SUBTRACT, float_const(1.0f), ey), ez);
+        }
         ShaderOutput *alpha = math_out(NODE_MATH_MULTIPLY, alpha_or_one(ca), alpha_or_one(cb));
         outs[0] = color_val(enc, alpha);
-        break;
-      }
-      case TEX_NODE_VALTONOR: {
-        ShaderOutput *val = as_float_input(in(0));
-        ShaderOutput *nabla = as_float_input(in(1));
-        ShaderOutput *nco = vec_math(NODE_VECTOR_MATH_ADD,
-                                     coord,
-                                     combine_xyz(nabla, float_const(0.0f), float_const(0.0f)))
-                                ->output("Vector");
-        ShaderOutput *nx = as_float_input(lower_input_index(node, 0, nco, allow_params));
-        nco = vec_math(NODE_VECTOR_MATH_ADD,
-                       coord,
-                       combine_xyz(float_const(0.0f), nabla, float_const(0.0f)))
-                  ->output("Vector");
-        ShaderOutput *ny = as_float_input(lower_input_index(node, 0, nco, allow_params));
-        nco = vec_math(NODE_VECTOR_MATH_ADD,
-                       coord,
-                       combine_xyz(float_const(0.0f), float_const(0.0f), nabla))
-                  ->output("Vector");
-        ShaderOutput *nz = as_float_input(lower_input_index(node, 0, nco, allow_params));
-        ShaderOutput *vx = math_out(NODE_MATH_SUBTRACT, val, nx);
-        ShaderOutput *vy = math_out(NODE_MATH_SUBTRACT, val, ny);
-        ShaderOutput *vz = math_out(NODE_MATH_SUBTRACT, val, nz);
-        outs[0] = vector_val(combine_xyz(vx, vy, vz));
         break;
       }
       case TEX_NODE_VALTORGB: {

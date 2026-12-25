@@ -296,7 +296,6 @@
 #define TEX_NODE_DISTANCE 418
 #define TEX_NODE_COMPOSE_LEGACY 419
 #define TEX_NODE_DECOMPOSE_LEGACY 420
-#define TEX_NODE_VALTONOR 421
 #define TEX_NODE_SCALE 422
 #define TEX_NODE_AT 423
 #define TEX_NODE_COMBINE_COLOR 424
@@ -367,6 +366,21 @@
 #define TEX_NODE_EDGE_WEAR 468
 /* Pattern Maker (GEN09): samples an input texture inside a deterministic cell grid. */
 #define TEX_NODE_PATTERN_MAKER 469
+/* Height to Normal (PBR02): Scharr height gradient to unit tangent-space normal map. */
+#define TEX_NODE_HEIGHT_TO_NORMAL 470
+/* Value to Normal (PBR09): grayscale Value to unit tangent-space normal map. Shares the PBR02
+ * Scharr kernel; supersedes the retired legacy VALUE_TO_NORMAL node 421. */
+#define TEX_NODE_VALUE_TO_NORMAL 474
+/* Height to AO (PBR03): directional horizon sampling of the height field into scalar ambient
+ * occlusion, with Quality samples, Height Depth, Non Square, GPU Optimization and optional
+ * auxiliary normals. */
+#define TEX_NODE_HEIGHT_TO_AO 471
+/* Normal to Height (PBR07): Poisson integration of tangent-space normal slopes into an
+ * approximate float height field with Relief Balance bands. */
+#define TEX_NODE_NORMAL_TO_HEIGHT 472
+/* Normal Format Convert (PBR08): independent Source/Target OpenGL (+Y) / DirectX (-Y) normal
+ * map convention conversion; exact identity when both match, otherwise green inverted once. */
+#define TEX_NODE_NORMAL_FORMAT_CONVERT 473
 
 /* 501-599 reserved. Use like this: TEX_NODE_PROC + TEX_CLOUDS, etc */
 #define TEX_NODE_PROC 500

@@ -347,6 +347,10 @@ static void def_tex_polygon(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p19.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+/** Normal Blend (PBR04): blend_mode in `custom1`; per-input and per-output Normal Format
+ * selectors in `custom2` bit 0 (Normal A), bit 1 (Normal B) and bit 2 (Output), 0 OpenGL +Y and
+ * 1 DirectX -Y. The bit layout must match `node_texture_normal_blend_math.hh` and the GPU / Cycles
+ * adapters. */
 static void def_tex_normal_blend(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem blend_modes[] = {
@@ -355,11 +359,163 @@ static void def_tex_normal_blend(BlenderRNA * /*brna*/, rna::StructBuilder srna)
       {2, "UDN", 0, "UDN", "Unified Normal Distribution blend"},
       {3, "MIX", 0, "Mix", "Normalized linear interpolation"},
   };
-  auto p20 = srna.add_enum("blend_mode", PROP_NONE);;
-  p20.sdna("custom1");
-  p20.items(blend_modes);
-  p20.label("Blend Mode").description("How the two normal maps are combined");
-  p20.update(NC_NODE | NA_EDITED, "rna_Node_update");
+  auto blend_mode = srna.add_enum("blend_mode", PROP_NONE);
+  blend_mode.sdna("custom1");
+  blend_mode.items(blend_modes);
+  blend_mode.label("Blend Mode").description("How the two normal maps are combined");
+  blend_mode.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  static const EnumPropertyItem format_items[] = {
+      {0, "OPENGL", 0, "OpenGL (+Y)", "Green channel points up (+Y) as in OpenGL tangent space"},
+      {1,
+       "DIRECTX",
+       0,
+       "DirectX (-Y)",
+       "Green channel points down (-Y) as in DirectX tangent space"},
+  };
+  auto normal_format_a = srna.add_enum("normal_format_a", PROP_NONE);
+  normal_format_a.items(format_items);
+  normal_format_a.funcs("rna_TextureNodeNormalBlend_format_a_get",
+                        "rna_TextureNodeNormalBlend_format_a_set",
+                        nullptr);
+  normal_format_a.default_value(0);
+  normal_format_a.label("Normal A Format");
+  normal_format_a.description("Tangent space convention of the Normal A input");
+  normal_format_a.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto normal_format_b = srna.add_enum("normal_format_b", PROP_NONE);
+  normal_format_b.items(format_items);
+  normal_format_b.funcs("rna_TextureNodeNormalBlend_format_b_get",
+                        "rna_TextureNodeNormalBlend_format_b_set",
+                        nullptr);
+  normal_format_b.default_value(0);
+  normal_format_b.label("Normal B Format");
+  normal_format_b.description("Tangent space convention of the Normal B input");
+  normal_format_b.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto normal_format_output = srna.add_enum("normal_format_output", PROP_NONE);
+  normal_format_output.items(format_items);
+  normal_format_output.funcs("rna_TextureNodeNormalBlend_format_output_get",
+                             "rna_TextureNodeNormalBlend_format_output_set",
+                             nullptr);
+  normal_format_output.default_value(0);
+  normal_format_output.label("Output Normal Format");
+  normal_format_output.description("Tangent space convention of the Normal output");
+  normal_format_output.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Normal Intensity (PBR06): independent Normal Format selectors for the Normal input and
+ * output, stored in custom2 bits 0 and 1 (`0x1`, `0x2`). OpenGL (+Y) is the default. Keep the
+ * bit layout in sync with
+ * `node_texture_normal_intensity_math.hh` and the GPU / Cycles adapters. */
+static void def_tex_normal_intensity(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem format_items[] = {
+      {0, "OPENGL", 0, "OpenGL (+Y)", "Green channel points up (+Y) as in OpenGL tangent space"},
+      {1,
+       "DIRECTX",
+       0,
+       "DirectX (-Y)",
+       "Green channel points down (-Y) as in DirectX tangent space"},
+  };
+  auto normal_format_input = srna.add_enum("normal_format_input", PROP_NONE);
+  normal_format_input.items(format_items);
+  normal_format_input.funcs("rna_TextureNodeNormalIntensity_format_input_get",
+                            "rna_TextureNodeNormalIntensity_format_input_set",
+                            nullptr);
+  normal_format_input.default_value(0);
+  normal_format_input.label("Input Normal Format");
+  normal_format_input.description("Tangent space convention of the Normal input");
+  normal_format_input.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto normal_format_output = srna.add_enum("normal_format_output", PROP_NONE);
+  normal_format_output.items(format_items);
+  normal_format_output.funcs("rna_TextureNodeNormalIntensity_format_output_get",
+                             "rna_TextureNodeNormalIntensity_format_output_set",
+                             nullptr);
+  normal_format_output.default_value(0);
+  normal_format_output.label("Output Normal Format");
+  normal_format_output.description("Tangent space convention of the Normal output");
+  normal_format_output.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Normal Format Convert (PBR08): independent Source and Target Normal Format selectors stored
+ * in `custom2` bits 0 and 1 (`0x1`, `0x2`). OpenGL (+Y) is the default. Keep the bit layout in
+ * sync with `node_texture_normal_format_convert_math.hh` and the GPU / Cycles adapters. */
+static void def_tex_normal_format_convert(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem format_items[] = {
+      {0, "OPENGL", 0, "OpenGL (+Y)", "Green channel points up (+Y) as in OpenGL tangent space"},
+      {1,
+       "DIRECTX",
+       0,
+       "DirectX (-Y)",
+       "Green channel points down (-Y) as in DirectX tangent space"},
+  };
+  auto normal_format_source = srna.add_enum("normal_format_source", PROP_NONE);
+  normal_format_source.items(format_items);
+  normal_format_source.funcs("rna_TextureNodeNormalFormatConvert_source_get",
+                             "rna_TextureNodeNormalFormatConvert_source_set",
+                             nullptr);
+  normal_format_source.default_value(0);
+  normal_format_source.label("Source");
+  normal_format_source.description("Tangent space convention of the input normal map");
+  normal_format_source.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto normal_format_target = srna.add_enum("normal_format_target", PROP_NONE);
+  normal_format_target.items(format_items);
+  normal_format_target.funcs("rna_TextureNodeNormalFormatConvert_target_get",
+                             "rna_TextureNodeNormalFormatConvert_target_set",
+                             nullptr);
+  normal_format_target.default_value(0);
+  normal_format_target.label("Target");
+  normal_format_target.description("Tangent space convention of the output normal map");
+  normal_format_target.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Normal Combine (PBR05): Strength socket and per-input/per-output Normal Format selectors in
+ * `custom2` bit 0 (Normal A), bit 1 (Normal B) and bit 2 (Output), 0 OpenGL +Y and 1 DirectX
+ * -Y. The bit layout must match `node_texture_normal_combine_math.hh` and the GPU / Cycles
+ * adapters. */
+static void def_tex_normal_combine(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem format_items[] = {
+      {0, "OPENGL", 0, "OpenGL (+Y)", "Green channel points up (+Y) as in OpenGL tangent space"},
+      {1,
+       "DIRECTX",
+       0,
+       "DirectX (-Y)",
+       "Green channel points down (-Y) as in DirectX tangent space"},
+  };
+  auto normal_format_a = srna.add_enum("normal_format_a", PROP_NONE);
+  normal_format_a.items(format_items);
+  normal_format_a.funcs("rna_TextureNodeNormalCombine_format_a_get",
+                        "rna_TextureNodeNormalCombine_format_a_set",
+                        nullptr);
+  normal_format_a.default_value(0);
+  normal_format_a.label("Normal A Format");
+  normal_format_a.description("Tangent space convention of the Normal A input");
+  normal_format_a.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto normal_format_b = srna.add_enum("normal_format_b", PROP_NONE);
+  normal_format_b.items(format_items);
+  normal_format_b.funcs("rna_TextureNodeNormalCombine_format_b_get",
+                        "rna_TextureNodeNormalCombine_format_b_set",
+                        nullptr);
+  normal_format_b.default_value(0);
+  normal_format_b.label("Normal B Format");
+  normal_format_b.description("Tangent space convention of the Normal B input");
+  normal_format_b.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto normal_format_output = srna.add_enum("normal_format_output", PROP_NONE);
+  normal_format_output.items(format_items);
+  normal_format_output.funcs("rna_TextureNodeNormalCombine_format_output_get",
+                             "rna_TextureNodeNormalCombine_format_output_set",
+                             nullptr);
+  normal_format_output.default_value(0);
+  normal_format_output.label("Output Normal Format");
+  normal_format_output.description("Tangent space convention of the Normal output");
+  normal_format_output.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Internal hidden validation node for the GPU multipass neighbor pipeline. */
@@ -740,6 +896,175 @@ static void def_tex_flood_fill(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p47.default_value(false);
   p47.label("Tileable").description("Wrap the flood fill across the tile boundaries");
   p47.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Height to Normal (PBR02): Height/Intensity/Spatial Scale sockets, Normal Format in
+ * `custom1` bit 0 (0 OpenGL +Y, 1 DirectX -Y), Tileable in `custom2` bit 0 (TEX_TILE_ON) and
+ * Alpha Channel Content in `custom2` bit 1 (0 Fill Alpha With Input, 1 Force Alpha to 1). The bit
+ * layout must match `node_texture_height_to_normal_math.hh` and the GPU code generator. */
+static void def_tex_height_to_normal(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem format_items[] = {
+      {0, "OPENGL", 0, "OpenGL (+Y)", "Green channel points up (+Y) as in OpenGL tangent space"},
+      {1,
+       "DIRECTX",
+       0,
+       "DirectX (-Y)",
+       "Green channel is inverted (-Y) as in DirectX tangent space"},
+  };
+  auto normal_format = srna.add_enum("normal_format", PROP_NONE);
+  normal_format.sdna("custom1");
+  normal_format.items(format_items);
+  normal_format.default_value(0);
+  normal_format.label("Normal Format");
+  normal_format.description("Tangent space convention of the encoded green channel");
+  normal_format.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  static const EnumPropertyItem alpha_items[] = {
+      {0,
+       "INPUT",
+       0,
+       "Fill Alpha With Input",
+       "Copy the sampled height input alpha into the normal map alpha channel"},
+      {2,
+       "FORCE_ONE",
+       0,
+       "Force Alpha to 1",
+       "Write 1 into the normal map alpha channel regardless of the input alpha"},
+  };
+  auto alpha_mode = srna.add_enum("alpha_mode", PROP_NONE);
+  alpha_mode.items(alpha_items);
+  alpha_mode.funcs("rna_TextureNodeHeightToNormal_alpha_get",
+                   "rna_TextureNodeHeightToNormal_alpha_set",
+                   nullptr);
+  alpha_mode.default_value(0);
+  alpha_mode.label("Alpha Channel Content");
+  alpha_mode.description("Content written to the alpha channel of the normal map");
+  alpha_mode.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto tileable = srna.add_bool("tileable", PROP_NONE);
+  tileable.sdna("custom2", TEX_TILE_ON);
+  tileable.default_value(false);
+  tileable.label("Tileable");
+  tileable.description("Wrap height samples across the tile boundaries");
+  tileable.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Normal to Height (PBR07): Normal format in `custom1` bit 0 (0 OpenGL +Y, 1 DirectX -Y),
+ * Tileable in `custom2` bit 0 (TEX_TILE_ON), Normalize in `custom2` bit 1. The bit layout must
+ * match `node_texture_normal_to_height_math.hh` and the GPU code generator. */
+static void def_tex_normal_to_height(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem format_items[] = {
+      {0, "OPENGL", 0, "OpenGL (+Y)", "Green channel points up (+Y) as in OpenGL tangent space"},
+      {1,
+       "DIRECTX",
+       0,
+       "DirectX (-Y)",
+       "Green channel is inverted (-Y) as in DirectX tangent space"},
+  };
+  auto normal_format = srna.add_enum("normal_format", PROP_NONE);
+  normal_format.sdna("custom1");
+  normal_format.items(format_items);
+  normal_format.default_value(0);
+  normal_format.label("Normal Format");
+  normal_format.description("Tangent space convention of the input green channel");
+  normal_format.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto tileable = srna.add_bool("tileable", PROP_NONE);
+  tileable.sdna("custom2", TEX_TILE_ON);
+  tileable.default_value(false);
+  tileable.label("Tileable");
+  tileable.description("Integrate the normal field periodically across the tile boundaries");
+  tileable.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto normalize = srna.add_bool("normalize", PROP_NONE);
+  normalize.funcs("rna_TextureNodeNormalToHeight_normalize_get",
+                  "rna_TextureNodeNormalToHeight_normalize_set");
+  normalize.default_value(true);
+  normalize.label("Normalize");
+  normalize.description("Rescale the balanced height field so its extrema fit [-0.5, 0.5]");
+  normalize.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Height to AO (PBR03): Height/Normal/Radius/Strength/Bias sockets and quality, height depth,
+ * sampling and normal convention properties. The bit layout must match
+ * `node_texture_height_to_ao_math.hh` and the GPU code generator:
+ * `custom1` bit 0 Normal Format, bits 1..3 Quality index; `custom2` bit 0 Tileable, bit 1 Non
+ * Square, bit 2 GPU Optimization, bit 3 Use World Units; `custom3` Height Depth. */
+static void def_tex_height_to_ao(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem quality_items[] = {
+      {0, "SAMPLES_4", 0, "4 Samples", "Four horizon directions per pixel"},
+      {1, "SAMPLES_8", 0, "8 Samples", "Eight horizon directions per pixel"},
+      {2, "SAMPLES_16", 0, "16 Samples", "Sixteen horizon directions per pixel"},
+      {3, "SAMPLES_32", 0, "32 Samples", "Thirty-two horizon directions per pixel"},
+      {4, "SAMPLES_64", 0, "64 Samples", "Sixty-four horizon directions per pixel"},
+      {5, "SAMPLES_128", 0, "128 Samples", "One hundred twenty-eight horizon directions per pixel"},
+  };
+  auto quality = srna.add_enum("quality", PROP_NONE);
+  quality.items(quality_items);
+  quality.funcs("rna_TextureNodeHeightToAO_quality_get",
+                "rna_TextureNodeHeightToAO_quality_set",
+                nullptr);
+  quality.default_value(1);
+  quality.label("Quality");
+  quality.description("Number of horizon directions sampled around each pixel");
+  quality.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  static const EnumPropertyItem format_items[] = {
+      {0, "OPENGL", 0, "OpenGL", "Tangent space with +Y up (OpenGL convention)"},
+      {1, "DIRECTX", 0, "DirectX", "Tangent space with -Y up (DirectX convention)"},
+  };
+  auto normal_format = srna.add_enum("normal_format", PROP_NONE);
+  normal_format.items(format_items);
+  normal_format.funcs("rna_TextureNodeHeightToAO_normal_format_get",
+                      "rna_TextureNodeHeightToAO_normal_format_set",
+                      nullptr);
+  normal_format.default_value(0);
+  normal_format.label("Normal Format");
+  normal_format.description("Tangent space convention of the auxiliary Height to AO normal input");
+  normal_format.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto height_depth = srna.add_float("height_depth", PROP_NONE);
+  height_depth.sdna("custom3");
+  height_depth.default_value(0.1f);
+  height_depth.range(0.0001f, 10.0f);
+  height_depth.soft_range(0.001f, 2.0f).step(0.01f).precision(4);
+  height_depth.label("Height Depth");
+  height_depth.description(
+      "Vertical extent of a full height unit in domain units (meters with Use World Units)");
+  height_depth.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto non_square = srna.add_bool("non_square", PROP_NONE);
+  non_square.sdna("custom2", 2);
+  non_square.default_value(true);
+  non_square.label("Non Square");
+  non_square.description(
+      "Sample a pixel-isotropic disc on non-square images instead of a UV rectangle");
+  non_square.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto gpu_optimization = srna.add_bool("gpu_optimization", PROP_NONE);
+  gpu_optimization.sdna("custom2", 4);
+  gpu_optimization.default_value(false);
+  gpu_optimization.label("GPU Optimization");
+  gpu_optimization.description("Halve the radial taps per direction for a cheaper GPU evaluation");
+  gpu_optimization.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto use_world_units = srna.add_bool("use_world_units", PROP_NONE);
+  use_world_units.sdna("custom2", 8);
+  use_world_units.default_value(false);
+  use_world_units.label("Use World Units");
+  use_world_units.description(
+      "Interpret Radius and Height Depth in meters on a 1 m wide physical domain");
+  use_world_units.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto tileable = srna.add_bool("tileable", PROP_NONE);
+  tileable.sdna("custom2", TEX_TILE_ON);
+  tileable.default_value(false);
+  tileable.label("Tileable");
+  tileable.description("Wrap horizon taps across the tile boundaries");
+  tileable.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Flood Fill to Random Color (REG02): Mask/Threshold/Seed/Background sockets, connectivity in
@@ -1465,6 +1790,9 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeBevel", def_tex_bevel);
   define("TextureNode", "TextureNodeEdgeDetect", def_tex_edge_detect);
   define("TextureNode", "TextureNodeDirt", def_tex_dirt);
+  define("TextureNode", "TextureNodeHeightToNormal", def_tex_height_to_normal);
+  define("TextureNode", "TextureNodeHeightToAO", def_tex_height_to_ao);
+  define("TextureNode", "TextureNodeNormalToHeight", def_tex_normal_to_height);
   define("TextureNode", "TextureNodeEdgeWear", def_tex_dirt);
   define("TextureNode", "TextureNodeFloodFill", def_tex_flood_fill);
   define("TextureNode", "TextureNodeFloodFillRandomColor", def_tex_flood_fill_random_color);
@@ -1512,7 +1840,7 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeWave", def_tex_modern_wave);
   define("TextureNode", "TextureNodeWhiteNoise", def_tex_modern_white_noise);
   define("TextureNode", "TextureNodeTranslate", def_tex_translate);
-  define("TextureNode", "TextureNodeValToNor");
+  define("TextureNode", "TextureNodeValueToNormal", def_tex_height_to_normal);
   define("TextureNode", "TextureNodeValToRGB", def_colorramp);
   define("TextureNode", "TextureNodeViewer");
   define("TextureNode", "TextureNodeGroup", def_group);
@@ -1524,8 +1852,9 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeShape", def_tex_shape);
   define("TextureNode", "TextureNodeRandomTransform", def_tex_random_transform);
   define("TextureNode", "TextureNodePolygon", def_tex_polygon);
-  define("TextureNode", "TextureNodeNormalIntensity");
-  define("TextureNode", "TextureNodeNormalCombine");
+  define("TextureNode", "TextureNodeNormalIntensity", def_tex_normal_intensity);
+  define("TextureNode", "TextureNodeNormalFormatConvert", def_tex_normal_format_convert);
+  define("TextureNode", "TextureNodeNormalCombine", def_tex_normal_combine);
   define("TextureNode", "TextureNodeHeightBlend");
   define("TextureNode", "TextureNodeScatter", def_tex_scatter);
   define("TextureNode", "TextureNodePattern", def_tex_pattern);
@@ -1621,6 +1950,174 @@ static void rna_TextureNodeFloodFillGradient_invert_set(PointerRNA *ptr, bool va
 {
   bNode *node = static_cast<bNode *>(ptr->data);
   node->custom1 = int16_t((node->custom1 & ~0x2) | (value ? 0x2 : 0));
+}
+
+static bool rna_TextureNodeNormalToHeight_normalize_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return ((node->custom2 >> 1) & 0x1) != 0;
+}
+
+static void rna_TextureNodeNormalToHeight_normalize_set(PointerRNA *ptr, bool value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x2) | (value ? 0x2 : 0));
+}
+
+static int rna_TextureNodeHeightToNormal_alpha_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return ((node->custom2 >> 1) & 0x1) != 0 ? 2 : 0;
+}
+
+static void rna_TextureNodeHeightToNormal_alpha_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x2) | ((value & 0x2) ? 0x2 : 0));
+}
+
+static int rna_TextureNodeHeightToAO_quality_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return (int(node->custom1) >> 1) & 0x7;
+}
+
+static void rna_TextureNodeHeightToAO_quality_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom1 = int16_t((int(node->custom1) & ~0xE) | ((value & 0x7) << 1));
+}
+
+static int rna_TextureNodeNormalBlend_format_a_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return node->custom2 & 0x1;
+}
+
+static void rna_TextureNodeNormalBlend_format_a_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x1) | (value & 0x1));
+}
+
+static int rna_TextureNodeNormalBlend_format_b_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return (int(node->custom2) >> 1) & 0x1;
+}
+
+static void rna_TextureNodeNormalBlend_format_b_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((int(node->custom2) & ~0x2) | ((value & 0x1) << 1));
+}
+
+static int rna_TextureNodeNormalBlend_format_output_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return (int(node->custom2) >> 2) & 0x1;
+}
+
+static void rna_TextureNodeNormalBlend_format_output_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((int(node->custom2) & ~0x4) | ((value & 0x1) << 2));
+}
+
+static int rna_TextureNodeNormalIntensity_format_input_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return node->custom2 & 0x1;
+}
+
+static void rna_TextureNodeNormalIntensity_format_input_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x1) | (value & 0x1));
+}
+
+static int rna_TextureNodeNormalIntensity_format_output_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return (int(node->custom2) >> 1) & 0x1;
+}
+
+static void rna_TextureNodeNormalIntensity_format_output_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x2) | ((value & 0x1) << 1));
+}
+
+static int rna_TextureNodeNormalFormatConvert_source_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return node->custom2 & 0x1;
+}
+
+static void rna_TextureNodeNormalFormatConvert_source_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x1) | (value & 0x1));
+}
+
+static int rna_TextureNodeNormalFormatConvert_target_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return (int(node->custom2) >> 1) & 0x1;
+}
+
+static void rna_TextureNodeNormalFormatConvert_target_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x2) | ((value & 0x1) << 1));
+}
+
+static int rna_TextureNodeNormalCombine_format_a_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return node->custom2 & 0x1;
+}
+
+static void rna_TextureNodeNormalCombine_format_a_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x1) | (value & 0x1));
+}
+
+static int rna_TextureNodeNormalCombine_format_b_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return (int(node->custom2) >> 1) & 0x1;
+}
+
+static void rna_TextureNodeNormalCombine_format_b_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x2) | ((value & 0x1) << 1));
+}
+
+static int rna_TextureNodeNormalCombine_format_output_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return (int(node->custom2) >> 2) & 0x1;
+}
+
+static void rna_TextureNodeNormalCombine_format_output_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom2 = int16_t((node->custom2 & ~0x4) | ((value & 0x1) << 2));
+}
+
+static int rna_TextureNodeHeightToAO_normal_format_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return node->custom1 & 0x1;
+}
+
+static void rna_TextureNodeHeightToAO_normal_format_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom1 = int16_t((node->custom1 & ~0x1) | (value & 0x1));
 }
 
 static int rna_TextureNodeFloodFill_connectivity_get(PointerRNA *ptr)

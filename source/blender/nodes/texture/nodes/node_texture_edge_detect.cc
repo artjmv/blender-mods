@@ -36,12 +36,12 @@ static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_FLOAT, N_("Threshold"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
     {SOCK_FLOAT,
      N_("Width"),
-     texture_edge_detect::kDefaultWidthUV,
+     texture_edge_detect::kDefaultWidthUI,
      0.0f,
      0.0f,
      0.0f,
      0.0f,
-     texture_edge_detect::kMaxWidthUV,
+     texture_edge_detect::kMaxWidthUI,
      PROP_NONE},
     {SOCK_FLOAT,
      N_("Roundness"),
@@ -50,7 +50,7 @@ static bke::bNodeSocketTemplate inputs[] = {
      0.0f,
      0.0f,
      0.0f,
-     texture_edge_detect::kMaxRoundnessUV,
+     texture_edge_detect::kMaxRoundnessUI,
      PROP_NONE},
     {-1, ""},
 };
@@ -67,9 +67,9 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   using namespace texture_edge_detect;
 
   const bool tileable = (node->custom2 & TEX_TILE_ON) != 0;
-  const float threshold = tex_input_value(in[1], p, thread);
-  const float gap = tex_input_value(in[2], p, thread);
-  const float roundness = tex_input_value(in[3], p, thread);
+  const float threshold = tex_input_value(in[1], p, thread) * kInputScale;
+  const float gap = tex_input_value(in[2], p, thread) * kInputScale;
+  const float roundness = tex_input_value(in[3], p, thread) * kInputScale;
 
   const int width = texture_blur::grid_extent(p->resolution_x);
   const int height = texture_blur::grid_extent(p->resolution_y);

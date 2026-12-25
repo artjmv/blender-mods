@@ -102,6 +102,11 @@ class NODE_MT_texture_node_normal_base(Menu):
         layout = self.layout
         self.node_operator(layout, "TextureNodeNormalBlend")
         self.node_operator(layout, "TextureNodeNormalCombine")
+        self.node_operator(layout, "TextureNodeNormalIntensity")
+        self.node_operator(layout, "TextureNodeNormalFormatConvert")
+        self.node_operator(layout, "TextureNodeHeightToNormal")
+        self.node_operator(layout, "TextureNodeHeightToAO")
+        self.node_operator(layout, "TextureNodeNormalToHeight")
 
 
 class NODE_MT_texture_node_converter_base(Menu):
@@ -110,8 +115,7 @@ class NODE_MT_texture_node_converter_base(Menu):
 
     def draw(self, _context):
         layout = self.layout
-        self.node_operator(layout, "TextureNodeValToNor")
-        self.node_operator(layout, "TextureNodeNormalIntensity")
+        self.node_operator(layout, "TextureNodeValueToNormal")
 
 
 class NODE_MT_texture_node_distort_base(Menu):

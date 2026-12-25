@@ -179,7 +179,10 @@ TexOutputSemantic socket_semantic(const bNodeTree *ntree,
     /* Normal maps and normal math are stored in RGBA, in their own encoding. */
     case TEX_NODE_NORMAL_COMBINE:
     case TEX_NODE_NORMAL_BLEND:
+    case TEX_NODE_HEIGHT_TO_NORMAL:
+    case TEX_NODE_VALUE_TO_NORMAL:
     case TEX_NODE_NORMAL_INTENSITY:
+    case TEX_NODE_NORMAL_FORMAT_CONVERT:
       return TEX_OUTPUT_SEMANTIC_NORMAL;
 
     /* Output and Viewer nodes publish whatever is linked into them. */

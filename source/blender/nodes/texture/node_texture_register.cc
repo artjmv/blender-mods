@@ -34,6 +34,10 @@ void register_texture_nodes()
   register_node_type_tex_value_scan();
   register_node_type_tex_value_range();
   register_node_type_tex_height_blend();
+  register_node_type_tex_height_to_normal();
+  register_node_type_tex_value_to_normal();
+  register_node_type_tex_height_to_ao();
+  register_node_type_tex_normal_to_height();
   register_node_type_tex_pattern();
   register_node_type_tex_pattern_maker();
   register_node_type_tex_shape();
@@ -51,6 +55,7 @@ void register_texture_nodes()
   register_node_type_tex_mix_rgb();
   register_node_type_tex_modern_brick();
   register_node_type_tex_normal_intensity();
+  register_node_type_tex_normal_format_convert();
   register_node_type_tex_normal_combine();
   register_node_type_tex_modern_checker();
   register_node_type_tex_modern_gabor();
@@ -78,7 +83,6 @@ void register_texture_nodes()
   register_node_type_tex_separate_color();
   register_node_type_tex_texture();
   register_node_type_tex_translate();
-  register_node_type_tex_valtonor();
   register_node_type_tex_valtorgb();
   register_node_type_tex_viewer();
   register_node_type_tex_gpu_test();

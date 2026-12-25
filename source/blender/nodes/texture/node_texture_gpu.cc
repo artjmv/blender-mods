@@ -39,6 +39,11 @@
 #include "node_texture_tile_sampler_math.hh"
 #include "node_texture_scatter_math.hh"
 #include "node_texture_dirt_math.hh"
+#include "node_texture_height_to_ao_math.hh"
+#include "node_texture_normal_blend_math.hh"
+#include "node_texture_normal_combine_math.hh"
+#include "node_texture_normal_intensity_math.hh"
+#include "node_texture_normal_format_convert_math.hh"
 
 #include <algorithm>
 #include <atomic>
@@ -165,6 +170,19 @@ constexpr int TEX_GPU_PARAM_BASE = TEX_GPU_PERLIN_V3_BASE + TEX_GPU_PERLIN_V3_CO
 
 /* Maximum number of Image Texture nodes compiled into one GPU program. */
 constexpr int TEX_GPU_MAX_IMAGES = 8;
+
+/* PBR07 Normal to Height: metadata appended to the program parameter buffer after the
+ * node input slots. Level and band dimensions are stored as floats for shader lookup. */
+constexpr int TEX_N2H_LEVELS = 0;
+constexpr int TEX_N2H_TILE = 1;
+constexpr int TEX_N2H_OMEGA = 2;
+constexpr int TEX_N2H_NORMALIZE = 3;
+constexpr int TEX_N2H_DIRECTX = 4;
+constexpr int TEX_N2H_LEVEL_DIM = 8;
+constexpr int TEX_N2H_MAX_LEVELS = 28;
+constexpr int TEX_N2H_BAND_DIM = 64;
+constexpr int TEX_N2H_BAND_COUNT = 4;
+constexpr int TEX_N2H_PARAM_COUNT = 80;
 
 /** \} */
 
@@ -1994,6 +2012,10 @@ class ProgramBuilder {
         node->type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
         node->type_legacy == TEX_NODE_BEVEL ||
         node->type_legacy == TEX_NODE_EDGE_DETECT ||
+        node->type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
+        node->type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
+        node->type_legacy == TEX_NODE_HEIGHT_TO_AO ||
+        node->type_legacy == TEX_NODE_NORMAL_TO_HEIGHT ||
         node->type_legacy == TEX_NODE_DIRT ||
         node->type_legacy == TEX_NODE_EDGE_WEAR ||
         node->type_legacy == TEX_NODE_FLOOD_FILL ||
@@ -2043,9 +2065,9 @@ class ProgramBuilder {
       case TEX_NODE_POLYGON:
       case TEX_NODE_BRIGHTCONTRAST:
       case TEX_NODE_NORMAL_INTENSITY:
+      case TEX_NODE_NORMAL_FORMAT_CONVERT:
       case TEX_NODE_NORMAL_COMBINE:
       case TEX_NODE_HEIGHT_BLEND:
-      case TEX_NODE_VALTONOR:
       case TEX_NODE_VALTORGB:
       case TEX_NODE_CURVE_RGB:
       case TEX_NODE_CURVE_FLOAT:
@@ -3144,8 +3166,8 @@ void main()
   if (any(greaterThanEqual(gid, dims))) { return; }
   float round_in = ed_roundness_at(gid);
   float width_in = ed_width_at(gid);
-  float round_uv = round_in >= 0.0 ? min(round_in, 0.0625) : 0.0;
-  float half_gap = (width_in >= 0.0 ? min(width_in, 0.0625) : 0.0) * 0.5;
+  float round_uv = round_in >= 0.0 ? min(round_in * 0.01, 0.0625) : 0.0;
+  float half_gap = (width_in >= 0.0 ? min(width_in * 0.01, 0.0625) : 0.0) * 0.5;
   float reach = round_uv + half_gap;
   float pixel_uv = 1.0 / float(min(dims.x, dims.y));
   float search = reach + pixel_uv;
@@ -3153,7 +3175,7 @@ void main()
   int rx = int(ceil(search * float(dims.x)));
   int ry = int(ceil(search * float(dims.y)));
   float ref_value = ed_mask_at(gid);
-  float tol = ed_threshold_at(gid);
+  float tol = ed_threshold_at(gid) * 0.01;
   float coverage = 0.0;
   for (int j = -ry; j <= ry && coverage < 1.0 && half_gap > 0.0; ++j) {
     float vv = float(j) / float(dims.y);
@@ -4741,6 +4763,232 @@ float bl_ts_dirt_noise(vec2 grid, vec2 dims, int cells)
     out += "}\n\n";
   }
 
+  /* Height to Normal (PBR02): Global pass node. Mirrors `node_texture_height_to_normal_math.hh`
+   * and the CPU kernel in GLSL: centered 3x3 Scharr operator with bilinear taps at the Spatial
+   * Scale spacing, UV slope from the nominal pixel resolution, unit tangent normal encoding and
+   * OpenGL/DirectX green convention. */
+  void emit_height_to_normal_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.is_empty()) {
+      /* Material mode has no pixel grid: document the pass-through fallback (Cycles fails
+       * explicitly in intern/cycles/blender/shader.cpp). */
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.5" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "h2n_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    std::string decls;
+    const std::string intensity =
+        (cn.inputs.size() > 1) ?
+            read_input(cn.inputs[1], VType::Float, "co", "h2n_int", decls) :
+            glsl_float(1.0f);
+    const std::string spatial =
+        (cn.inputs.size() > 2) ?
+            read_input(cn.inputs[2], VType::Float, "co", "h2n_scl", decls) :
+            glsl_float(1.0f);
+
+    std::string body;
+    body += decls;
+    body += "  float h2n_it = " + intensity + ";\n";
+    body += "  h2n_it = (abs(h2n_it) < 1.0e38) ? clamp(h2n_it, 0.0, 100.0) : 1.0;\n";
+    body += "  float h2n_sc = " + spatial + ";\n";
+    body += "  h2n_sc = (abs(h2n_sc) < 1.0e38) ? clamp(h2n_sc, 0.01, 64.0) : 1.0;\n";
+
+    if (!cn.inputs[0].is_pass_input) {
+      /* Unlinked Height: flat field, zero slope, alpha 1. */
+      body += "  vec4 h2n_out = vec4(0.5, 0.5, 1.0, 1.0);\n";
+      body += "  return " + convert_expr("h2n_out", VType::Color, cn.outputs[0]) + ";\n";
+      out += begin(0) + body + "}\n\n";
+      return;
+    }
+
+    const CInput &cin = cn.inputs[0];
+    const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+    const std::string sample_args = "nominal, " + std::to_string(pi.halo) + ", " +
+                                    std::to_string(int(pi.read)) + ", 1, " +
+                                    std::to_string(ext_x) + ", " + std::to_string(ext_y);
+    const bool directx = (cn.node->custom1 & 1) != 0;
+    const bool force_alpha = (cn.node->custom2 & 2) != 0;
+
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), vec2(max(params[0], 1.0), max(params[1], 1.0)));\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  #define BL_H2N_TAP(X, Y) bl_ts_sample_pixel_center(" + sampler +
+            ", vec2(X, Y), " + sample_args + ")\n";
+    body += "  float h2n_gx = 0.0;\n";
+    body += "  float h2n_gy = 0.0;\n";
+    body += "  for (int dy = -1; dy <= 1; dy++) {\n";
+    body += "    for (int dx = -1; dx <= 1; dx++) {\n";
+    body += "      if (dx == 0 && dy == 0) { continue; }\n";
+    body += "      float h2n_wx = float(dx) * float((dy == 0) ? 10 : 3);\n";
+    body += "      float h2n_wy = float(dy) * float((dx == 0) ? 10 : 3);\n";
+    body += "      float h2n_h = BL_H2N_TAP(float(center.x) + float(dx) * h2n_sc, "
+            "float(center.y) + float(dy) * h2n_sc).x;\n";
+    body += "      h2n_gx += h2n_wx * h2n_h;\n";
+    body += "      h2n_gy += h2n_wy * h2n_h;\n";
+    body += "    }\n";
+    body += "  }\n";
+    body += "  h2n_gx *= (1.0 / 32.0) * params[0] / h2n_sc;\n";
+    body += "  h2n_gy *= (1.0 / 32.0) * params[1] / h2n_sc;\n";
+    body += "  vec4 h2n_c = BL_H2N_TAP(float(center.x), float(center.y));\n";
+    body += "  #undef BL_H2N_TAP\n";
+    body += "  float h2n_nx = -h2n_it * h2n_gx;\n";
+    body += std::string("  float h2n_ny = ") + (directx ? "h2n_it * h2n_gy;\n" : "-h2n_it * h2n_gy;\n");
+    body += "  float h2n_len = sqrt(h2n_nx * h2n_nx + h2n_ny * h2n_ny + 1.0);\n";
+    body += "  float h2n_inv = h2n_len > 0.0 ? 1.0 / h2n_len : 1.0;\n";
+    body += "  vec3 h2n_rgb = vec3(h2n_nx * h2n_inv, h2n_ny * h2n_inv, h2n_inv) * 0.5 + 0.5;\n";
+    body += std::string("  float h2n_a = ") + (force_alpha ? "1.0;\n" : "h2n_c.a;\n");
+    body += "  vec4 h2n_out = vec4(h2n_rgb, h2n_a);\n";
+    body += "  return " + convert_expr("h2n_out", VType::Color, cn.outputs[0]) + ";\n";
+    out += begin(0) + body + "}\n\n";
+  }
+
+  /* Height to AO (PBR03): Global pass node. Mirrors `node_texture_height_to_ao_math.hh` in
+   * GLSL. The Height input is materialized whole and tapped bilinearly at pixel centers with
+   * the GPU04 border rules (Repeat when Tileable, Extend otherwise); Normal, Radius, Strength
+   * and Bias are read at the pixel center. N directions march S radial taps, each tap
+   * contributes its elevation tangent over the local surface plane of the optional Normal
+   * input, and the horizon of each direction is reduced through the angle Bias into an
+   * occlusion sine:
+   *   AO = clamp(1 - Strength * mean(sin(max(0, atan(horizon) - Bias))), 0, 1) */
+  void emit_height_to_ao_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.is_empty()) {
+      /* Material mode has no pixel grid: AO is 1 (unoccluded) as the diagnostic fallback
+       * (Cycles fails explicitly in intern/cycles/blender/shader.cpp). */
+      out += begin(0);
+      out += "  return " + convert_expr("1.0", VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    const bool directx = (cn.node->custom1 & 1) != 0;
+    const bool non_square = (cn.node->custom2 & texture_height_to_ao::NON_SQUARE_BIT) != 0;
+    const int samples = texture_height_to_ao::quality_samples(
+        (int(cn.node->custom1) & texture_height_to_ao::QUALITY_MASK) >>
+        texture_height_to_ao::QUALITY_SHIFT);
+    const int ray_steps = (cn.node->custom2 & texture_height_to_ao::GPU_OPTIMIZATION_BIT) != 0 ?
+                              texture_height_to_ao::kOptimizedRaySteps :
+                              texture_height_to_ao::kRaySteps;
+    const float height_depth = texture_height_to_ao::sanitize_height_depth(cn.node->custom3);
+
+    std::string decls;
+    const std::string normal =
+        (cn.inputs.size() > 1) ?
+            read_input(cn.inputs[1], VType::Color, "co", "h2ao_nrm", decls) :
+            std::string("vec4(0.5, 0.5, 1.0, 1.0)");
+    const std::string radius =
+        (cn.inputs.size() > 2) ?
+            read_input(cn.inputs[2], VType::Float, "co", "h2ao_rad", decls) :
+            glsl_float(texture_height_to_ao::kDefaultRadius);
+    const std::string strength =
+        (cn.inputs.size() > 3) ?
+            read_input(cn.inputs[3], VType::Float, "co", "h2ao_str", decls) :
+            glsl_float(texture_height_to_ao::kDefaultStrength);
+    const std::string bias =
+        (cn.inputs.size() > 4) ?
+            read_input(cn.inputs[4], VType::Float, "co", "h2ao_bias", decls) :
+            glsl_float(texture_height_to_ao::kDefaultBiasDeg);
+
+    if (!cn.inputs[0].is_pass_input) {
+      /* Unlinked Height: constant field, every tap matches the center, AO is 1. */
+      std::string body = decls;
+      body += "  return " + convert_expr("1.0", VType::Float, cn.outputs[0]) + ";\n";
+      out += begin(0) + body + "}\n\n";
+      return;
+    }
+
+    const CInput &cin = cn.inputs[0];
+    const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+    const std::string sample_args = "nominal, " + std::to_string(pi.halo) + ", " +
+                                    std::to_string(int(pi.read)) + ", 1, " +
+                                    std::to_string(ext_x) + ", " + std::to_string(ext_y);
+
+    std::string body;
+    body += decls;
+    body += "  float h2ao_rad = " + radius + ";\n";
+    body += "  h2ao_rad = (abs(h2ao_rad) < 1.0e38) ? clamp(h2ao_rad, 0.0, 64.0) : 1.0;\n";
+    body += "  float h2ao_str = " + strength + ";\n";
+    body += "  h2ao_str = (abs(h2ao_str) < 1.0e38) ? clamp(h2ao_str, 0.0, 100.0) : 1.0;\n";
+    body += "  float h2ao_bias = " + bias + ";\n";
+    body += "  h2ao_bias = (abs(h2ao_bias) < 1.0e38) ? clamp(h2ao_bias, 0.0, 89.0) : 30.0;\n";
+    body += "  vec2 h2ao_dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 h2ao_px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), h2ao_dims);\n";
+    body += "  ivec2 h2ao_center = ivec2(floor(h2ao_px + vec2(0.5)));\n";
+    body += "  #define BL_H2AO_TAP(X, Y) bl_ts_sample_pixel_center(" + sampler +
+            ", vec2(X, Y), " + sample_args + ")\n";
+    body += "  float h2ao_h0 = BL_H2AO_TAP(float(h2ao_center.x), float(h2ao_center.y)).x;\n";
+    body += "  vec3 h2ao_n = (" + normal + ").rgb * 2.0 - 1.0;\n";
+    body += std::string("  h2ao_n.y = ") + (directx ? "-h2ao_n.y" : "h2ao_n.y") + ";\n";
+    body += "  float h2ao_nlen = length(h2ao_n);\n";
+    body += "  h2ao_n = (h2ao_nlen > 1.0e-6 && abs(h2ao_nlen) < 1.0e38) ? (h2ao_n / h2ao_nlen) : "
+            "vec3(0.0, 0.0, 1.0);\n";
+    body += "  float h2ao_px_ok = h2ao_n.z > 1.0e-4 ? 1.0 : 0.0;\n";
+    body += "  float h2ao_gx = h2ao_px_ok * (-h2ao_n.x / max(h2ao_n.z, 1.0e-4));\n";
+    body += "  float h2ao_gy = h2ao_px_ok * (-h2ao_n.y / max(h2ao_n.z, 1.0e-4));\n";
+    body += "  float h2ao_tb = tan(radians(h2ao_bias));\n";
+    body += "  float h2ao_occ = 0.0;\n";
+    body += "  const int h2ao_n_dir = " + std::to_string(samples) + ";\n";
+    body += "  const int h2ao_steps = " + std::to_string(ray_steps) + ";\n";
+    body += "  for (int k = 0; k < h2ao_n_dir; k++) {\n";
+    body += "    float h2ao_ang = 6.28318530717958647692 * float(k) / float(h2ao_n_dir);\n";
+    body += "    vec2 h2ao_dir = vec2(cos(h2ao_ang), sin(h2ao_ang));\n";
+    body += "    float h2ao_hor = 0.0;\n";
+    body += "    for (int j = 1; j <= h2ao_steps; j++) {\n";
+    body += "      float h2ao_t = h2ao_rad * float(j) / float(h2ao_steps);\n";
+    body += "      vec2 h2ao_off = vec2(h2ao_dir.x * h2ao_t * h2ao_dims.x, h2ao_dir.y * h2ao_t * " +
+            std::string(non_square ? "h2ao_dims.x" : "h2ao_dims.y") + ");\n";
+    body += "      float h2ao_ht = BL_H2AO_TAP(float(h2ao_center.x) + h2ao_off.x, "
+            "float(h2ao_center.y) + h2ao_off.y).x;\n";
+    body += "      float h2ao_du = h2ao_off.x / h2ao_dims.x;\n";
+    body += "      float h2ao_dv = h2ao_off.y / h2ao_dims.y;\n";
+    body += "      float h2ao_dz = (h2ao_ht - h2ao_h0) * " + glsl_float(height_depth) +
+            " - (h2ao_gx * h2ao_du + h2ao_gy * h2ao_dv);\n";
+    body += "      float h2ao_tan = h2ao_t > 1.0e-6 ? h2ao_dz / h2ao_t : 0.0;\n";
+    body += "      h2ao_hor = max(h2ao_hor, h2ao_tan);\n";
+    body += "    }\n";
+    body += "    if (h2ao_hor > h2ao_tb) {\n";
+    body += "      float h2ao_te = (h2ao_hor - h2ao_tb) / (1.0 + h2ao_hor * h2ao_tb);\n";
+    body += "      h2ao_occ += (h2ao_te > 0.0) ? (h2ao_te / sqrt(1.0 + h2ao_te * h2ao_te)) : 0.0;\n";
+    body += "    }\n";
+    body += "  }\n";
+    body += "  #undef BL_H2AO_TAP\n";
+    body += "  float h2ao_ao = clamp(1.0 - h2ao_str * h2ao_occ / float(h2ao_n_dir), 0.0, 1.0);\n";
+    body += "  return " + convert_expr("h2ao_ao", VType::Float, cn.outputs[0]) + ";\n";
+    out += begin(0) + body + "}\n\n";
+  }
+
   /* Bilateral Blur filter (COM02): Global pass node. Every output pixel accumulates the
    * neighborhood of the materialized Color input with the shared COM01 spatial kernel
    * (`bl_ts_blur_weight`) times a Gaussian range weight `exp(-0.5 * (diff / sensitivity)^2)`.
@@ -6050,6 +6298,34 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     }
     if (node->type_legacy == TEX_NODE_GPU_TEST) {
       emit_gpu_test_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
+        node->type_legacy == TEX_NODE_VALUE_TO_NORMAL)
+    {
+      emit_height_to_normal_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_HEIGHT_TO_AO) {
+      emit_height_to_ao_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_NORMAL_TO_HEIGHT) {
+      /* Material code generation has no pixel grid; pass the normal through as a diagnostic
+       * fallback (Cycles fails explicitly in intern/cycles/blender/shader.cpp). */
+      if (cn.outputs.is_empty()) {
+        return;
+      }
+      std::string decls;
+      const std::string in_val =
+          cn.inputs.is_empty() ?
+              "vec4(0.5, 0.5, 1.0, 1.0)" :
+              read_input(cn.inputs[0], VType::Color, "co", "n2h_in", decls);
+      out += std::string(glsl_type_name(cn.outputs[0])) + " " + fn_name(idx, 0) + "(" +
+             fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
       return;
     }
     if (node->type_legacy == TEX_NODE_BLUR) {
@@ -7417,32 +7693,79 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         break;
       }
       case TEX_NODE_NORMAL_INTENSITY: {
-        fn(0,
-           "  vec4 c = " + vars[0] + ";\n"
-           "  float intensity = " + vars[1] + ";\n"
-           "  vec3 n = vec3((c.r * 2.0 - 1.0) * intensity, (c.g * 2.0 - 1.0) * intensity, "
-           "c.b * 2.0 - 1.0);\n"
-           "  float len = length(n);\n"
-           "  n = len > 0.0 ? n / len : vec3(0.0, 0.0, 1.0);\n"
-           "  return vec4(n * 0.5 + 0.5, c.a);\n");
+        using namespace texture_normal_intensity;
+        const bool directx_in = normal_format_is_directx(
+            node->custom2, NORMAL_INTENSITY_FORMAT_INPUT_BIT);
+        const bool directx_out = normal_format_is_directx(
+            node->custom2, NORMAL_INTENSITY_FORMAT_OUTPUT_BIT);
+        std::string body;
+        body += "  vec4 c = " + vars[0] + ";\n";
+        body += "  float intensity = " + vars[1] + ";\n";
+        body += "  vec3 n = c.rgb * 2.0 - 1.0;\n";
+        if (directx_in) {
+          body += "  n.y = -n.y;\n";
+        }
+        body += "  n.xy *= intensity;\n";
+        body += "  float l2 = dot(n, n);\n";
+        body += "  n = l2 > 1.0e-12 ? n * (1.0 / sqrt(l2)) : vec3(0.0, 0.0, 1.0);\n";
+        body += "  n = intensity == 0.0 ? vec3(0.0, 0.0, 1.0) : n;\n";
+        body += "  vec3 encoded = n * 0.5 + 0.5;\n";
+        if (directx_out) {
+          body += "  encoded.g = 1.0 - encoded.g;\n";
+        }
+        body += "  return vec4(encoded, c.a);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_NORMAL_FORMAT_CONVERT: {
+        using namespace texture_normal_format_convert;
+        const bool directx_source = normal_format_is_directx(
+            node->custom2, NORMAL_FORMAT_CONVERT_SOURCE_BIT);
+        const bool directx_target = normal_format_is_directx(
+            node->custom2, NORMAL_FORMAT_CONVERT_TARGET_BIT);
+        std::string body;
+        if (directx_source == directx_target) {
+          body += "  return " + vars[0] + ";\n";
+        }
+        else {
+          body += "  vec4 c = " + vars[0] + ";\n";
+          body += "  return vec4(c.r, 1.0 - c.g, c.b, c.a);\n";
+        }
+        fn(0, body);
         break;
       }
       case TEX_NODE_NORMAL_COMBINE: {
-        fn(0,
-           "  vec4 ca = " + vars[0] + ";\n"
-           "  vec4 cb = " + vars[1] + ";\n"
-           "  float strength = " + vars[2] + ";\n"
-           "  vec3 a = vec3(ca.r * 2.0 - 1.0, ca.g * 2.0 - 1.0, ca.b * 2.0 - 1.0);\n"
-           "  float la = dot(a, a);\n"
-           "  a = la > 1e-12 ? a * (1.0 / sqrt(la)) : vec3(0.0, 0.0, 1.0);\n"
-           "  vec3 b = vec3(cb.r * 2.0 - 1.0, cb.g * 2.0 - 1.0, cb.b * 2.0 - 1.0);\n"
-           "  float lb = dot(b, b);\n"
-           "  b = lb > 1e-12 ? b * (1.0 / sqrt(lb)) : vec3(0.0, 0.0, 1.0);\n"
-           "  float za = max(a.z, 1.0e-4);\n"
-           "  float zb = max(b.z, 1.0e-4);\n"
-           "  vec2 slope = a.xy / za + strength * (b.xy / zb);\n"
-           "  vec3 n = normalize(vec3(slope, 1.0));\n"
-           "  return vec4(n * 0.5 + 0.5, ca.a * cb.a);\n");
+        using namespace texture_normal_combine;
+        const bool directx_a = normal_format_is_directx(node->custom2,
+                                                         NORMAL_COMBINE_FORMAT_A_BIT);
+        const bool directx_b = normal_format_is_directx(node->custom2,
+                                                         NORMAL_COMBINE_FORMAT_B_BIT);
+        const bool directx_out = normal_format_is_directx(node->custom2,
+                                                           NORMAL_COMBINE_FORMAT_OUTPUT_BIT);
+        std::string body;
+        body += "  vec4 ca = " + vars[0] + ";\n";
+        body += "  vec4 cb = " + vars[1] + ";\n";
+        body += "  float strength = " + vars[2] + ";\n";
+        body += "  vec3 a = ca.rgb * 2.0 - 1.0;\n";
+        if (directx_a) {
+          body += "  a.y = -a.y;\n";
+        }
+        body += "  float la = dot(a, a);\n";
+        body += "  a = la > 1e-12 ? a * (1.0 / sqrt(la)) : vec3(0.0, 0.0, 1.0);\n";
+        body += "  vec3 b = cb.rgb * 2.0 - 1.0;\n";
+        if (directx_b) {
+          body += "  b.y = -b.y;\n";
+        }
+        body += "  float lb = dot(b, b);\n";
+        body += "  b = lb > 1e-12 ? b * (1.0 / sqrt(lb)) : vec3(0.0, 0.0, 1.0);\n";
+        body += "  vec2 slope = a.xy / max(a.z, 1.0e-4) + strength * (b.xy / max(b.z, 1.0e-4));\n";
+        body += "  float inv_len = 1.0 / sqrt(dot(slope, slope) + 1.0);\n";
+        body += "  vec3 encoded = vec3(slope.x * inv_len, slope.y * inv_len, inv_len) * 0.5 + 0.5;\n";
+        if (directx_out) {
+          body += "  encoded.g = 1.0 - encoded.g;\n";
+        }
+        body += "  return vec4(encoded, ca.a * cb.a);\n";
+        fn(0, body);
         break;
       }
       case TEX_NODE_LEVELS: {
@@ -7523,29 +7846,41 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         break;
       }
       case TEX_NODE_NORMAL_BLEND: {
-        const int mode = std::clamp(int(node->custom1), 0, 3);
+        using namespace texture_normal_blend;
+        const int mode = std::clamp(int(node->custom1), 0, NORMAL_BLEND_MODE_MAX - 1);
+        const bool directx_a = normal_format_is_directx(node->custom2, NORMAL_FORMAT_A_BIT);
+        const bool directx_b = normal_format_is_directx(node->custom2, NORMAL_FORMAT_B_BIT);
+        const bool directx_out = normal_format_is_directx(node->custom2, NORMAL_FORMAT_OUTPUT_BIT);
         std::string body;
-        body += "  vec3 a = " + vars[0] + ";\n";
-        body += "  vec3 b = " + vars[1] + ";\n";
-        body += "  float mask = " + vars[2] + ";\n";
-        body += "  float opacity = " + vars[3] + ";\n";
+        body += "  vec4 ca = " + vars[0] + ";\n";
+        body += "  vec4 cb = " + vars[1] + ";\n";
+        body += "  float factor = " + vars[2] + ";\n";
+        body += "  float mask = " + vars[3] + ";\n";
+        body += "  vec3 a = ca.rgb * 2.0 - 1.0;\n";
+        if (directx_a) {
+          body += "  a.y = -a.y;\n";
+        }
         body += "  float la = dot(a, a);\n";
         body += "  a = la > 1e-12 ? a * (1.0 / sqrt(la)) : vec3(0.0, 0.0, 1.0);\n";
+        body += "  vec3 b = cb.rgb * 2.0 - 1.0;\n";
+        if (directx_b) {
+          body += "  b.y = -b.y;\n";
+        }
         body += "  float lb = dot(b, b);\n";
         body += "  b = lb > 1e-12 ? b * (1.0 / sqrt(lb)) : vec3(0.0, 0.0, 1.0);\n";
-        body += "  float w = clamp(mask * opacity, 0.0, 1.0);\n";
-        if (mode == 3) {
+        body += "  float w = clamp(factor * mask, 0.0, 1.0);\n";
+        if (mode == NORMAL_BLEND_MIX) {
           body += "  vec3 r = mix(a, b, w);\n";
         }
         else {
           body += "  vec3 blended;\n";
-          if (mode == 1) {
+          if (mode == NORMAL_BLEND_REORIENTED) {
             body += "  vec3 t = a + vec3(0.0, 0.0, 1.0);\n";
             body += "  vec3 u = vec3(-b.x, -b.y, b.z);\n";
             body += "  float d = dot(t, u);\n";
             body += "  blended = t * d - u * t.z;\n";
           }
-          else if (mode == 2) {
+          else if (mode == NORMAL_BLEND_UDN) {
             body += "  blended = vec3(a.x + b.x, a.y + b.y, a.z);\n";
           }
           else {
@@ -7557,7 +7892,11 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         }
         body += "  float lr = dot(r, r);\n";
         body += "  r = lr > 1e-12 ? r * (1.0 / sqrt(lr)) : vec3(0.0, 0.0, 1.0);\n";
-        body += "  return r;\n";
+        body += "  vec3 encoded = r * 0.5 + 0.5;\n";
+        if (directx_out) {
+          body += "  encoded.g = 1.0 - encoded.g;\n";
+        }
+        body += "  return vec4(encoded, ca.a);\n";
         fn(0, body);
         break;
       }
@@ -7579,24 +7918,6 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         if (out_count > 1) {
           fn(1, body + "  return hb_hbg + hb_d * hb_w;\n");
         }
-        break;
-      }
-      case TEX_NODE_VALTONOR: {
-        std::string d;
-        const std::string v0 = read_input(cn.inputs[0], VType::Float, "co", "v0", d);
-        const std::string nabla = vars[1];
-        d += "  vec3 nco = co + vec3(" + nabla + ", 0.0, 0.0);\n";
-        const std::string nx = read_input(cn.inputs[0], VType::Float, "nco", "nx", d);
-        d += "  nco = co + vec3(0.0, " + nabla + ", 0.0);\n";
-        const std::string ny = read_input(cn.inputs[0], VType::Float, "nco", "ny", d);
-        d += "  nco = co + vec3(0.0, 0.0, " + nabla + ");\n";
-        const std::string nz = read_input(cn.inputs[0], VType::Float, "nco", "nz", d);
-        d += "  return vec3(" + v0 + " - " + nx + ", " + v0 + " - " + ny + ", " + v0 + " - " + nz +
-             ");\n";
-        out += begin_fn(0);
-        out += decls;
-        out += d;
-        out += "}\n\n";
         break;
       }
       case TEX_NODE_VALTORGB: {
@@ -8246,6 +8567,471 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     }
     body += "  return r;\n";
     return body;
+  }
+
+public:
+  /* PBR07 Normal to Height. The solver runs as compute stages inside one Global pass:
+   * slopes/divergence, multigrid restriction/prolongation and damped Jacobi sweeps,
+   * band downsampling, block statistics and the final Relief Balance application.
+   * The math mirrors node_texture_normal_to_height_math.hh operation by operation. */
+  std::string n2h_param(const int pbase, const int offset) const
+  {
+    return "params[" + std::to_string(pbase + offset) + "]";
+  }
+
+  std::string emit_normal_to_height_sliders(const CNode &cn) const
+  {
+    std::string out;
+    for (int i = 1; i <= 5; i++) {
+      const CInput in = cn.inputs.size() > size_t(i) ? cn.inputs[i] : CInput{};
+      out += emit_auto_levels_input_helper(in, "n2h_in" + std::to_string(i));
+    }
+    return out;
+  }
+
+  std::string generate_normal_to_height_slopes(const int pbase)
+  {
+    const CNode &cn = prog_.nodes[0];
+    const CInput in0 = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_auto_levels_input_helper(in0, "n2h_in0");
+    const std::string directx = n2h_param(pbase, TEX_N2H_DIRECTX);
+    out += R"GLSL(
+vec2 n2h_slopes_at(ivec2 px)
+{
+  vec4 v = n2h_in0(px);
+  float nx = v.r * 2.0 - 1.0;
+  float ny = v.g * 2.0 - 1.0;
+  float nz = v.b * 2.0 - 1.0;
+  if (!(abs(nx) < 1e30)) { nx = 0.0; }
+  if (!(abs(ny) < 1e30)) { ny = 0.0; }
+  if (!(abs(nz) < 1e30)) { nz = 1.0; }
+)GLSL";
+    out += "  if (" + directx + " > 0.5) { ny = -ny; }\n";
+    out += R"GLSL(
+  float len2 = nx * nx + ny * ny + nz * nz;
+  if (len2 > 1e-12) {
+    float inv_len = inversesqrt(len2);
+    nx *= inv_len;
+    ny *= inv_len;
+    nz *= inv_len;
+  }
+  else {
+    nx = 0.0;
+    ny = 0.0;
+    nz = 1.0;
+  }
+  float denom = max(nz, 1e-3);
+  return clamp(vec2(-nx / denom, -ny / denom), vec2(-64.0), vec2(64.0));
+}
+void main()
+{
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));
+  if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+  int w = dims.x;
+  int h = dims.y;
+  int x = gid.x;
+  int y = gid.y;
+)GLSL";
+    out += "  bool tile = " + n2h_param(pbase, TEX_N2H_TILE) + " > 0.5;\n";
+    out += R"GLSL(
+  float dx = 0.0;
+  if (w > 1) {
+    if (tile) {
+      int xl = (x - 1 + w) % w;
+      int xr = (x + 1) % w;
+      dx = 0.5 * (n2h_slopes_at(ivec2(xr, y)).x - n2h_slopes_at(ivec2(xl, y)).x);
+    }
+    else if (x == 0) {
+      dx = 0.5 * (n2h_slopes_at(ivec2(x, y)).x + n2h_slopes_at(ivec2(1, y)).x);
+    }
+    else if (x == w - 1) {
+      dx = -0.5 * (n2h_slopes_at(ivec2(x - 1, y)).x + n2h_slopes_at(ivec2(x, y)).x);
+    }
+    else {
+      dx = 0.5 * (n2h_slopes_at(ivec2(x + 1, y)).x - n2h_slopes_at(ivec2(x - 1, y)).x);
+    }
+  }
+  float dy = 0.0;
+  if (h > 1) {
+    if (tile) {
+      int yl = (y - 1 + h) % h;
+      int yr = (y + 1) % h;
+      dy = 0.5 * (n2h_slopes_at(ivec2(x, yr)).y - n2h_slopes_at(ivec2(x, yl)).y);
+    }
+    else if (y == 0) {
+      dy = 0.5 * (n2h_slopes_at(ivec2(x, y)).y + n2h_slopes_at(ivec2(x, 1)).y);
+    }
+    else if (y == h - 1) {
+      dy = -0.5 * (n2h_slopes_at(ivec2(x, y - 1)).y + n2h_slopes_at(ivec2(x, y)).y);
+    }
+    else {
+      dy = 0.5 * (n2h_slopes_at(ivec2(x, y + 1)).y - n2h_slopes_at(ivec2(x, y - 1)).y);
+    }
+  }
+  imageStore(img_output0, gid, vec4(-(dx + dy), 0.0, 0.0, 0.0));
+}
+)GLSL";
+    return out;
+  }
+
+  static std::string n2h_axis_helpers()
+  {
+    return R"GLSL(
+int n2h_axis_idx(int n, int i, int off, bool wrap)
+{
+  if (n <= 1) { return 0; }
+  int v = i + off;
+  if (wrap) {
+    if (v < 0) { v += n; }
+    else if (v >= n) { v -= n; }
+    return v;
+  }
+  return clamp(v, 0, n - 1);
+}
+int n2h_axis_deg(int n, int i, bool wrap)
+{
+  return 2;
+}
+)GLSL";
+  }
+
+  std::string generate_normal_to_height_relax(const int pbase)
+  {
+    std::string out = n2h_axis_helpers();
+    out += "void main()\n{\n";
+    out += "  int l = n2h_level;\n";
+    out += "  int w = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM) +
+           " + 2 * l] + 0.5);\n";
+    out += "  int h = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM + 1) +
+           " + 2 * l] + 0.5);\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  if (gid.x >= w || gid.y >= h) { return; }\n";
+    out += "  int x = gid.x;\n";
+    out += "  int y = gid.y;\n";
+    out += "  bool tile = " + n2h_param(pbase, TEX_N2H_TILE) + " > 0.5;\n";
+    out += "  float omega = " + n2h_param(pbase, TEX_N2H_OMEGA) + ";\n";
+    out += "  int xl = n2h_axis_idx(w, x, -1, tile);\n";
+    out += "  int xr = n2h_axis_idx(w, x, 1, tile);\n";
+    out += "  int yl = n2h_axis_idx(h, y, -1, tile);\n";
+    out += "  int yr = n2h_axis_idx(h, y, 1, tile);\n";
+    out += "  float u = texelFetch(img_src0, ivec2(x, y), 0).x;\n";
+    out += "  float sum = texelFetch(img_src0, ivec2(xl, y), 0).x + "
+           "texelFetch(img_src0, ivec2(xr, y), 0).x + "
+           "texelFetch(img_src0, ivec2(x, yl), 0).x + "
+           "texelFetch(img_src0, ivec2(x, yr), 0).x;\n";
+    out += "  float deg = float(n2h_axis_deg(w, x, tile) + n2h_axis_deg(h, y, tile));\n";
+    out += "  float b = texelFetch(img_src1, ivec2(x, y), 0).x;\n";
+    out += "  float v = u + omega * ((b + sum - deg * u) / deg);\n";
+    out += "  imageStore(img_output0, gid, vec4(v, 0.0, 0.0, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  std::string generate_normal_to_height_restrict(const int pbase)
+  {
+    std::string out = n2h_axis_helpers();
+    out += R"GLSL(
+float n2h_residual(int fw, int fh, int x, int y, bool wrap)
+{
+  int xl = n2h_axis_idx(fw, x, -1, wrap);
+  int xr = n2h_axis_idx(fw, x, 1, wrap);
+  int yl = n2h_axis_idx(fh, y, -1, wrap);
+  int yr = n2h_axis_idx(fh, y, 1, wrap);
+  float u = texelFetch(img_src0, ivec2(x, y), 0).x;
+  float sum = texelFetch(img_src0, ivec2(xl, y), 0).x +
+              texelFetch(img_src0, ivec2(xr, y), 0).x +
+              texelFetch(img_src0, ivec2(x, yl), 0).x +
+              texelFetch(img_src0, ivec2(x, yr), 0).x;
+  float deg = float(n2h_axis_deg(fw, x, wrap) + n2h_axis_deg(fh, y, wrap));
+  float b = texelFetch(img_src1, ivec2(x, y), 0).x;
+  return b - (deg * u - sum);
+}
+)GLSL";
+    out += "void main()\n{\n";
+    out += "  int l = n2h_level;\n";
+    out += "  int fw = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM) +
+           " + 2 * l] + 0.5);\n";
+    out += "  int fh = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM + 1) +
+           " + 2 * l] + 0.5);\n";
+    out += "  int cw = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM) +
+           " + 2 * (l + 1)] + 0.5);\n";
+    out += "  int ch = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM + 1) +
+           " + 2 * (l + 1)] + 0.5);\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  if (gid.x >= cw || gid.y >= ch) { return; }\n";
+    out += "  int cx = gid.x;\n";
+    out += "  int cy = gid.y;\n";
+    out += "  bool tile = " + n2h_param(pbase, TEX_N2H_TILE) + " > 0.5;\n";
+    out += "  int y0 = tile ? ((2 * cy) % fh) : min(2 * cy, fh - 1);\n";
+    out += "  int y1 = tile ? ((2 * cy + 1) % fh) : min(2 * cy + 1, fh - 1);\n";
+    out += "  int x0 = tile ? ((2 * cx) % fw) : min(2 * cx, fw - 1);\n";
+    out += "  int x1 = tile ? ((2 * cx + 1) % fw) : min(2 * cx + 1, fw - 1);\n";
+    out += "  float r00 = n2h_residual(fw, fh, x0, y0, tile);\n";
+    out += "  float r10 = n2h_residual(fw, fh, x1, y0, tile);\n";
+    out += "  float r01 = n2h_residual(fw, fh, x0, y1, tile);\n";
+    out += "  float r11 = n2h_residual(fw, fh, x1, y1, tile);\n";
+    out += "  float factor = (float(fw) / float(cw)) * (float(fh) / float(ch));\n";
+    out += "  float val = (r00 + r10 + r01 + r11) * 0.25 * factor;\n";
+    out += "  imageStore(img_output0, gid, vec4(val, 0.0, 0.0, 0.0));\n";
+    out += "  imageStore(img_output1, gid, vec4(0.0, 0.0, 0.0, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  std::string generate_normal_to_height_prolong(const int pbase)
+  {
+    std::string out;
+    out += "void main()\n{\n";
+    out += "  int l = n2h_level;\n";
+    out += "  int fw = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM) +
+           " + 2 * l] + 0.5);\n";
+    out += "  int fh = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM + 1) +
+           " + 2 * l] + 0.5);\n";
+    out += "  int cw = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM) +
+           " + 2 * (l + 1)] + 0.5);\n";
+    out += "  int ch = int(params[" + std::to_string(pbase + TEX_N2H_LEVEL_DIM + 1) +
+           " + 2 * (l + 1)] + 0.5);\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  if (gid.x >= fw || gid.y >= fh) { return; }\n";
+    out += "  int x = gid.x;\n";
+    out += "  int y = gid.y;\n";
+    out += "  bool tile = " + n2h_param(pbase, TEX_N2H_TILE) + " > 0.5;\n";
+    out += "  float yy = (float(y) + 0.5) * float(ch) / float(fh) - 0.5;\n";
+    out += "  float fy = yy - floor(yy);\n";
+    out += "  int y0 = int(floor(yy));\n";
+    out += "  if (tile) { y0 = ((y0 % ch) + ch) % ch; } else { y0 = clamp(y0, 0, ch - 1); }\n";
+    out += "  int y1 = tile ? ((y0 + 1) % ch) : min(y0 + 1, ch - 1);\n";
+    out += "  float xx = (float(x) + 0.5) * float(cw) / float(fw) - 0.5;\n";
+    out += "  float fx = xx - floor(xx);\n";
+    out += "  int x0 = int(floor(xx));\n";
+    out += "  if (tile) { x0 = ((x0 % cw) + cw) % cw; } else { x0 = clamp(x0, 0, cw - 1); }\n";
+    out += "  int x1 = tile ? ((x0 + 1) % cw) : min(x0 + 1, cw - 1);\n";
+    out += "  float c00 = texelFetch(img_src1, ivec2(x0, y0), 0).x;\n";
+    out += "  float c10 = texelFetch(img_src1, ivec2(x1, y0), 0).x;\n";
+    out += "  float c01 = texelFetch(img_src1, ivec2(x0, y1), 0).x;\n";
+    out += "  float c11 = texelFetch(img_src1, ivec2(x1, y1), 0).x;\n";
+    out += "  float val = (c00 * (1.0 - fx) + c10 * fx) * (1.0 - fy) + "
+           "(c01 * (1.0 - fx) + c11 * fx) * fy;\n";
+    out += "  float old = texelFetch(img_src0, ivec2(x, y), 0).x;\n";
+    out += "  imageStore(img_output0, gid, vec4(old + val, 0.0, 0.0, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  std::string generate_normal_to_height_downsample(const int pbase)
+  {
+    std::string out;
+    out += "void main()\n{\n";
+    out += "  int l = n2h_level;\n";
+    out += "  int sw = int(params[" + std::to_string(pbase + TEX_N2H_BAND_DIM) +
+           " + 2 * (l - 1)] + 0.5);\n";
+    out += "  int sh = int(params[" + std::to_string(pbase + TEX_N2H_BAND_DIM + 1) +
+           " + 2 * (l - 1)] + 0.5);\n";
+    out += "  int dw = int(params[" + std::to_string(pbase + TEX_N2H_BAND_DIM) +
+           " + 2 * l] + 0.5);\n";
+    out += "  int dh = int(params[" + std::to_string(pbase + TEX_N2H_BAND_DIM + 1) +
+           " + 2 * l] + 0.5);\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  if (gid.x >= dw || gid.y >= dh) { return; }\n";
+    out += "  int cx = gid.x;\n";
+    out += "  int cy = gid.y;\n";
+    out += "  bool tile = " + n2h_param(pbase, TEX_N2H_TILE) + " > 0.5;\n";
+    out += "  int y0 = tile ? ((2 * cy) % sh) : min(2 * cy, sh - 1);\n";
+    out += "  int y1 = tile ? ((2 * cy + 1) % sh) : min(2 * cy + 1, sh - 1);\n";
+    out += "  int x0 = tile ? ((2 * cx) % sw) : min(2 * cx, sw - 1);\n";
+    out += "  int x1 = tile ? ((2 * cx + 1) % sw) : min(2 * cx + 1, sw - 1);\n";
+    out += "  float sum = texelFetch(img_src0, ivec2(x0, y0), 0).x + "
+           "texelFetch(img_src0, ivec2(x1, y0), 0).x + "
+           "texelFetch(img_src0, ivec2(x0, y1), 0).x + "
+           "texelFetch(img_src0, ivec2(x1, y1), 0).x;\n";
+    out += "  imageStore(img_output0, gid, vec4(sum * 0.25, 0.0, 0.0, 0.0));\n";
+    out += "}\n";
+    return out;
+  }
+
+  std::string emit_normal_to_height_balanced_helpers(const int pbase) const
+  {
+    std::string out = R"GLSL(
+float n2h_sanitize_weight(float w)
+{
+  if (!(abs(w) < 1e30)) { return 0.5; }
+  return clamp(w, 0.0, 1.0);
+}
+float n2h_sanitize_opacity(float v)
+{
+  if (!(abs(v) < 1e30)) { return 1.0; }
+  return clamp(v, 0.0, 1.0);
+}
+float n2h_sanitize_midlevel(float v)
+{
+  if (!(abs(v) < 1e30)) { return 0.5; }
+  return clamp(v, -10.0, 10.0);
+}
+float n2h_sample_band(sampler2D src, int cw, int ch, int px, int py, bool tile)
+{
+  float W = max(params[0], 1.0);
+  float H = max(params[1], 1.0);
+  float xx = (float(px) + 0.5) * float(cw) / W - 0.5;
+  float yy = (float(py) + 0.5) * float(ch) / H - 0.5;
+  float fx = xx - floor(xx);
+  float fy = yy - floor(yy);
+  int x0 = int(floor(xx));
+  int y0 = int(floor(yy));
+  if (tile) {
+    x0 = ((x0 % cw) + cw) % cw;
+    y0 = ((y0 % ch) + ch) % ch;
+  }
+  else {
+    x0 = clamp(x0, 0, cw - 1);
+    y0 = clamp(y0, 0, ch - 1);
+  }
+  int x1 = tile ? ((x0 + 1) % cw) : min(x0 + 1, cw - 1);
+  int y1 = tile ? ((y0 + 1) % ch) : min(y0 + 1, ch - 1);
+  float c00 = texelFetch(src, ivec2(x0, y0), 0).x;
+  float c10 = texelFetch(src, ivec2(x1, y0), 0).x;
+  float c01 = texelFetch(src, ivec2(x0, y1), 0).x;
+  float c11 = texelFetch(src, ivec2(x1, y1), 0).x;
+  return (c00 * (1.0 - fx) + c10 * fx) * (1.0 - fy) +
+         (c01 * (1.0 - fx) + c11 * fx) * fy;
+}
+float n2h_balanced_at(ivec2 px)
+{
+  bool tile = )GLSL";
+    out += n2h_param(pbase, TEX_N2H_TILE) + " > 0.5;\n";
+    out += "  int b2w = int(" + n2h_param(pbase, TEX_N2H_BAND_DIM + 4) + " + 0.5);\n";
+    out += "  int b2h = int(" + n2h_param(pbase, TEX_N2H_BAND_DIM + 5) + " + 0.5);\n";
+    out += "  int b4w = int(" + n2h_param(pbase, TEX_N2H_BAND_DIM + 8) + " + 0.5);\n";
+    out += "  int b4h = int(" + n2h_param(pbase, TEX_N2H_BAND_DIM + 9) + " + 0.5);\n";
+    out += "  float h = texelFetch(img_src0, px, 0).x;\n";
+    out += "  float m = n2h_sample_band(img_src1, b2w, b2h, px.x, px.y, tile);\n";
+    out += "  float lo = n2h_sample_band(img_src2, b4w, b4h, px.x, px.y, tile);\n";
+    out += "  float wl = n2h_sanitize_weight(n2h_in1(px).x);\n";
+    out += "  float wm = n2h_sanitize_weight(n2h_in2(px).x);\n";
+    out += "  float wh = n2h_sanitize_weight(n2h_in3(px).x);\n";
+    out += "  return 2.0 * wl * lo + 2.0 * wm * (m - lo) + 2.0 * wh * (h - m);\n";
+    out += "}\n";
+    return out;
+  }
+
+  std::string generate_normal_to_height_block_stats(const int pbase)
+  {
+    const CNode &cn = prog_.nodes[0];
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_normal_to_height_sliders(cn);
+    out += emit_normal_to_height_balanced_helpers(pbase);
+    out += R"GLSL(
+void main()
+{
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));
+  ivec2 blocks = ivec2((dims.x + 7) / 8, (dims.y + 7) / 8);
+  if (gid.x >= blocks.x || gid.y >= blocks.y) { return; }
+  float sum = 0.0;
+  float mn = 1e30;
+  float mx = -1e30;
+  for (int ly = 0; ly < 8; ly++) {
+    int py = gid.y * 8 + ly;
+    if (py >= dims.y) { break; }
+    for (int lx = 0; lx < 8; lx++) {
+      int px = gid.x * 8 + lx;
+      if (px >= dims.x) { break; }
+      float hb = n2h_balanced_at(ivec2(px, py));
+      sum += hb;
+      mn = min(mn, hb);
+      mx = max(mx, hb);
+    }
+  }
+  imageStore(img_output0, gid, vec4(sum, 0.0, 0.0, 0.0));
+  imageStore(img_output1, gid, vec4(mn, 0.0, 0.0, 0.0));
+  imageStore(img_output2, gid, vec4(mx, 0.0, 0.0, 0.0));
+}
+)GLSL";
+    return out;
+  }
+
+  std::string generate_normal_to_height_finalize(const int pbase)
+  {
+    std::string out = R"GLSL(
+void main()
+{
+  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+  if (gid.x != 0 || gid.y != 0) { return; }
+  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));
+  ivec2 blocks = ivec2((dims.x + 7) / 8, (dims.y + 7) / 8);
+  float sum = 0.0;
+  float mn = 1e30;
+  float mx = -1e30;
+  for (int by = 0; by < blocks.y; by++) {
+    for (int bx = 0; bx < blocks.x; bx++) {
+      ivec2 bp = ivec2(bx, by);
+      sum += texelFetch(img_src0, bp, 0).x;
+      mn = min(mn, texelFetch(img_src1, bp, 0).x);
+      mx = max(mx, texelFetch(img_src2, bp, 0).x);
+    }
+  }
+  float count = float(dims.x) * float(dims.y);
+  float mean = (count > 0.0) ? (sum / count) : 0.0;
+)GLSL";
+    out += "  bool normalize = " + n2h_param(pbase, TEX_N2H_NORMALIZE) + " > 0.5;\n";
+    out += R"GLSL(
+  float scale = 1.0;
+  if (normalize) {
+    float radius = max(abs(mn - mean), abs(mx - mean));
+    scale = (radius > 1e-6) ? (0.5 / radius) : 0.0;
+  }
+  imageStore(img_output0, ivec2(0), vec4(mean, scale, mn, mx));
+}
+)GLSL";
+    return out;
+  }
+
+  std::string generate_normal_to_height_apply(const int pbase,
+                                              const std::vector<PassOutputSpec> &outputs)
+  {
+    const CNode &cn = prog_.nodes[0];
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    out += emit_normal_to_height_sliders(cn);
+    out += emit_normal_to_height_balanced_helpers(pbase);
+    out += "void main()\n{\n";
+    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
+    out += "  float hb = n2h_balanced_at(gid);\n";
+    out += "  vec4 st = texelFetch(img_src3, ivec2(0, 0), 0);\n";
+    out += "  float mean = st.x;\n";
+    out += "  float scale = st.y;\n";
+    out += "  float op = n2h_sanitize_opacity(n2h_in4(gid).x);\n";
+    out += "  float mid = n2h_sanitize_midlevel(n2h_in5(gid).x);\n";
+    out += "  float value = mid + op * scale * (hb - mean);\n";
+    out += "  if (!(abs(value) < 1e30)) { value = mid; }\n";
+    out += "  float n2h_val = value;\n";
+    for (size_t k = 0; k < outputs.size(); k++) {
+      const PassOutputSpec &spec = outputs[k];
+      std::string expr = "n2h_val";
+      if (spec.is_target) {
+        if (spec.source_type != spec.target_channel) {
+          expr = convert_expr(expr, spec.source_type, spec.target_channel);
+        }
+        expr = convert_expr(expr, spec.target_channel, VType::Color);
+      }
+      else {
+        expr = convert_expr(expr, spec.source_type, VType::Color);
+      }
+      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
+    }
+    out += "}\n";
+    return out;
   }
 
   static bool use_third_input(const int op)
@@ -8918,6 +9704,9 @@ ShaderCacheEntry *acquire_shader(const std::string &glsl,
   info.local_group_size(8, 8, 1);
   if (glsl.find("tex_row_offset") != std::string::npos) {
     info.push_constant(gpu::shader::Type::int_t, "tex_row_offset");
+  }
+  if (glsl.find("n2h_level") != std::string::npos) {
+    info.push_constant(gpu::shader::Type::int_t, "n2h_level");
   }
   info.compute_source_generated = glsl;
 
@@ -10142,6 +10931,435 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         continue;
       }
+      const bool n2h_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
+                            pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
+                            pass.nodes[0] < int(plan_nodes.size()) &&
+                            plan_nodes[size_t(pass.nodes[0])] != nullptr &&
+                            plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+                                TEX_NODE_NORMAL_TO_HEIGHT;
+      if (n2h_pass) {
+        /* Normal to Height (PBR07): compute stages inside one Global pass.
+         * Slopes/divergence, multigrid V-cycles, band downsampling, block statistics,
+         * normalization and final Relief Balance application. */
+        const bNode *n2h_node = plan_nodes[size_t(pass.nodes[0])];
+        const int n2h_w = std::max(options.width, 1);
+        const int n2h_h = std::max(options.height, 1);
+        std::vector<int> n2h_lw;
+        std::vector<int> n2h_lh;
+        {
+          int w = n2h_w;
+          int h = n2h_h;
+          while (true) {
+            n2h_lw.push_back(w);
+            n2h_lh.push_back(h);
+            if (std::max(w, h) <= 2) {
+              break;
+            }
+            w = std::max(1, (w + 1) / 2);
+            h = std::max(1, (h + 1) / 2);
+          }
+        }
+        const int n2h_levels = int(n2h_lw.size());
+        if (n2h_levels > TEX_N2H_MAX_LEVELS) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Normal to Height domain exceeds supported multigrid depth";
+          allocator.abort();
+          success = false;
+          break;
+        }
+        int n2h_bw[5];
+        int n2h_bh[5];
+        n2h_bw[0] = n2h_w;
+        n2h_bh[0] = n2h_h;
+        for (int k = 1; k < 5; k++) {
+          n2h_bw[k] = std::max(1, (n2h_bw[k - 1] + 1) / 2);
+          n2h_bh[k] = std::max(1, (n2h_bh[k - 1] + 1) / 2);
+        }
+        Vector<float> n2h_params = builder.params;
+        const int n2h_rel_base = int(n2h_params.size());
+        const int n2h_pbase = TEX_GPU_PARAM_BASE + n2h_rel_base;
+        n2h_params.resize(size_t(n2h_rel_base + TEX_N2H_PARAM_COUNT), 0.0f);
+        n2h_params[size_t(n2h_rel_base + TEX_N2H_LEVELS)] = float(n2h_levels);
+        n2h_params[size_t(n2h_rel_base + TEX_N2H_TILE)] =
+            (n2h_node->custom2 & TEX_TILE_ON) ? 1.0f : 0.0f;
+        n2h_params[size_t(n2h_rel_base + TEX_N2H_OMEGA)] = 0.9f;
+        /* custom2 bit 1 mirrors texture_normal_to_height::RELIEF_NORMALIZE. */
+        n2h_params[size_t(n2h_rel_base + TEX_N2H_NORMALIZE)] =
+            (n2h_node->custom2 & 0x2) ? 1.0f : 0.0f;
+        n2h_params[size_t(n2h_rel_base + TEX_N2H_DIRECTX)] =
+            (n2h_node->custom1 & 1) ? 1.0f : 0.0f;
+        for (int l = 0; l < n2h_levels; l++) {
+          n2h_params[size_t(n2h_rel_base + TEX_N2H_LEVEL_DIM + 2 * l)] =
+              float(n2h_lw[size_t(l)]);
+          n2h_params[size_t(n2h_rel_base + TEX_N2H_LEVEL_DIM + 2 * l + 1)] =
+              float(n2h_lh[size_t(l)]);
+        }
+        for (int k = 0; k <= 4; k++) {
+          n2h_params[size_t(n2h_rel_base + TEX_N2H_BAND_DIM + 2 * k)] = float(n2h_bw[k]);
+          n2h_params[size_t(n2h_rel_base + TEX_N2H_BAND_DIM + 2 * k + 1)] = float(n2h_bh[k]);
+        }
+        std::vector<float> n2h_buffer;
+        fill_param_buffer(options, n2h_params, n2h_buffer);
+
+        CodeGenerator gen_slopes(builder);
+        const std::string glsl_slopes = gen_slopes.generate_normal_to_height_slopes(n2h_pbase);
+        CodeGenerator gen_relax(builder);
+        const std::string glsl_relax = gen_relax.generate_normal_to_height_relax(n2h_pbase);
+        CodeGenerator gen_restrict(builder);
+        const std::string glsl_restrict = gen_restrict.generate_normal_to_height_restrict(
+            n2h_pbase);
+        CodeGenerator gen_prolong(builder);
+        const std::string glsl_prolong = gen_prolong.generate_normal_to_height_prolong(
+            n2h_pbase);
+        CodeGenerator gen_downsample(builder);
+        const std::string glsl_downsample = gen_downsample.generate_normal_to_height_downsample(
+            n2h_pbase);
+        CodeGenerator gen_block(builder);
+        const std::string glsl_block = gen_block.generate_normal_to_height_block_stats(
+            n2h_pbase);
+        CodeGenerator gen_final(builder);
+        const std::string glsl_final = gen_final.generate_normal_to_height_finalize(n2h_pbase);
+        CodeGenerator gen_apply(builder);
+        const std::string glsl_apply = gen_apply.generate_normal_to_height_apply(n2h_pbase,
+                                                                                 outputs);
+        stats.nodes_evaluated += int(builder.nodes.size());
+
+        const int n2h_pass_count = int(builder.pass_inputs.size());
+        auto get_shader = [&](const std::string &src,
+                              const int targets,
+                              const int images,
+                              const int passes,
+                              ShaderCacheEntry *&entry) -> bool {
+          bool hit = false;
+          entry = acquire_shader(
+              src, targets, images, passes, stats, hit, r_fallback, r_error);
+          if (entry == nullptr) {
+            return false;
+          }
+          if (!hit) {
+            compiled_any = true;
+          }
+          return true;
+        };
+        ShaderCacheEntry *e_slopes = nullptr;
+        ShaderCacheEntry *e_relax = nullptr;
+        ShaderCacheEntry *e_restrict = nullptr;
+        ShaderCacheEntry *e_prolong = nullptr;
+        ShaderCacheEntry *e_downsample = nullptr;
+        ShaderCacheEntry *e_block = nullptr;
+        ShaderCacheEntry *e_final = nullptr;
+        ShaderCacheEntry *e_apply = nullptr;
+        if (!get_shader(glsl_slopes, 1, 0, n2h_pass_count, e_slopes) ||
+            !get_shader(glsl_relax, 1, 2, 0, e_relax) ||
+            !get_shader(glsl_restrict, 2, 2, 0, e_restrict) ||
+            !get_shader(glsl_prolong, 1, 2, 0, e_prolong) ||
+            !get_shader(glsl_downsample, 1, 1, 0, e_downsample) ||
+            !get_shader(glsl_block, 3, 3, n2h_pass_count, e_block) ||
+            !get_shader(glsl_final, 1, 3, 0, e_final) ||
+            !get_shader(glsl_apply, int(outputs.size()), 4, n2h_pass_count, e_apply))
+        {
+          allocator.abort();
+          success = false;
+          break;
+        }
+
+        gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(n2h_buffer.size() * sizeof(float),
+                                                          n2h_buffer.data(),
+                                                          GPU_USAGE_STATIC,
+                                                          "tex_n2h_params");
+        if (ssbo == nullptr) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Failed to create GPU parameter buffer";
+          allocator.abort();
+          success = false;
+          break;
+        }
+
+        std::vector<gpu::Texture *> n2h_textures;
+        auto make_tex = [&](const char *name, const int tw, const int th) -> gpu::Texture * {
+          gpu::Texture *tex = GPU_texture_create_2d(name,
+                                                    uint(tw),
+                                                    uint(th),
+                                                    1,
+                                                    gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                                    GPU_TEXTURE_USAGE_GENERAL,
+                                                    nullptr);
+          if (tex != nullptr) {
+            n2h_textures.push_back(tex);
+          }
+          return tex;
+        };
+        std::vector<gpu::Texture *> n2h_u0(size_t(n2h_levels), nullptr);
+        std::vector<gpu::Texture *> n2h_u1(size_t(n2h_levels), nullptr);
+        std::vector<gpu::Texture *> n2h_rhs(size_t(n2h_levels), nullptr);
+        const float n2h_zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        bool n2h_ok = true;
+        for (int l = 0; l < n2h_levels && n2h_ok; l++) {
+          const int lw = n2h_lw[size_t(l)];
+          const int lh = n2h_lh[size_t(l)];
+          n2h_u0[size_t(l)] = make_tex("tex_n2h_u", lw, lh);
+          n2h_u1[size_t(l)] = make_tex("tex_n2h_tmp", lw, lh);
+          n2h_rhs[size_t(l)] = make_tex("tex_n2h_rhs", lw, lh);
+          if (n2h_u0[size_t(l)] == nullptr || n2h_u1[size_t(l)] == nullptr ||
+              n2h_rhs[size_t(l)] == nullptr)
+          {
+            n2h_ok = false;
+            break;
+          }
+          GPU_texture_clear(n2h_u0[size_t(l)], GPU_DATA_FLOAT, n2h_zero);
+        }
+        gpu::Texture *n2h_band[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+        for (int k = 1; k < 5 && n2h_ok; k++) {
+          n2h_band[k] = make_tex("tex_n2h_band", n2h_bw[k], n2h_bh[k]);
+          if (n2h_band[k] == nullptr) {
+            n2h_ok = false;
+          }
+        }
+        const int n2h_block_w = (n2h_w + 7) / 8;
+        const int n2h_block_h = (n2h_h + 7) / 8;
+        gpu::Texture *n2h_block[3] = {nullptr, nullptr, nullptr};
+        for (int k = 0; k < 3 && n2h_ok; k++) {
+          n2h_block[k] = make_tex("tex_n2h_block", n2h_block_w, n2h_block_h);
+          if (n2h_block[k] == nullptr) {
+            n2h_ok = false;
+          }
+        }
+        gpu::Texture *n2h_stats = nullptr;
+        if (n2h_ok) {
+          n2h_stats = make_tex("tex_n2h_stats", 1, 1);
+          if (n2h_stats == nullptr) {
+            n2h_ok = false;
+          }
+        }
+        if (!n2h_ok) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Normal to Height scratch texture allocation failed";
+        }
+
+        auto n2h_barrier = []() {
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+        };
+        auto bind_pass_inputs = [&](ShaderCacheEntry *entry) -> bool {
+          for (int i = 0; i < n2h_pass_count; i++) {
+            const int image_id = builder.pass_inputs[i].plan_image;
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
+            if (tex == nullptr) {
+              return false;
+            }
+            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                             entry->pass_sampler_bindings[i]);
+          }
+          return true;
+        };
+        auto dispatch_relax = [&](const int l,
+                                  gpu::Texture *src,
+                                  gpu::Texture *rhs,
+                                  gpu::Texture *dst) -> bool {
+          GPU_shader_bind(e_relax->shader);
+          GPU_storagebuf_bind(ssbo, e_relax->ssbo_binding);
+          GPU_texture_bind(src, e_relax->sampler_bindings[0]);
+          GPU_texture_bind(rhs, e_relax->sampler_bindings[1]);
+          GPU_texture_image_bind(dst, e_relax->image_bindings[0]);
+          GPU_shader_uniform_1i(e_relax->shader, "n2h_level", l);
+          GPU_compute_dispatch(e_relax->shader,
+                               (uint(n2h_lw[size_t(l)]) + 7) / 8,
+                               (uint(n2h_lh[size_t(l)]) + 7) / 8,
+                               1);
+          GPU_shader_unbind();
+          n2h_barrier();
+          return true;
+        };
+        auto dispatch_restrict = [&](const int l) -> bool {
+          GPU_shader_bind(e_restrict->shader);
+          GPU_storagebuf_bind(ssbo, e_restrict->ssbo_binding);
+          GPU_texture_bind(n2h_u0[size_t(l)], e_restrict->sampler_bindings[0]);
+          GPU_texture_bind(n2h_rhs[size_t(l)], e_restrict->sampler_bindings[1]);
+          GPU_texture_image_bind(n2h_rhs[size_t(l + 1)], e_restrict->image_bindings[0]);
+          GPU_texture_image_bind(n2h_u0[size_t(l + 1)], e_restrict->image_bindings[1]);
+          GPU_shader_uniform_1i(e_restrict->shader, "n2h_level", l);
+          GPU_compute_dispatch(e_restrict->shader,
+                               (uint(n2h_lw[size_t(l + 1)]) + 7) / 8,
+                               (uint(n2h_lh[size_t(l + 1)]) + 7) / 8,
+                               1);
+          GPU_shader_unbind();
+          n2h_barrier();
+          return true;
+        };
+        auto dispatch_prolong = [&](const int l) -> bool {
+          GPU_shader_bind(e_prolong->shader);
+          GPU_storagebuf_bind(ssbo, e_prolong->ssbo_binding);
+          GPU_texture_bind(n2h_u0[size_t(l)], e_prolong->sampler_bindings[0]);
+          GPU_texture_bind(n2h_u0[size_t(l + 1)], e_prolong->sampler_bindings[1]);
+          GPU_texture_image_bind(n2h_u1[size_t(l)], e_prolong->image_bindings[0]);
+          GPU_shader_uniform_1i(e_prolong->shader, "n2h_level", l);
+          GPU_compute_dispatch(e_prolong->shader,
+                               (uint(n2h_lw[size_t(l)]) + 7) / 8,
+                               (uint(n2h_lh[size_t(l)]) + 7) / 8,
+                               1);
+          GPU_shader_unbind();
+          n2h_barrier();
+          return true;
+        };
+
+        if (n2h_ok) {
+          GPU_shader_bind(e_slopes->shader);
+          GPU_storagebuf_bind(ssbo, e_slopes->ssbo_binding);
+          n2h_ok = bind_pass_inputs(e_slopes);
+          if (n2h_ok) {
+            GPU_texture_image_bind(n2h_rhs[0], e_slopes->image_bindings[0]);
+            GPU_compute_dispatch(e_slopes->shader,
+                                 (uint(n2h_w) + 7) / 8,
+                                 (uint(n2h_h) + 7) / 8,
+                                 1);
+          }
+          GPU_shader_unbind();
+          n2h_barrier();
+        }
+
+        std::function<void(int)> n2h_vcycle = [&](const int l) {
+          if (!n2h_ok) {
+            return;
+          }
+          if (std::max(n2h_lw[size_t(l)], n2h_lh[size_t(l)]) <= 2) {
+            for (int s = 0; s < 160 && n2h_ok; s++) {
+              n2h_ok = dispatch_relax(l,
+                                      n2h_u0[size_t(l)],
+                                      n2h_rhs[size_t(l)],
+                                      n2h_u1[size_t(l)]);
+              std::swap(n2h_u0[size_t(l)], n2h_u1[size_t(l)]);
+            }
+            return;
+          }
+          for (int s = 0; s < 4 && n2h_ok; s++) {
+            n2h_ok = dispatch_relax(l,
+                                    n2h_u0[size_t(l)],
+                                    n2h_rhs[size_t(l)],
+                                    n2h_u1[size_t(l)]);
+            std::swap(n2h_u0[size_t(l)], n2h_u1[size_t(l)]);
+          }
+          if (n2h_ok) {
+            n2h_ok = dispatch_restrict(l);
+          }
+          if (n2h_ok) {
+            n2h_vcycle(l + 1);
+          }
+          if (n2h_ok) {
+            n2h_ok = dispatch_prolong(l);
+            std::swap(n2h_u0[size_t(l)], n2h_u1[size_t(l)]);
+          }
+          for (int s = 0; s < 4 && n2h_ok; s++) {
+            n2h_ok = dispatch_relax(l,
+                                    n2h_u0[size_t(l)],
+                                    n2h_rhs[size_t(l)],
+                                    n2h_u1[size_t(l)]);
+            std::swap(n2h_u0[size_t(l)], n2h_u1[size_t(l)]);
+          }
+        };
+        if (n2h_ok) {
+          for (int cycle = 0; cycle < 4 && n2h_ok; cycle++) {
+            n2h_vcycle(0);
+          }
+        }
+
+        if (n2h_ok) {
+          n2h_band[0] = n2h_u0[0];
+          for (int k = 1; k < 5 && n2h_ok; k++) {
+            GPU_shader_bind(e_downsample->shader);
+            GPU_storagebuf_bind(ssbo, e_downsample->ssbo_binding);
+            GPU_texture_bind(n2h_band[k - 1], e_downsample->sampler_bindings[0]);
+            GPU_texture_image_bind(n2h_band[k], e_downsample->image_bindings[0]);
+            GPU_shader_uniform_1i(e_downsample->shader, "n2h_level", k);
+            GPU_compute_dispatch(e_downsample->shader,
+                                 (uint(n2h_bw[k]) + 7) / 8,
+                                 (uint(n2h_bh[k]) + 7) / 8,
+                                 1);
+            GPU_shader_unbind();
+            n2h_barrier();
+          }
+        }
+        if (n2h_ok) {
+          GPU_shader_bind(e_block->shader);
+          GPU_storagebuf_bind(ssbo, e_block->ssbo_binding);
+          GPU_texture_bind(n2h_band[0], e_block->sampler_bindings[0]);
+          GPU_texture_bind(n2h_band[2], e_block->sampler_bindings[1]);
+          GPU_texture_bind(n2h_band[4], e_block->sampler_bindings[2]);
+          n2h_ok = bind_pass_inputs(e_block);
+          if (n2h_ok) {
+            for (int k = 0; k < 3; k++) {
+              GPU_texture_image_bind(n2h_block[k], e_block->image_bindings[k]);
+            }
+            GPU_compute_dispatch(e_block->shader,
+                                 (uint(n2h_block_w) + 7) / 8,
+                                 (uint(n2h_block_h) + 7) / 8,
+                                 1);
+          }
+          GPU_shader_unbind();
+          n2h_barrier();
+        }
+        if (n2h_ok) {
+          GPU_shader_bind(e_final->shader);
+          GPU_storagebuf_bind(ssbo, e_final->ssbo_binding);
+          for (int k = 0; k < 3; k++) {
+            GPU_texture_bind(n2h_block[k], e_final->sampler_bindings[k]);
+          }
+          GPU_texture_image_bind(n2h_stats, e_final->image_bindings[0]);
+          GPU_compute_dispatch(e_final->shader, 1, 1, 1);
+          GPU_shader_unbind();
+          n2h_barrier();
+        }
+        if (n2h_ok) {
+          GPU_shader_bind(e_apply->shader);
+          GPU_storagebuf_bind(ssbo, e_apply->ssbo_binding);
+          GPU_texture_bind(n2h_band[0], e_apply->sampler_bindings[0]);
+          GPU_texture_bind(n2h_band[2], e_apply->sampler_bindings[1]);
+          GPU_texture_bind(n2h_band[4], e_apply->sampler_bindings[2]);
+          GPU_texture_bind(n2h_stats, e_apply->sampler_bindings[3]);
+          n2h_ok = bind_pass_inputs(e_apply);
+          for (size_t k = 0; k < pass.outputs.size() && n2h_ok; k++) {
+            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(
+                pass.outputs[k]);
+            if (tex == nullptr) {
+              n2h_ok = false;
+              break;
+            }
+            GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                                   e_apply->image_bindings[int(k)]);
+          }
+          if (n2h_ok) {
+            GPU_compute_dispatch(e_apply->shader,
+                                 (uint(n2h_w) + 7) / 8,
+                                 (uint(n2h_h) + 7) / 8,
+                                 1);
+          }
+          GPU_shader_unbind();
+          n2h_barrier();
+          GPU_finish();
+        }
+        for (gpu::Texture *tex : n2h_textures) {
+          GPU_texture_unbind(tex);
+          GPU_texture_free(tex);
+        }
+        GPU_storagebuf_unbind(ssbo);
+        GPU_storagebuf_free(ssbo);
+        if (!n2h_ok) {
+          if (r_error.empty()) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Normal to Height GPU dispatch failed";
+          }
+          allocator.abort();
+          success = false;
+          break;
+        }
+        if (!allocator.end_pass(pass_index, &pool_status)) {
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = "Pass end: " + pool_status.message;
+          allocator.abort();
+          success = false;
+          break;
+        }
+        continue;
+      }
       const bool bv_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
                            pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
                            pass.nodes[0] < int(plan_nodes.size()) &&
@@ -11137,6 +12355,10 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
       node.type_legacy == TEX_NODE_BEVEL ||
       node.type_legacy == TEX_NODE_EDGE_DETECT ||
+      node.type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
+      node.type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
+      node.type_legacy == TEX_NODE_HEIGHT_TO_AO ||
+      node.type_legacy == TEX_NODE_NORMAL_TO_HEIGHT ||
       node.type_legacy == TEX_NODE_DIRT ||
       node.type_legacy == TEX_NODE_EDGE_WEAR ||
       node.type_legacy == TEX_NODE_FLOOD_FILL ||
@@ -11531,6 +12753,10 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DISTANCE_TRANSFORM &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_BEVEL &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_DETECT &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_HEIGHT_TO_NORMAL &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_VALUE_TO_NORMAL &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_HEIGHT_TO_AO &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_NORMAL_TO_HEIGHT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DIRT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_WEAR &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL &&

@@ -968,8 +968,9 @@ static const char *node_get_static_idname(int type, int treetype)
         return "TextureNodeCompose";
       case TEX_NODE_DECOMPOSE_LEGACY:
         return "TextureNodeDecompose";
-      case TEX_NODE_VALTONOR:
-        return "TextureNodeValToNor";
+      /* 421 was the legacy Value to Normal node; old files load the modern node instead. */
+      case 421:
+        return "TextureNodeValueToNormal";
       case TEX_NODE_SCALE:
         return "TextureNodeScale";
       case TEX_NODE_AT:

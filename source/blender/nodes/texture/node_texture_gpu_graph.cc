@@ -50,7 +50,6 @@ constexpr int TEX_NODE_COORD = 417;
 constexpr int TEX_NODE_DISTANCE = 418;
 constexpr int TEX_NODE_COMPOSE_LEGACY = 419;
 constexpr int TEX_NODE_DECOMPOSE_LEGACY = 420;
-constexpr int TEX_NODE_VALTONOR = 421;
 constexpr int TEX_NODE_SCALE = 422;
 constexpr int TEX_NODE_AT = 423;
 constexpr int TEX_NODE_COMBINE_COLOR = 424;
@@ -93,6 +92,11 @@ constexpr int TEX_NODE_AUTO_LEVELS = 463;
 constexpr int TEX_NODE_EDGE_DETECT = 464;
 constexpr int TEX_NODE_EDGE_WEAR = 468;
 constexpr int TEX_NODE_PATTERN_MAKER = 469;
+constexpr int TEX_NODE_HEIGHT_TO_NORMAL = 470;
+constexpr int TEX_NODE_HEIGHT_TO_AO = 471;
+constexpr int TEX_NODE_NORMAL_TO_HEIGHT = 472;
+constexpr int TEX_NODE_NORMAL_FORMAT_CONVERT = 473;
+constexpr int TEX_NODE_VALUE_TO_NORMAL = 474;
 constexpr int TEX_NODE_DIRT = 467;
 constexpr int TEX_NODE_FLOOD_FILL_RANDOM_COLOR = 465;
 constexpr int TEX_NODE_FLOOD_FILL_GRADIENT = 466;
@@ -135,7 +139,6 @@ static_assert(TEX_NODE_COORD == 417);
 static_assert(TEX_NODE_DISTANCE == 418);
 static_assert(TEX_NODE_COMPOSE_LEGACY == 419);
 static_assert(TEX_NODE_DECOMPOSE_LEGACY == 420);
-static_assert(TEX_NODE_VALTONOR == 421);
 static_assert(TEX_NODE_SCALE == 422);
 static_assert(TEX_NODE_AT == 423);
 static_assert(TEX_NODE_COMBINE_COLOR == 424);
@@ -180,6 +183,11 @@ static_assert(TEX_NODE_DIRT == 467);
 static_assert(TEX_NODE_FLOOD_FILL_RANDOM_COLOR == 465);
 static_assert(TEX_NODE_FLOOD_FILL_GRADIENT == 466);
 static_assert(TEX_NODE_PATTERN_MAKER == 469);
+static_assert(TEX_NODE_HEIGHT_TO_NORMAL == 470);
+static_assert(TEX_NODE_HEIGHT_TO_AO == 471);
+static_assert(TEX_NODE_NORMAL_TO_HEIGHT == 472);
+static_assert(TEX_NODE_NORMAL_FORMAT_CONVERT == 473);
+static_assert(TEX_NODE_VALUE_TO_NORMAL == 474);
 static_assert(TEX_NODE_PROC == 500);
 static_assert(TEX_NODE_PROC_MAX == 600);
 static_assert(TEX_NODE_MODERN_FIRST == 601);
@@ -444,7 +452,6 @@ OpClassInfo classify_node(const int type_id)
     case TEX_NODE_DISTANCE:
     case TEX_NODE_COMPOSE_LEGACY:
     case TEX_NODE_DECOMPOSE_LEGACY:
-    case TEX_NODE_VALTONOR:
     case TEX_NODE_COMBINE_COLOR:
     case TEX_NODE_SEPARATE_COLOR:
     case TEX_NODE_COMBINE_XYZ:
@@ -457,6 +464,7 @@ OpClassInfo classify_node(const int type_id)
     case TEX_NODE_CURVE_VECTOR:
     case TEX_NODE_NORMAL_BLEND:
     case TEX_NODE_NORMAL_INTENSITY:
+    case TEX_NODE_NORMAL_FORMAT_CONVERT:
     case TEX_NODE_LEVELS:
     case TEX_NODE_NORMAL_COMBINE:
     case TEX_NODE_VALUE_SCAN:
@@ -632,6 +640,38 @@ OpClassInfo classify_node(const int type_id)
      * and a pixel Width ramp from the DST01 exact Distance Transform. Mask/Threshold/Width/
      * Smoothing are read over the whole image, so it is a Global pass like Distance Transform
      * (two compute stages inside the pass). */
+    /* Height to Normal (PBR02): Spatial Scale is a socket value, so the input image is
+     * materialized whole and the centered 3x3 Scharr operator samples it bilinearly with the
+     * GPU04 border rules (Repeat when Tileable, Extend otherwise). */
+    case TEX_NODE_HEIGHT_TO_NORMAL:
+    case TEX_NODE_VALUE_TO_NORMAL: {
+      OpClassInfo info;
+      info.cls = OpClass::Global;
+      info.radius = RADIUS_NONE;
+      return info;
+    }
+
+    /* Normal to Height (PBR07): the Normal image is materialized whole (and the adjustment
+     * inputs sampled over it); the Poisson solve, Relief Balance bands and normalization are
+     * multi-stage compute work inside this single Global pass. */
+    case TEX_NODE_NORMAL_TO_HEIGHT: {
+      OpClassInfo info;
+      info.cls = OpClass::Global;
+      info.radius = RADIUS_NONE;
+      return info;
+    }
+
+    /* Height to AO (PBR03): Radius is a socket value, so the Height image is materialized
+     * whole and the directional horizon sampler taps it bilinearly with the GPU04 border rules
+     * (Repeat when Tileable, Extend otherwise). Normal/Radius/Strength/Bias are read at the
+     * pixel center. */
+    case TEX_NODE_HEIGHT_TO_AO: {
+      OpClassInfo info;
+      info.cls = OpClass::Global;
+      info.radius = RADIUS_NONE;
+      return info;
+    }
+
     case TEX_NODE_EDGE_DETECT: {
       OpClassInfo info;
       info.cls = OpClass::Global;

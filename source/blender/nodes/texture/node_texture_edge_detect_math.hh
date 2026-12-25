@@ -17,6 +17,13 @@ constexpr float kDefaultWidthUV = 2.0f / 512.0f;
 constexpr float kMaxWidthUV = 32.0f / 512.0f;
 constexpr float kMaxRoundnessUV = 32.0f / 512.0f;
 
+/* Threshold, Width and Roundness sockets are multiplied by 0.01 before reaching the kernel,
+ * so UI values in the unit range map to the small internal differences and UV sizes. */
+constexpr float kInputScale = 0.01f;
+constexpr float kDefaultWidthUI = kDefaultWidthUV / kInputScale;
+constexpr float kMaxWidthUI = kMaxWidthUV / kInputScale;
+constexpr float kMaxRoundnessUI = kMaxRoundnessUV / kInputScale;
+
 /* Optional adaptive min/max tiles over the discrete input grid used to prove that no sample
  * inside the radius differs from a reference value without scanning every probe. */
 struct EdgeDetectCoverageTiles {
