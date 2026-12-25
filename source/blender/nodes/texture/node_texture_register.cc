@@ -94,6 +94,8 @@ void register_texture_nodes()
   register_node_type_tex_edge_detect();
   register_node_type_tex_dirt();
   register_node_type_tex_edge_wear();
+  register_node_type_tex_curvature();
+  register_node_type_tex_normal_to_curvature();
   register_node_type_tex_flood_fill();
   register_node_type_tex_flood_fill_random_color();
   register_node_type_tex_flood_fill_gradient();

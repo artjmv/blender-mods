@@ -866,6 +866,92 @@ static void def_tex_dirt(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p45.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+/** Curvature (AGE01): algorithm in `custom1` (0 Smooth, 1 Sobel) and Tileable in `custom2`
+ * bit 0 (TEX_TILE_ON). The bit layout must match `node_texture_curvature_math.hh` and the GPU
+ * code generator. */
+static void def_tex_curvature(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem algorithm_items[] = {
+      {0,
+       "SMOOTH",
+       0,
+       "Smooth",
+       "Height Laplacian integrated over a disc of Radius with Quality samples per axis"},
+      {1,
+       "SOBEL",
+       0,
+       "Sobel",
+       "Sobel divergence of tangent normals derived from the height with the Scharr operator"},
+  };
+  auto algorithm = srna.add_enum("algorithm", PROP_NONE);
+  algorithm.sdna("custom1");
+  algorithm.items(algorithm_items);
+  algorithm.default_value(0);
+  algorithm.label("Algorithm");
+  algorithm.description("Curvature algorithm used to derive the output from the height field");
+  algorithm.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto p46 = srna.add_bool("tileable", PROP_NONE);;
+  p46.sdna("custom2", TEX_TILE_ON);
+  p46.default_value(false);
+  p46.label("Tileable").description("Wrap curvature taps across the tile boundaries");
+  p46.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Normal to Curvature (AGE01): Normal/Intensity sockets; Normal Format in `custom1` bit 0
+ * (0 OpenGL +Y, 1 DirectX -Y), algorithm in `custom1` bits 1..2 (0 Smooth, 1 Sobel), Tileable
+ * in `custom2` bit 0 (TEX_TILE_ON). The bit layout must match
+ * `node_texture_normal_to_curvature_math.hh` and the GPU code generator. */
+static void def_tex_normal_to_curvature(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem algorithm_items[] = {
+      {0,
+       "SMOOTH",
+       0,
+       "Smooth",
+       "Central-difference divergence of the normalized tangent normal XY components"},
+      {1,
+       "SOBEL",
+       0,
+       "Sobel",
+       "3x3 Sobel divergence of the normalized tangent normal XY components"},
+  };
+  auto algorithm = srna.add_enum("algorithm", PROP_NONE);
+  algorithm.funcs("rna_TextureNodeNormalToCurvature_algorithm_get",
+                  "rna_TextureNodeNormalToCurvature_algorithm_set",
+                  nullptr);
+  algorithm.items(algorithm_items);
+  algorithm.default_value(0);
+  algorithm.label("Algorithm");
+  algorithm.description("Normal divergence operator used to derive the curvature");
+  algorithm.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  static const EnumPropertyItem format_items[] = {
+      {0, "OPENGL", 0, "OpenGL (+Y)", "Green channel points up (+Y) as in OpenGL tangent space"},
+      {1,
+       "DIRECTX",
+       0,
+       "DirectX (-Y)",
+       "Green channel points down (-Y) as in DirectX tangent space"},
+  };
+  auto normal_format = srna.add_enum("normal_format", PROP_NONE);
+  normal_format.funcs("rna_TextureNodeNormalToCurvature_normal_format_get",
+                      "rna_TextureNodeNormalToCurvature_normal_format_set",
+                      nullptr);
+  normal_format.items(format_items);
+  normal_format.default_value(0);
+  normal_format.label("Normal Format");
+  normal_format.description("Tangent space convention of the encoded green channel");
+  normal_format.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto tileable = srna.add_bool("tileable", PROP_NONE);
+  tileable.sdna("custom2", TEX_TILE_ON);
+  tileable.default_value(false);
+  tileable.label("Tileable");
+  tileable.description("Wrap normal taps across the tile boundaries");
+  tileable.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
 /** Flood Fill (REG01): Mask/Threshold sockets, connectivity in `custom1` low bit
  * (#eTex_FloodFillConnectivity) and Tileable flag in `custom2` bit 0. The bit layout must match
  * `node_texture_flood_fill_math.hh` and the GPU code generator. */
@@ -1794,6 +1880,8 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeHeightToAO", def_tex_height_to_ao);
   define("TextureNode", "TextureNodeNormalToHeight", def_tex_normal_to_height);
   define("TextureNode", "TextureNodeEdgeWear", def_tex_dirt);
+  define("TextureNode", "TextureNodeCurvature", def_tex_curvature);
+  define("TextureNode", "TextureNodeNormalToCurvature", def_tex_normal_to_curvature);
   define("TextureNode", "TextureNodeFloodFill", def_tex_flood_fill);
   define("TextureNode", "TextureNodeFloodFillRandomColor", def_tex_flood_fill_random_color);
   define("TextureNode", "TextureNodeFloodFillGradient", def_tex_flood_fill_gradient);
@@ -1974,6 +2062,30 @@ static void rna_TextureNodeHeightToNormal_alpha_set(PointerRNA *ptr, int value)
 {
   bNode *node = static_cast<bNode *>(ptr->data);
   node->custom2 = int16_t((node->custom2 & ~0x2) | ((value & 0x2) ? 0x2 : 0));
+}
+
+static int rna_TextureNodeNormalToCurvature_normal_format_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return node->custom1 & 0x1;
+}
+
+static void rna_TextureNodeNormalToCurvature_normal_format_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom1 = int16_t((node->custom1 & ~0x1) | (value & 0x1));
+}
+
+static int rna_TextureNodeNormalToCurvature_algorithm_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return (int(node->custom1) >> 1) & 0x3;
+}
+
+static void rna_TextureNodeNormalToCurvature_algorithm_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom1 = int16_t((node->custom1 & ~0x6) | ((value & 0x3) << 1));
 }
 
 static int rna_TextureNodeHeightToAO_quality_get(PointerRNA *ptr)

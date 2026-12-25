@@ -105,22 +105,13 @@ class NODE_MT_texture_node_normal_base(Menu):
         self.node_operator(layout, "TextureNodeNormalIntensity")
         self.node_operator(layout, "TextureNodeNormalFormatConvert")
         self.node_operator(layout, "TextureNodeHeightToNormal")
+        self.node_operator(layout, "TextureNodeValueToNormal")
         self.node_operator(layout, "TextureNodeHeightToAO")
         self.node_operator(layout, "TextureNodeNormalToHeight")
 
 
-class NODE_MT_texture_node_converter_base(Menu):
-    bl_label = "Converter"
-    menu_path = "Utilities/Converter"
-
-    def draw(self, _context):
-        layout = self.layout
-        self.node_operator(layout, "TextureNodeValueToNormal")
-
-
-class NODE_MT_texture_node_distort_base(Menu):
-    bl_label = "Distort"
-    menu_path = "Utilities/Distort"
+class NODE_MT_texture_node_transform_base(Menu):
+    bl_label = "Transform"
 
     def draw(self, _context):
         layout = self.layout
@@ -138,9 +129,17 @@ class NODE_MT_texture_node_utilities_base(Menu):
         self.draw_menu(layout, "Utilities/Math")
         self.draw_menu(layout, "Utilities/Vector")
         self.draw_menu(layout, "Utilities/Normal")
-        layout.separator()
-        self.draw_menu(layout, "Utilities/Converter")
-        self.draw_menu(layout, "Utilities/Distort")
+
+
+class NODE_MT_texture_node_filter_blur_base(Menu):
+    bl_label = "Blur"
+    menu_path = "Filter/Blur"
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "TextureNodeBlur")
+        self.node_operator(layout, "TextureNodeBilateralBlur")
+        self.node_operator(layout, "TextureNodeSlopeBlur")
 
 
 class NODE_MT_texture_node_filter_base(Menu):
@@ -148,22 +147,26 @@ class NODE_MT_texture_node_filter_base(Menu):
 
     def draw(self, _context):
         layout = self.layout
-        self.node_operator(layout, "TextureNodeBlur")
-        self.node_operator(layout, "TextureNodeBilateralBlur")
+        self.draw_menu(layout, "Filter/Blur")
+        layout.separator()
         self.node_operator(layout, "TextureNodeDilateErode")
         self.node_operator(layout, "TextureNodeDistanceTransform")
         self.node_operator(layout, "TextureNodeBevel")
         self.node_operator(layout, "TextureNodeEdgeDetect")
+        layout.separator()
         self.node_operator(layout, "TextureNodeDirt")
         self.node_operator(layout, "TextureNodeEdgeWear")
+        self.node_operator(layout, "TextureNodeCurvature")
+        self.node_operator(layout, "TextureNodeNormalToCurvature")
+        layout.separator()
         self.node_operator(layout, "TextureNodeFloodFill")
         self.node_operator(layout, "TextureNodeFloodFillRandomColor")
         self.node_operator(layout, "TextureNodeFloodFillGradient")
+        layout.separator()
         self.node_operator(layout, "TextureNodeFilter")
         self.node_operator(layout, "TextureNodeWarp")
         self.node_operator(layout, "TextureNodeDirectionalWarp")
         self.node_operator(layout, "TextureNodeMultiDirectionalWarp")
-        self.node_operator(layout, "TextureNodeSlopeBlur")
 
 
 class NODE_MT_texture_node_generator_base(Menu):
@@ -233,8 +236,10 @@ class NODE_MT_texture_node_all_base(node_add_menu.NodeMenu):
         layout.separator()
         self.draw_menu(layout, "Color")
         self.draw_menu(layout, "Filter")
+        layout.separator()
         self.draw_menu(layout, "Texture")
         self.draw_menu(layout, "Generator")
+        self.draw_menu(layout, "Transform")
         self.draw_menu(layout, "Utilities")
         layout.separator()
         self.draw_root_assets(layout)
@@ -251,9 +256,9 @@ add_menus = {
     "NODE_MT_category_texture_math": NODE_MT_texture_node_math_base,
     "NODE_MT_category_texture_vector": NODE_MT_texture_node_vector_base,
     "NODE_MT_category_texture_normal": NODE_MT_texture_node_normal_base,
-    "NODE_MT_category_texture_converter": NODE_MT_texture_node_converter_base,
-    "NODE_MT_category_texture_distort": NODE_MT_texture_node_distort_base,
+    "NODE_MT_category_texture_transform": NODE_MT_texture_node_transform_base,
     "NODE_MT_category_texture_filter": NODE_MT_texture_node_filter_base,
+    "NODE_MT_category_texture_filter_blur": NODE_MT_texture_node_filter_blur_base,
     "NODE_MT_category_texture_utilities": NODE_MT_texture_node_utilities_base,
     "NODE_MT_category_texture_generator": NODE_MT_texture_node_generator_base,
     "NODE_MT_category_texture_texture": NODE_MT_texture_node_texture_base,
@@ -275,9 +280,9 @@ swap_menus = {
     "NODE_MT_texture_node_math_swap": NODE_MT_texture_node_math_base,
     "NODE_MT_texture_node_vector_swap": NODE_MT_texture_node_vector_base,
     "NODE_MT_texture_node_normal_swap": NODE_MT_texture_node_normal_base,
-    "NODE_MT_texture_node_converter_swap": NODE_MT_texture_node_converter_base,
-    "NODE_MT_texture_node_distort_swap": NODE_MT_texture_node_distort_base,
+    "NODE_MT_texture_node_transform_swap": NODE_MT_texture_node_transform_base,
     "NODE_MT_texture_node_filter_swap": NODE_MT_texture_node_filter_base,
+    "NODE_MT_texture_node_filter_blur_swap": NODE_MT_texture_node_filter_blur_base,
     "NODE_MT_texture_node_utilities_swap": NODE_MT_texture_node_utilities_base,
     "NODE_MT_texture_node_generator_swap": NODE_MT_texture_node_generator_base,
     "NODE_MT_texture_node_texture_swap": NODE_MT_texture_node_texture_base,

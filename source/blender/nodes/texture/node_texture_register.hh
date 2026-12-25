@@ -90,6 +90,8 @@ void register_node_type_tex_bevel();
 void register_node_type_tex_edge_detect();
 void register_node_type_tex_dirt();
 void register_node_type_tex_edge_wear();
+void register_node_type_tex_curvature();
+void register_node_type_tex_normal_to_curvature();
 void register_node_type_tex_flood_fill();
 void register_node_type_tex_flood_fill_random_color();
 void register_node_type_tex_flood_fill_gradient();

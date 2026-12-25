@@ -38,6 +38,8 @@
 #include "node_texture_shape_glsl.hh"
 #include "node_texture_tile_sampler_math.hh"
 #include "node_texture_scatter_math.hh"
+#include "node_texture_curvature_math.hh"
+#include "node_texture_normal_to_curvature_math.hh"
 #include "node_texture_dirt_math.hh"
 #include "node_texture_height_to_ao_math.hh"
 #include "node_texture_normal_blend_math.hh"
@@ -2018,6 +2020,8 @@ class ProgramBuilder {
         node->type_legacy == TEX_NODE_NORMAL_TO_HEIGHT ||
         node->type_legacy == TEX_NODE_DIRT ||
         node->type_legacy == TEX_NODE_EDGE_WEAR ||
+        node->type_legacy == TEX_NODE_CURVATURE ||
+        node->type_legacy == TEX_NODE_NORMAL_TO_CURVATURE ||
         node->type_legacy == TEX_NODE_FLOOD_FILL ||
         node->type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
         node->type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT ||
@@ -2512,7 +2516,7 @@ class CodeGenerator {
     if (used_periodic_magic_) {
       out += tex_periodic_magic::glsl_library();
     }
-    if (!prog_.pass_inputs.is_empty() || dirt_helper_emitted_) {
+    if (!prog_.pass_inputs.is_empty() || dirt_helper_emitted_ || sampling_helper_emitted_) {
       out += tex_gpu_graph::glsl_library();
     }
     out += generate_lut_decls();
@@ -3724,6 +3728,7 @@ void main()
   mutable bool blur_helper_emitted_ = false;
   mutable bool dilate_erode_helper_emitted_ = false;
   mutable bool dirt_helper_emitted_ = false;
+  mutable bool sampling_helper_emitted_ = false;
 
   std::string material_libraries_source() const
   {
@@ -3760,6 +3765,7 @@ void main()
     blur_helper_emitted_ = false;
     dilate_erode_helper_emitted_ = false;
     dirt_helper_emitted_ = false;
+    sampling_helper_emitted_ = false;
   }
 
   std::string fn_name(int node_idx, int out_idx) const
@@ -4581,6 +4587,248 @@ private:
    * 3x3 Soften kernel, and the noise is a toroidal value-noise lattice. Mask, Amount,
    * Contrast and Scale are read per pixel. In material mode the Height passes through as a
    * diagnostic fallback (no pixel grid). */
+  /* Curvature (AGE01): Global pass node. Mirrors `node_texture_curvature_math.hh`. The Height
+   * input is materialized whole and sampled bilinearly at pixel centers with the GPU04 border
+   * rules (Repeat when Tileable, Extend otherwise); Intensity, Radius and Quality are read at the
+   * current pixel center. Smooth integrates the height Laplacian over a disc, Sobel converts the
+   * height to tangent normals with the PBR02 Scharr kernel and takes the Sobel divergence of the
+   * normal XY components. In material mode the Height passes through as a diagnostic fallback. */
+  void emit_curvature_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.size() < 1) {
+      std::string decls;
+      const std::string in_val = cn.inputs.is_empty() ?
+                                     "0.0" :
+                                     read_input(cn.inputs[0], VType::Float, "co", "curv_in", decls);
+      out += begin(0);
+      out += decls;
+      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    std::string decls;
+    sampling_helper_emitted_ = true;
+    const std::string intensity =
+        (cn.inputs.size() > 1) ?
+            read_input(cn.inputs[1], VType::Float, "co", "curv_int_in", decls) :
+            glsl_float(texture_curvature::kDefaultIntensity);
+    const std::string radius =
+        (cn.inputs.size() > 2) ?
+            read_input(cn.inputs[2], VType::Float, "co", "curv_rad_in", decls) :
+            glsl_float(texture_curvature::kDefaultRadius);
+    const std::string quality =
+        (cn.inputs.size() > 3) ?
+            read_input(cn.inputs[3], VType::Float, "co", "curv_q_in", decls) :
+            glsl_float(float(texture_curvature::kDefaultQuality));
+
+    std::string hdecls;
+    std::string hconst_decl;
+    if (!cn.inputs[0].is_pass_input) {
+      const std::string hval = read_input(cn.inputs[0], VType::Float, "co", "curv_h", hdecls);
+      hconst_decl = "  float curv_hconst = " + hval + ";\n";
+    }
+
+    std::string body;
+    body += decls;
+    body += hdecls;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  vec2 center = floor(px + vec2(0.5));\n";
+    body += "  float curv_gain = " + intensity + ";\n";
+    body += "  curv_gain = (abs(curv_gain) < 1.0e38) ? clamp(curv_gain, 0.0, 100.0) : 1.0;\n";
+
+    if (cn.inputs[0].is_pass_input) {
+      const CInput &cin = cn.inputs[0];
+      const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+      const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+      const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+      const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+      body += "  #define BL_CURV_H(dx, dy) (bl_ts_sample_pixel_center(" + sampler +
+              ", center + vec2(dx, dy), nominal, " + std::to_string(pi.halo) + ", " +
+              std::to_string(int(pi.read)) + ", 1, " + std::to_string(ext_x) + ", " +
+              std::to_string(ext_y) + ").x)\n";
+    }
+    else {
+      body += hconst_decl;
+      body += "  #define BL_CURV_H(dx, dy) (curv_hconst)\n";
+    }
+
+    if (cn.node->custom1 == texture_curvature::kAlgorithmSobel) {
+      body += R"GLSL(
+  float curv_div = 0.0;
+  for (int sy = -1; sy <= 1; sy++) {
+    for (int sx = -1; sx <= 1; sx++) {
+      float ngx = 0.0;
+      float ngy = 0.0;
+      for (int hy = -1; hy <= 1; hy++) {
+        for (int hx = -1; hx <= 1; hx++) {
+          float hh = BL_CURV_H(float(sx + hx), float(sy + hy));
+          ngx += float(hx) * float(hy == 0 ? 10 : 3) * hh;
+          ngy += float(hy) * float(hx == 0 ? 10 : 3) * hh;
+        }
+      }
+      ngx *= (1.0 / 32.0);
+      ngy *= (1.0 / 32.0);
+      float nx = -ngx;
+      float ny = -ngy;
+      float inv_len = 1.0 / sqrt(nx * nx + ny * ny + 1.0);
+      nx *= inv_len;
+      ny *= inv_len;
+      float sx_w = float(sx) * float(sy == 0 ? 2 : 1);
+      float sy_w = float(sy) * float(sx == 0 ? 2 : 1);
+      curv_div += sx_w * nx + sy_w * ny;
+    }
+  }
+  curv_div *= (1.0 / 8.0);
+  float curv_out = clamp(0.5 + curv_div * curv_gain, 0.0, 1.0);
+)GLSL";
+    }
+    else {
+      body += "  float curv_rad = " + radius + ";\n";
+      body += "  curv_rad = (abs(curv_rad) < 1.0e38) ? clamp(curv_rad, 1.0, 64.0) : 4.0;\n";
+      body += "  float curv_qf = " + quality + ";\n";
+      body += "  curv_qf = (abs(curv_qf) < 1.0e38) ? curv_qf : 4.0;\n";
+      body += "  int curv_q = clamp(int(floor(curv_qf + 0.5)), 2, 16);\n";
+      body += "  float curv_step = curv_rad / float(curv_q);\n";
+      body += "  float curv_h4 = 4.0 * BL_CURV_H(0.0, 0.0);\n";
+      body += "  float curv_acc = 0.0;\n";
+      body += "  for (int oy = 0; oy < curv_q; oy++) {\n";
+      body += "    for (int ox = 0; ox < curv_q; ox++) {\n";
+      body += "      float fx = float(ox) * curv_step;\n";
+      body += "      float fy = float(oy) * curv_step;\n";
+      body += "      float corners = BL_CURV_H(fx, fy) + BL_CURV_H(-fx, -fy) + "
+              "BL_CURV_H(fx, -fy) + BL_CURV_H(-fx, fy);\n";
+      body += "      float w = (curv_rad - sqrt(fx * fx + fy * fy)) / curv_rad;\n";
+      body += "      curv_acc += (curv_h4 - corners) * w;\n";
+      body += "    }\n";
+      body += "  }\n";
+      body += "  float curv_mean = curv_acc / float(curv_q * curv_q);\n";
+      body += "  float curv_out = clamp(0.5 + (curv_mean * curv_gain) / curv_rad, 0.0, 1.0);\n";
+    }
+    body += "  #undef BL_CURV_H\n";
+    body += "  return " + convert_expr("curv_out", VType::Float, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
+  /* Normal to Curvature (AGE01): Global pass node. Mirrors
+   * `node_texture_normal_to_curvature_math.hh` in GLSL: decode the tangent normal map per tap,
+   * normalize XY and take the divergence (Smooth central difference at +/-1 pixel or Sobel 3x3
+   * weighted divergence), encoded around 0.5 and clamped to [0, 1]. The Normal input is
+   * materialized whole and sampled at pixel centers with the GPU04 border rules. */
+  void emit_normal_to_curvature_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.size() < 1) {
+      out += begin(0);
+      out += "  return " + convert_expr("0.5", VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    if (!cn.inputs[0].is_pass_input) {
+      /* Constant or unlinked Normal: no spatial variation, zero divergence. */
+      out += begin(0);
+      out += "  return " + convert_expr("0.5", VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    sampling_helper_emitted_ = true;
+    std::string decls;
+    const std::string intensity =
+        (cn.inputs.size() > 1) ?
+            read_input(cn.inputs[1], VType::Float, "co", "n2c_int_in", decls) :
+            glsl_float(texture_normal_to_curvature::kDefaultIntensity);
+
+    const bool directx = (cn.node->custom1 & 1) != 0;
+    const int algorithm = ((cn.node->custom1 >> 1) & 0x3) ==
+                                  texture_normal_to_curvature::kAlgorithmSobel ?
+                              texture_normal_to_curvature::kAlgorithmSobel :
+                              texture_normal_to_curvature::kAlgorithmSmooth;
+
+    const CInput &cin = cn.inputs[0];
+    const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+    const std::string decode = "bl_n2c_decode_" + std::to_string(idx);
+
+    out += "vec2 " + decode + "(vec3 c)\n{\n";
+    out += "  float nx = (abs(c.r) < 1.0e38) ? c.r * 2.0 - 1.0 : 0.0;\n";
+    out += "  float ny = (abs(c.g) < 1.0e38) ? c.g * 2.0 - 1.0 : 0.0;\n";
+    out += "  float nz = (abs(c.b) < 1.0e38) ? c.b * 2.0 - 1.0 : 1.0;\n";
+    if (directx) {
+      out += "  ny = -ny;\n";
+    }
+    out += "  float len2 = nx * nx + ny * ny + nz * nz;\n";
+    out += "  float inv_len = len2 > 1.0e-12 ? inversesqrt(len2) : 0.0;\n";
+    out += "  return vec2(nx * inv_len, ny * inv_len);\n";
+    out += "}\n\n";
+
+    std::string body;
+    body += decls;
+    body += "  vec2 dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), dims);\n";
+    body += "  ivec2 center = ivec2(floor(px + vec2(0.5)));\n";
+    body += "  float n2c_gain = " + intensity + ";\n";
+    body += "  n2c_gain = (abs(n2c_gain) < 1.0e38) ? clamp(n2c_gain, 0.0, 100.0) : 1.0;\n";
+    body += "  #define BL_N2C_TAP(DX, DY) bl_ts_sample_pixel_center(" + sampler +
+            ", center + ivec2(DX, DY), nominal, " + std::to_string(pi.halo) + ", " +
+            std::to_string(int(pi.read)) + ", 0, " + std::to_string(ext_x) + ", " +
+            std::to_string(ext_y) + ").rgb\n";
+    if (algorithm == texture_normal_to_curvature::kAlgorithmSobel) {
+      body += R"GLSL(
+  float n2c_div = 0.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      vec2 n = )GLSL" + decode + R"GLSL((BL_N2C_TAP(dx, dy));
+      float sx = float(dx) * float(dy == 0 ? 2 : 1);
+      float sy = float(dy) * float(dx == 0 ? 2 : 1);
+      n2c_div += sx * n.x + sy * n.y;
+    }
+  }
+  n2c_div *= (1.0 / 8.0);
+)GLSL";
+    }
+    else {
+      body += "  vec2 n2c_l = " + decode + "(BL_N2C_TAP(-1, 0));\n";
+      body += "  vec2 n2c_r = " + decode + "(BL_N2C_TAP(1, 0));\n";
+      body += "  vec2 n2c_d = " + decode + "(BL_N2C_TAP(0, -1));\n";
+      body += "  vec2 n2c_u = " + decode + "(BL_N2C_TAP(0, 1));\n";
+      body += "  float n2c_div = 0.5 * (n2c_r.x - n2c_l.x) + 0.5 * (n2c_u.y - n2c_d.y);\n";
+    }
+    body += "  #undef BL_N2C_TAP\n";
+    body += "  float n2c_out = clamp(0.5 + n2c_div * n2c_gain, 0.0, 1.0);\n";
+    body += "  return " + convert_expr("n2c_out", VType::Float, cn.outputs[0]) + ";\n";
+
+    out += begin(0);
+    out += body;
+    out += "}\n\n";
+  }
+
   std::string dirt_helper_glsl() const
   {
     return R"GLSL(
@@ -6336,6 +6584,14 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       emit_dirt_node(idx, cn, out);
       return;
     }
+    if (node->type_legacy == TEX_NODE_CURVATURE) {
+      emit_curvature_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_NORMAL_TO_CURVATURE) {
+      emit_normal_to_curvature_node(idx, cn, out);
+      return;
+    }
     if (node->type_legacy == TEX_NODE_BILATERAL_BLUR) {
       emit_bilateral_blur_node(idx, cn, out);
       return;
@@ -6390,7 +6646,9 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       out += "}\n\n";
       return;
     }
-    if (node->type_legacy == TEX_NODE_DIRT || node->type_legacy == TEX_NODE_EDGE_WEAR) {
+    if (node->type_legacy == TEX_NODE_DIRT || node->type_legacy == TEX_NODE_EDGE_WEAR ||
+        node->type_legacy == TEX_NODE_CURVATURE)
+    {
       /* Material code generation has no pixel grid; pass the height through as a diagnostic
        * fallback (same policy as COM01-COM04/DST01-DST03). */
       std::string decls;
@@ -12361,6 +12619,8 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_NORMAL_TO_HEIGHT ||
       node.type_legacy == TEX_NODE_DIRT ||
       node.type_legacy == TEX_NODE_EDGE_WEAR ||
+      node.type_legacy == TEX_NODE_CURVATURE ||
+      node.type_legacy == TEX_NODE_NORMAL_TO_CURVATURE ||
       node.type_legacy == TEX_NODE_FLOOD_FILL ||
       node.type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
       node.type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT ||
@@ -12759,6 +13019,8 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_NORMAL_TO_HEIGHT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DIRT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_WEAR &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_CURVATURE &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_NORMAL_TO_CURVATURE &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL_RANDOM_COLOR &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL_GRADIENT &&

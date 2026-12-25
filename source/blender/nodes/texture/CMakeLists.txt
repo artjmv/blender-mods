@@ -28,6 +28,7 @@ set(SRC
   nodes/node_texture_bevel.cc
   nodes/node_texture_edge_detect.cc
   nodes/node_texture_dirt.cc
+  nodes/node_texture_curvature.cc
   nodes/node_texture_flood_fill.cc
   nodes/node_texture_flood_fill_random_color.cc
   nodes/node_texture_flood_fill_gradient.cc
@@ -65,6 +66,7 @@ set(SRC
   nodes/node_texture_mixRgb.cc
   nodes/node_texture_modern.cc
   nodes/node_texture_normal_intensity.cc
+  nodes/node_texture_normal_to_curvature.cc
   nodes/node_texture_normal_format_convert.cc
   nodes/node_texture_normal_combine.cc
   nodes/node_texture_output.cc
@@ -118,6 +120,8 @@ set(SRC
   node_texture_pattern_maker_math.hh
   node_texture_units.hh
   node_texture_blur_math.hh
+  node_texture_curvature_math.hh
+  node_texture_normal_to_curvature_math.hh
   node_texture_dilate_erode_math.hh
   node_texture_distance_transform_math.hh
   node_texture_auto_levels_math.hh

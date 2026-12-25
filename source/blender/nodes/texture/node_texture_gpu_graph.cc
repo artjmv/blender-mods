@@ -91,6 +91,8 @@ constexpr int TEX_NODE_BEVEL = 462;
 constexpr int TEX_NODE_AUTO_LEVELS = 463;
 constexpr int TEX_NODE_EDGE_DETECT = 464;
 constexpr int TEX_NODE_EDGE_WEAR = 468;
+constexpr int TEX_NODE_CURVATURE = 475;
+constexpr int TEX_NODE_NORMAL_TO_CURVATURE = 476;
 constexpr int TEX_NODE_PATTERN_MAKER = 469;
 constexpr int TEX_NODE_HEIGHT_TO_NORMAL = 470;
 constexpr int TEX_NODE_HEIGHT_TO_AO = 471;
@@ -180,6 +182,8 @@ static_assert(TEX_NODE_BEVEL == 462);
 static_assert(TEX_NODE_AUTO_LEVELS == 463);
 static_assert(TEX_NODE_EDGE_DETECT == 464);
 static_assert(TEX_NODE_DIRT == 467);
+static_assert(TEX_NODE_CURVATURE == 475);
+static_assert(TEX_NODE_NORMAL_TO_CURVATURE == 476);
 static_assert(TEX_NODE_FLOOD_FILL_RANDOM_COLOR == 465);
 static_assert(TEX_NODE_FLOOD_FILL_GRADIENT == 466);
 static_assert(TEX_NODE_PATTERN_MAKER == 469);
@@ -684,7 +688,10 @@ OpClassInfo classify_node(const int type_id)
      * Tileable, Extend otherwise); Mask/Amount/Contrast/Scale are read at the pixel center.
      * Noise is evaluated analytically on a toroidal lattice inside the pass. */
     case TEX_NODE_EDGE_WEAR:
-    case TEX_NODE_DIRT: {
+    case TEX_NODE_DIRT:
+    case TEX_NODE_CURVATURE:
+    case TEX_NODE_NORMAL_TO_CURVATURE:
+    {
       OpClassInfo info;
       info.cls = OpClass::Global;
       info.radius = RADIUS_NONE;

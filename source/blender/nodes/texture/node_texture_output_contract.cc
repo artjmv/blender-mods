@@ -117,6 +117,8 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_NORMAL_TO_HEIGHT ||
       node.type_legacy == TEX_NODE_DIRT ||
       node.type_legacy == TEX_NODE_EDGE_WEAR ||
+      node.type_legacy == TEX_NODE_CURVATURE ||
+      node.type_legacy == TEX_NODE_NORMAL_TO_CURVATURE ||
       node.type_legacy == TEX_NODE_FLOOD_FILL ||
       node.type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
       node.type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT ||

@@ -381,6 +381,12 @@
 /* Normal Format Convert (PBR08): independent Source/Target OpenGL (+Y) / DirectX (-Y) normal
  * map convention conversion; exact identity when both match, otherwise green inverted once. */
 #define TEX_NODE_NORMAL_FORMAT_CONVERT 473
+/* Curvature (AGE01): height curvature with selectable Smooth disc Laplacian or Sobel normal
+ * divergence algorithm, Intensity/Radius/Quality sockets and Tileable flag. */
+#define TEX_NODE_CURVATURE 475
+/* Normal to Curvature (AGE01): tangent-space normal map to scalar curvature via the divergence
+ * of the normal XY components, with Smooth/Sobel algorithm, Normal Format and Tileable flags. */
+#define TEX_NODE_NORMAL_TO_CURVATURE 476
 
 /* 501-599 reserved. Use like this: TEX_NODE_PROC + TEX_CLOUDS, etc */
 #define TEX_NODE_PROC 500
