@@ -99,6 +99,10 @@ bool node_is_tileable(const bNode &node)
   if (node.type_legacy == TEX_NODE_GPU_TEST) {
     return (node.custom1 & 1) != 0;
   }
+  if (node.type_legacy == TEX_NODE_PATTERN_MAKER) {
+    /* The cell grid wraps every cell-local coordinate, so the output is always periodic. */
+    return true;
+  }
   if (node.type_legacy == TEX_NODE_BLUR || node.type_legacy == TEX_NODE_BILATERAL_BLUR ||
       node.type_legacy == TEX_NODE_DILATE_ERODE || node.type_legacy == TEX_NODE_FILTER ||
       node.type_legacy == TEX_NODE_WARP || node.type_legacy == TEX_NODE_DIRECTIONAL_WARP ||

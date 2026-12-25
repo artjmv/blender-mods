@@ -372,8 +372,46 @@ static void def_tex_gpu_test(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p21.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-/** Blur filter: kernel type in custom1 (`eTex_BlurFilter`), Tileable flag in custom2 bit 0. */
+/** Blur filter: kernel type in custom1 (`eTex_BlurFilter`), Separable toggle in custom2
+ * bit 1 and Tileable in custom2 bit 0. Labels and default match the compositor Blur node. */
 static void def_tex_blur(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem filter_items[] = {
+      {TEX_BLUR_BOX, "BOX", 0, "Flat", "Uniform box filter"},
+      {TEX_BLUR_TENT, "TENT", 0, "Tent", "Triangle (linear) filter"},
+      {TEX_BLUR_QUAD, "QUAD", 0, "Quadratic", "Quadratic B-spline filter"},
+      {TEX_BLUR_CUBIC, "CUBIC", 0, "Cubic", "Cubic B-spline filter"},
+      {TEX_BLUR_GAUSS, "GAUSSIAN", 0, "Gaussian", "Gaussian filter"},
+      {TEX_BLUR_FAST_GAUSS,
+       "FAST_GAUSSIAN",
+       0,
+       "Fast Gaussian",
+       "Fast Gaussian filter (evaluated as an exact Gaussian in the texture node)"},
+      {TEX_BLUR_CATROM, "CATROM", 0, "Catrom", "Catmull-Rom cubic filter"},
+      {TEX_BLUR_MITCH, "MITCH", 0, "Mitch", "Mitchell-Netravali cubic filter"},
+  };
+  auto p22 = srna.add_enum("filter_type", PROP_NONE);;
+  p22.sdna("custom1");
+  p22.items(filter_items);
+  p22.default_value(TEX_BLUR_FAST_GAUSS);
+  p22.label("Type").description("Filter kernel used to weight the neighbor samples");
+  p22.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto p24 = srna.add_bool("separable", PROP_NONE);;
+  p24.sdna("custom2", TEX_BLUR_SEPARABLE_ON);
+  p24.default_value(true);
+  p24.label("Separable").description("Evaluate the kernel as a separable product of two 1D convolutions");
+  p24.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto p23 = srna.add_bool("tileable", PROP_NONE);;
+  p23.sdna("custom2", TEX_TILE_ON);
+  p23.default_value(false);
+  p23.label("Tileable").description("Wrap the blur across the tile boundaries instead of clamping to them");
+  p23.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Bilateral Blur keeps the historical seven-kernel enum (no Fast Gaussian, no Separable). */
+static void def_tex_bilateral_blur(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem filter_items[] = {
       {TEX_BLUR_BOX, "BOX", 0, "Box", "Uniform box filter"},
@@ -984,6 +1022,42 @@ static void def_tex_pattern(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p65.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+/** Pattern Maker generator: cell layout mode in custom1; the sampled texture, cell settings and
+ * background color are sockets. */
+static void def_tex_pattern_maker(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem mode_items[] = {
+      {TEX_PATTERN_MAKER_NONE, "NONE", 0, "Grid", "Plain rectangular cell grid"},
+      {TEX_PATTERN_MAKER_MIRROR_X,
+       "MIRROR_X",
+       0,
+       "Mirror X",
+       "Alternate the horizontal direction on every column"},
+      {TEX_PATTERN_MAKER_MIRROR_Y,
+       "MIRROR_Y",
+       0,
+       "Mirror Y",
+       "Alternate the vertical direction on every row"},
+      {TEX_PATTERN_MAKER_CHECKER_MIRROR,
+       "CHECKER_MIRROR",
+       0,
+       "Checker Mirror",
+       "Flip both axes on alternating checker cells"},
+      {TEX_PATTERN_MAKER_CHECKER_SWAP,
+       "CHECKER_SWAP",
+       0,
+       "Checker Swap",
+       "Show the Background color on alternating checker cells"},
+  };
+
+  auto p66 = srna.add_enum("mode", PROP_NONE);
+  p66.sdna("custom1");
+  p66.items(mode_items);
+  p66.default_value(TEX_PATTERN_MAKER_NONE);
+  p66.label("Mode").description("Cell layout applied to the sampled texture");
+  p66.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
 static void def_tex_value_scan(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   srna.add_bool("invert_position", PROP_NONE)
@@ -1385,7 +1459,7 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeGPUTest", def_tex_gpu_test);
   define("TextureNode", "TextureNodeBlur", def_tex_blur);
   /* Bilateral Blur shares the filter_type (custom1) and tileable (custom2) properties. */
-  define("TextureNode", "TextureNodeBilateralBlur", def_tex_blur);
+  define("TextureNode", "TextureNodeBilateralBlur", def_tex_bilateral_blur);
   define("TextureNode", "TextureNodeDilateErode", def_tex_dilate_erode);
   define("TextureNode", "TextureNodeDistanceTransform", def_tex_distance_transform);
   define("TextureNode", "TextureNodeBevel", def_tex_bevel);
@@ -1455,6 +1529,7 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeHeightBlend");
   define("TextureNode", "TextureNodeScatter", def_tex_scatter);
   define("TextureNode", "TextureNodePattern", def_tex_pattern);
+  define("TextureNode", "TextureNodePatternMaker", def_tex_pattern_maker);
 
   /* clang-format on */
 }

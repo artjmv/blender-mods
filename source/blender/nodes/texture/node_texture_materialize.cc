@@ -125,6 +125,9 @@ struct OutputRequest {
   int height;
   float z_offset;
   int backend_setting;
+  /* Capture was active when the consumer requested this output. The background job uses it to
+   * still record its evaluation if Capture is stopped before the worker starts. */
+  bool profile;
 };
 
 struct MaterializeCache {
@@ -606,6 +609,7 @@ bool tex_material_materialize_output(const Tex &texture,
   }
   /* Bound the number of retained versions per output; the least recently created entry is
    * discarded only when a new context is added beyond the cap. */
+  bool cap_recycled = false;
   if (entry == nullptr && entries_for_output >= 4) {
     for (MaterializeEntry *candidate : cache.entries) {
       if (candidate->texture == cache_texture &&
@@ -613,6 +617,7 @@ bool tex_material_materialize_output(const Tex &texture,
       {
         entry_discard_payload(cache, candidate);
         entry = candidate;
+        cap_recycled = true;
         break;
       }
     }
@@ -662,16 +667,13 @@ bool tex_material_materialize_output(const Tex &texture,
                                 width,
                                 height,
                                 z_offset,
-                                backend_setting});
+                                backend_setting,
+                                tex_profiler_is_enabled() && !tex_profiler_is_paused()});
     }
     /* Keep a stable image binding during shader compilation. Until the first publication
      * all consumers see zero. Subsequent edits keep the last complete image. */
+    bool created_placeholder = false;
     if (!entry) {
-      ImBuf *empty = materialize_alloc_imbuf(contract, 1, 1);
-      if (!empty) {
-        prof_eval.mark_error();
-        return false;
-      }
       entry = MEM_new<MaterializeEntry>("Pending texture output");
       entry->texture = cache_texture;
       entry->output_identifier = output_identifier;
@@ -683,17 +685,58 @@ bool tex_material_materialize_output(const Tex &texture,
       *entry->image_user = {};
       entry->image_user->frames = 1;
       entry->image_user->framenr = cfra;
-      entry->width = entry->height = 1;
-      BKE_image_replace_imbuf(entry->image, empty);
-      IMB_freeImBuf(empty);
-      cache.entries.push_back(entry);
-      cache.stats.live_entries++;
+      entry->image_user->tile = 0;
+      created_placeholder = true;
+    }
+    if (entry->payload_bytes == 0) {
+      /* A placeholder must carry the full request identity so repeated consumers asking for the
+       * same context share one stable Image, and so the background job finds it and replaces its
+       * buffer in place. Without that the published result lands in a different entry and the
+       * image already bound to the material keeps sampling the 1x1 zero placeholder forever. */
+      if (created_placeholder || cap_recycled || !BKE_image_has_ibuf(entry->image, nullptr)) {
+        ImBuf *empty = materialize_alloc_imbuf(contract, 1, 1);
+        if (!empty) {
+          if (created_placeholder) {
+            BKE_id_free(nullptr, &entry->image->id);
+            MEM_delete(entry->image_user);
+            MEM_delete(entry);
+          }
+          prof_eval.mark_error();
+          return false;
+        }
+        BKE_image_replace_imbuf(entry->image, empty);
+        IMB_freeImBuf(empty);
+      }
+      if (created_placeholder) {
+        cache.entries.push_back(entry);
+        cache.stats.live_entries++;
+      }
+      entry->image->alpha_mode = IMA_ALPHA_CHANNEL_PACKED;
+      entry->image_user->framenr = cfra;
+      entry->image_user->tile = 0;
+      entry->sampling = contract;
+      entry->sampling.node = nullptr;
+      entry->contract_digest = contract_digest;
+      entry->dirty = false;
+      entry->tree_state = 0;
+      entry->backend_setting = backend_setting;
+      entry->width = width;
+      entry->height = height;
+      entry->cfra = cfra;
+      entry->z_offset = z_offset;
+      entry->backend_used = TEX_EVAL_USED_NONE;
+      entry->fallback_reason = TEX_EVAL_FALLBACK_NONE;
     }
     r_result.image = entry->image;
     r_result.image_user = entry->image_user;
     r_result.width = entry->width;
     r_result.height = entry->height;
     r_result.backend_used = entry->backend_used;
+    r_result.fallback_reason = entry->fallback_reason;
+    /* Returning a placeholder is not an evaluation: the real work runs in the background
+     * job. Keep the profiling session marked as pending instead of reporting a completed
+     * 0-sample evaluation that hides the job result. */
+    prof_eval.mark_pending();
     return true;
   }
   if (reuse) {
@@ -1277,11 +1320,13 @@ void tex_output_job_run(void *data)
   Tex &snapshot = *job.copies.first();
   TexProfilerSession *prof_session = nullptr;
   const double prof_start = BLI_time_now_seconds() * 1000.0;
-  if (tex_profiler_is_enabled() && !tex_profiler_is_paused()) {
+  const bool profile_inflight = job.request.profile ||
+                                (tex_profiler_is_enabled() && !tex_profiler_is_paused());
+  if (profile_inflight) {
     const char *consumer = job.request.consumer.empty() ?
                                "Texture Output (background job)" :
                                job.request.consumer.c_str();
-    prof_session = tex_profiler_session_begin(
+    prof_session = tex_profiler_session_begin_inflight(
         consumer,
         snapshot.nodetree != nullptr ? snapshot.nodetree->id.name : nullptr);
     tex_profiler_set_thread_session(prof_session);

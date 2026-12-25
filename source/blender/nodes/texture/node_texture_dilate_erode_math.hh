@@ -9,18 +9,19 @@
  * (task COM03). The semantics follow the compositor Dilate/Erode node
  * (`CompositorNodeDilateErode`, `node_composite_dilate_erode.cc`) and its algorithms
  * (`COM_algorithm_morphological_distance.hh`, `COM_algorithm_morphological_distance_feather.hh`,
- * `COM_algorithm_jump_flooding.hh`), adapted to a single self-contained pixel-radius filter:
+ * `COM_algorithm_jump_flooding.hh`), adapted to a single self-contained relative-UV radius filter:
  *
- * - Step: dilation/erosion with a square structuring element of radius `round(|distance|)`
- *   (equivalent to the two separable van Herk/Gil-Werman passes of the compositor).
- * - Distance: dilation/erosion with a circular structuring element of the same radius
- *   (the compositor morphological distance operator).
- * - Threshold: signed distance to the closest pixel of the opposite mask class, remapped as
- *   `clamp((signed_distance + distance) / falloff_size, 0, 1)` like the compositor Distance
- *   Threshold operator, but computed with an exact bounded search instead of 1+JFA. The search
- *   radius is `ceil(|distance| + falloff_size)`, which is exactly the distance after which the
- *   clamped result is saturated, so the bounded search gives the same result as a full distance
- *   transform. The same distance-transform helper is intended to be shared with DST01.
+ * - Step: dilation/erosion with a square structuring element of radius `|distance|` (relative
+ *   UV per axis, converted to whole pixels with the evaluated grid extent), equivalent to the
+ *   two separable van Herk/Gil-Werman passes of the compositor.
+ * - Distance: dilation/erosion with a circular structuring element of the same radius measured
+ *   in normalized UV space (the compositor morphological distance operator).
+ * - Threshold: signed distance (in UV units) to the closest pixel of the opposite mask class,
+ *   remapped as `clamp((signed_distance + distance) / falloff_size, 0, 1)` like the compositor
+ *   Distance Threshold operator, but computed with an exact bounded search instead of 1+JFA.
+ *   The search radius is `|distance| + falloff_size`, which is exactly the distance after which
+ *   the clamped result is saturated, so the bounded search gives the same result as a full
+ *   distance transform. The same distance-transform helper is intended to be shared with DST01.
  * - Feather: the compositor morphological distance feather operator (separable Gaussian weights
  *   mixed with a narrow-band morphological inverse distance evaluated through a falloff curve).
  *   The compositor runs it as a horizontal pass followed by a vertical pass; here the exact same
@@ -37,9 +38,10 @@
  *
  * Performance: every mode is evaluated in a single Global pass, so Step/Distance/Feather cost
  * O((2r + 1)^2) samples per pixel and Threshold costs O(R^2) with R the bounded search radius.
- * `kMaxDistancePixels` matches the COM01/COM02 radius clamp (32) to keep the worst case to a
- * few thousand samples per pixel. Larger radii need the multi-pass separable morphological or
- * jump-flooding infrastructure of the compositor, which is tracked with DST01/GPU05.
+ * `kMaxDistanceUV` / `kMaxFalloffUV` keep the historical 32 px cap at the 1024 reference grid,
+ * bounding the worst case to a few thousand samples per pixel on that grid; larger radii need
+ * the multi-pass separable morphological or jump-flooding infrastructure of the compositor,
+ * which is tracked with DST01/GPU05.
  */
 
 #pragma once
@@ -56,14 +58,23 @@ namespace blender::texture_dilate_erode {
  * resolution: the same 1024x1024 grid as COM01/COM02/COM04. */
 constexpr int kReferenceResolution = texture_blur::kReferenceResolution;
 
-/** Largest signed distance, in pixels, accepted by CPU and GPU. Larger values are clamped. */
-constexpr int kMaxDistancePixels = 32;
+/** Signed `Distance` socket and `Falloff Size` socket ranges, in relative UV units of the
+ * evaluated tile: the historical 32 px cap of the 1024 reference grid. A value of 1.0 spans the
+ * full tile along that axis; the evaluator converts to pixels with the current grid extent, so
+ * the same node keeps its appearance at any resolution. */
+constexpr float kMaxDistanceUV = 32.0f / float(texture_units::kFallbackResolution);
+constexpr float kMaxFalloffUV = 32.0f / float(texture_units::kFallbackResolution);
 
-/** Largest Falloff Size, in pixels, accepted by the Threshold method (clamped). */
-constexpr int kMaxFalloffPixels = 32;
+/** Maximum Threshold distance search: |distance| + falloff_size after clamping, in UV units. */
+constexpr float kMaxSearchUV = kMaxDistanceUV + kMaxFalloffUV;
 
-/** Maximum Threshold distance search radius: |distance| + falloff_size after clamping. */
-constexpr int kMaxThresholdSearchPixels = kMaxDistancePixels + kMaxFalloffPixels;
+/** Tolerance for the half-open boundary test when converting relative UV sizes to whole pixel
+ * offsets, protecting exact integer ratios (for example 2/1024 on a 1024 grid) from floating
+ * point truncation. Mirrored by the GLSL emitter and the numpy reference. */
+constexpr float kBoundaryEpsilon = 1e-4f;
+
+/** Tolerance of the squared normalized distance test of circular windows. */
+constexpr float kDistanceEpsilonSq = 1e-7f;
 
 /** Method ids, identical to #eTex_DilateErodeMethod in DNA_texture_types.h. */
 enum class Method : int {
@@ -125,28 +136,37 @@ inline int pack_properties(const int method, const int falloff)
   return m | (f << kFalloffShift);
 }
 
-/** Signed distance clamped to the supported range. Non-finite values become the identity. */
+/** Signed distance (relative UV) clamped to the supported range. Non-finite values become the
+ * identity. */
 inline float clamp_distance(const float distance)
 {
   if (!std::isfinite(distance)) {
     return 0.0f;
   }
-  return std::clamp(distance, -float(kMaxDistancePixels), float(kMaxDistancePixels));
+  return std::clamp(distance, -kMaxDistanceUV, kMaxDistanceUV);
 }
 
-/** Falloff size clamped to the supported range; non-positive values become zero. */
+/** Falloff size (relative UV) clamped to the supported range; non-positive values become zero. */
 inline float clamp_falloff(const float falloff)
 {
   if (!std::isfinite(falloff) || !(falloff > 0.0f)) {
     return 0.0f;
   }
-  return std::min(falloff, float(kMaxFalloffPixels));
+  return std::min(falloff, kMaxFalloffUV);
 }
 
-/** Integer structuring element radius of a signed distance (half away from zero). */
-inline int rounded_radius(const float distance)
+/** Number of whole pixel offsets covered by a relative size on an axis of `extent` cells. */
+inline int covered_pixels(const float abs_size_uv, const int extent)
 {
-  return int(std::floor(std::abs(clamp_distance(distance)) + 0.5f));
+  const float px = abs_size_uv * float(texture_units::extent_or_fallback(extent));
+  return int(std::floor(px + kBoundaryEpsilon));
+}
+
+/** Pixel radius of a signed relative distance on an axis of `extent` cells. */
+inline float radius_pixels(const float distance_uv, const int extent)
+{
+  return std::abs(clamp_distance(distance_uv)) *
+         float(texture_units::extent_or_fallback(extent));
 }
 
 inline bool is_dilate(const float distance)
@@ -176,15 +196,15 @@ inline float falloff_curve(const int type, const float t)
   }
 }
 
-/** Unnormalized Gaussian weight of Feather tap `i` for a structuring radius `radius`. Reuses
+/** Unnormalized Gaussian weight of Feather tap `i` for a pixel radius `radius_px`. Reuses
  * the COM01 Gaussian kernel (`math::filter_kernel_value`). */
-inline float feather_weight(const int i, const int radius)
+inline float feather_weight(const int i, const float radius_px)
 {
-  if (radius <= 0) {
+  if (!(radius_px > 0.0f)) {
     return i == 0 ? 1.0f : 0.0f;
   }
   return texture_blur::filter_weight(int(texture_blur::BlurFilter::Gauss),
-                                     float(i) / float(radius));
+                                     float(i) / radius_px);
 }
 
 /** Remap a signed distance to the Threshold mask value. */
@@ -196,13 +216,22 @@ inline float threshold_value(const float signed_distance,
   return std::clamp((signed_distance + distance) / f, 0.0f, 1.0f);
 }
 
-/** Square structuring element (Step): maximum for dilation, minimum for erosion. */
+/** Square structuring element (Step): maximum for dilation, minimum for erosion. `distance` is
+ * a signed relative UV size converted per axis with the grid extents `width` and `height`. */
 template<typename Sample>
-float step_sample(const int radius, const bool dilate, Sample sample)
+float step_sample(const float distance, const int width, const int height, Sample sample)
 {
+  const float d = clamp_distance(distance);
+  const float ad = std::abs(d);
+  const int nx = covered_pixels(ad, width);
+  const int ny = covered_pixels(ad, height);
+  if (nx <= 0 && ny <= 0) {
+    return sample(0, 0);
+  }
+  const bool dilate = is_dilate(d);
   float value = sample(0, 0);
-  for (int dy = -radius; dy <= radius; dy++) {
-    for (int dx = -radius; dx <= radius; dx++) {
+  for (int dy = -ny; dy <= ny; dy++) {
+    for (int dx = -nx; dx <= nx; dx++) {
       const float v = sample(dx, dy);
       value = dilate ? std::max(value, v) : std::min(value, v);
     }
@@ -210,15 +239,29 @@ float step_sample(const int radius, const bool dilate, Sample sample)
   return value;
 }
 
-/** Circular structuring element (Distance): maximum for dilation, minimum for erosion. */
+/** Circular structuring element (Distance): maximum for dilation, minimum for erosion. The
+ * circle is defined in normalized UV space, so rectangular grids produce an ellipse in pixels
+ * matching the same relative window. */
 template<typename Sample>
-float distance_sample(const int radius, const bool dilate, Sample sample)
+float distance_sample(const float distance, const int width, const int height, Sample sample)
 {
+  const float d = clamp_distance(distance);
+  const float ad = std::abs(d);
+  const int nx = covered_pixels(ad, width);
+  const int ny = covered_pixels(ad, height);
+  if (nx <= 0 && ny <= 0) {
+    return sample(0, 0);
+  }
+  const bool dilate = is_dilate(d);
+  const float ext_w = float(texture_units::extent_or_fallback(width));
+  const float ext_h = float(texture_units::extent_or_fallback(height));
+  const float limit_sq = ad * ad + kDistanceEpsilonSq;
   float value = sample(0, 0);
-  const int r2 = radius * radius;
-  for (int dy = -radius; dy <= radius; dy++) {
-    for (int dx = -radius; dx <= radius; dx++) {
-      if (dx * dx + dy * dy > r2) {
+  for (int dy = -ny; dy <= ny; dy++) {
+    for (int dx = -nx; dx <= nx; dx++) {
+      const float ox = float(dx) / ext_w;
+      const float oy = float(dy) / ext_h;
+      if (ox * ox + oy * oy > limit_sq) {
         continue;
       }
       const float v = sample(dx, dy);
@@ -228,10 +271,15 @@ float distance_sample(const int radius, const bool dilate, Sample sample)
   return value;
 }
 
-/** Distance Threshold: exact signed distance to the closest opposite-class pixel inside the
- * bounded search radius, remapped through #threshold_value. Distance zero is the identity. */
+/** Distance Threshold: exact signed distance (in UV units) to the closest opposite-class pixel
+ * inside the bounded search radius, remapped through #threshold_value. Distance zero is the
+ * identity. */
 template<typename Sample>
-float threshold_sample(const float distance, const float falloff_size, Sample sample)
+float threshold_sample(const float distance,
+                       const float falloff_size,
+                       const int width,
+                       const int height,
+                       Sample sample)
 {
   const float d = clamp_distance(distance);
   const float center = sample(0, 0);
@@ -239,23 +287,27 @@ float threshold_sample(const float distance, const float falloff_size, Sample sa
     return center;
   }
   const float f = std::max(clamp_falloff(falloff_size), 1e-6f);
-  const int radius = std::clamp(int(std::ceil(std::abs(d) + f)),
-                                1,
-                                kMaxThresholdSearchPixels);
+  const float search = std::abs(d) + f;
+  const int nx = covered_pixels(search, width);
+  const int ny = covered_pixels(search, height);
+  const float ext_w = float(texture_units::extent_or_fallback(width));
+  const float ext_h = float(texture_units::extent_or_fallback(height));
+  const float limit_sq = search * search + kDistanceEpsilonSq;
   const bool is_masked = center > 0.5f;
-  const int r2 = radius * radius;
   float best_sq = std::numeric_limits<float>::infinity();
-  for (int dy = -radius; dy <= radius; dy++) {
-    for (int dx = -radius; dx <= radius; dx++) {
-      const int d2 = dx * dx + dy * dy;
-      if (d2 == 0 || d2 > r2) {
+  for (int dy = -ny; dy <= ny; dy++) {
+    for (int dx = -nx; dx <= nx; dx++) {
+      if (dx == 0 && dy == 0) {
+        continue;
+      }
+      const float ox = float(dx) / ext_w;
+      const float oy = float(dy) / ext_h;
+      const float d2 = ox * ox + oy * oy;
+      if (d2 > limit_sq || d2 >= best_sq) {
         continue;
       }
       if ((sample(dx, dy) > 0.5f) != is_masked) {
-        const float dd = float(d2);
-        if (dd < best_sq) {
-          best_sq = dd;
-        }
+        best_sq = d2;
       }
     }
   }
@@ -265,33 +317,48 @@ float threshold_sample(const float distance, const float falloff_size, Sample sa
     signed_distance = is_masked ? dist : -dist;
   }
   else {
-    signed_distance = is_masked ? float(radius + 1) : -float(radius + 1);
+    signed_distance = is_masked ? (search + f) : -(search + f);
   }
   return threshold_value(signed_distance, d, f);
 }
 
 /** Distance Feather: the compositor separable morphological inverse distance mixed with a
- * Gaussian blur, composed exactly as horizontal then vertical 1D passes in one evaluation. */
+ * Gaussian blur, composed exactly as horizontal then vertical 1D passes in one evaluation.
+ * The horizontal and vertical taps are bounded per axis by `|distance|` in UV units. */
 template<typename Sample>
-float feather_sample(const int radius,
-                     const bool dilate,
+float feather_sample(const float distance,
                      const int falloff_type,
+                     const int width,
+                     const int height,
                      Sample sample)
 {
-  if (radius <= 0) {
+  const float d = clamp_distance(distance);
+  const float ad = std::abs(d);
+  const int nx = covered_pixels(ad, width);
+  const int ny = covered_pixels(ad, height);
+  if (nx <= 0 && ny <= 0) {
     return sample(0, 0);
   }
-  const float rf = float(radius);
-  const float w0 = feather_weight(0, radius);
-  float sum = w0;
-  for (int i = 1; i <= radius; i++) {
-    sum += 2.0f * feather_weight(i, radius);
-  }
-  const float inv_sum = sum > 0.0f ? 1.0f / sum : 1.0f;
+  const bool dilate = is_dilate(d);
+  const float rx = radius_pixels(d, width);
+  const float ry = radius_pixels(d, height);
 
-  auto weight = [&](const int i) { return feather_weight(i, radius) * inv_sum; };
-  auto falloff = [&](const int i) {
-    return i == 0 ? 1.0f : falloff_curve(falloff_type, float(i) / rf);
+  auto axis_inv_sum = [](const int count, const float radius_px) {
+    float sum = feather_weight(0, radius_px);
+    for (int i = 1; i <= count; i++) {
+      sum += 2.0f * feather_weight(i, radius_px);
+    }
+    return sum > 0.0f ? 1.0f / sum : 1.0f;
+  };
+  const float inv_sum_x = axis_inv_sum(nx, rx);
+  const float inv_sum_y = axis_inv_sum(ny, ry);
+  auto weight_x = [&](const int i) { return feather_weight(i, rx) * inv_sum_x; };
+  auto weight_y = [&](const int i) { return feather_weight(i, ry) * inv_sum_y; };
+  auto falloff_x = [&](const int i) {
+    return i == 0 ? 1.0f : falloff_curve(falloff_type, float(i) / rx);
+  };
+  auto falloff_y = [&](const int i) {
+    return i == 0 ? 1.0f : falloff_curve(falloff_type, float(i) / ry);
   };
   auto transform = [&](const float v) { return dilate ? v : (1.0f - v); };
 
@@ -299,12 +366,12 @@ float feather_sample(const int radius,
    * erosion, exactly like FUNCTION in compositor_morphological_distance_feather.glsl). */
   auto horizontal = [&](const int row) {
     const float t0 = transform(sample(0, row));
-    float accum = t0 * weight(0);
+    float accum = t0 * weight_x(0);
     float limit = t0;
     float limit_falloff = 1.0f;
-    for (int i = 1; i <= radius; i++) {
-      const float wi = weight(i);
-      const float fi = falloff(i);
+    for (int i = 1; i <= nx; i++) {
+      const float wi = weight_x(i);
+      const float fi = falloff_x(i);
       const float vp = transform(sample(i, row));
       const float vm = transform(sample(-i, row));
       accum += (vp + vm) * wi;
@@ -324,12 +391,12 @@ float feather_sample(const int radius,
 
   /* Vertical pass over the horizontal results, already in F-space. */
   const float h0 = horizontal(0);
-  float accum = h0 * weight(0);
+  float accum = h0 * weight_y(0);
   float limit = h0;
   float limit_falloff = 1.0f;
-  for (int j = 1; j <= radius; j++) {
-    const float wj = weight(j);
-    const float fj = falloff(j);
+  for (int j = 1; j <= ny; j++) {
+    const float wj = weight_y(j);
+    const float fj = falloff_y(j);
     const float hp = horizontal(j);
     const float hm = horizontal(-j);
     accum += (hp + hm) * wj;

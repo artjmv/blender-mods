@@ -7,7 +7,15 @@
 #include <algorithm>
 #include <cmath>
 
+#include "node_texture_units.hh"
+
 namespace blender::texture_edge_detect {
+
+/* Width and Roundness are relative to the tile (UV per axis). The defaults reproduce the
+ * historical 2/512 width at a 512-unit reference grid. */
+constexpr float kDefaultWidthUV = 2.0f / 512.0f;
+constexpr float kMaxWidthUV = 32.0f / 512.0f;
+constexpr float kMaxRoundnessUV = 32.0f / 512.0f;
 
 /* Optional adaptive min/max tiles over the discrete input grid used to prove that no sample
  * inside the radius differs from a reference value without scanning every probe. */
@@ -20,21 +28,31 @@ struct EdgeDetectCoverageTiles {
 };
 
 /* Kernel of the edge operator on the discrete output grid. Every value is derived from the
- * node inputs once, so per-cell coverage and per-pixel shrink share identical arithmetic. */
+ * node inputs once, so per-cell coverage and per-pixel shrink share identical arithmetic.
+ * Distances are measured in normalized UV coordinates `(i / w, j / h)`. */
 template<typename Sample>
 struct EdgeDetectKernel {
   int w;
   int h;
-  int radius;
+  int probe_radius_x;
+  int probe_radius_y;
   bool tile;
   float threshold;
   float reach;
   float half_gap;
+  float pixel_uv;
   Sample sample;
 
   int bound(const int a, const int n) const
   {
     return tile ? (a + n) % n : std::clamp(a, 0, n - 1);
+  }
+
+  /* Coverage values are dimensionless antialiasing fractions in 0..1; the output thickness
+   * cap converts the UV half gap back to the shorter-axis pixel size. */
+  float coverage_cap() const
+  {
+    return std::min(1.0f, half_gap / pixel_uv);
   }
 
   /* Coverage of the boundary of the cell at (u, v) against its own reference sample.
@@ -49,12 +67,12 @@ struct EdgeDetectKernel {
   float coverage(const int u, const int v, const EdgeDetectCoverageTiles *tiles) const
   {
     const float ref = sample(u, v);
-    if (tiles != nullptr && radius >= 2) {
+    if (tiles != nullptr && probe_radius_x >= 2 && probe_radius_y >= 2) {
       /* Clamp the search square to the real grid; clamped border samples live inside it. */
-      const int x0 = std::clamp(u - radius, 0, w - 1);
-      const int x1 = std::clamp(u + radius, 0, w - 1);
-      const int y0 = std::clamp(v - radius, 0, h - 1);
-      const int y1 = std::clamp(v + radius, 0, h - 1);
+      const int x0 = std::clamp(u - probe_radius_x, 0, w - 1);
+      const int x1 = std::clamp(u + probe_radius_x, 0, w - 1);
+      const int y0 = std::clamp(v - probe_radius_y, 0, h - 1);
+      const int y1 = std::clamp(v + probe_radius_y, 0, h - 1);
       const int tx0 = x0 / tiles->tile;
       const int tx1 = x1 / tiles->tile;
       const int ty0 = y0 / tiles->tile;
@@ -75,9 +93,11 @@ struct EdgeDetectKernel {
            * the tile lies within `reach` of the reference cell. */
           const int cell_x0 = tx * tiles->tile;
           const int cell_x1 = std::min(cell_x0 + tiles->tile - 1, w - 1);
-          const int dx = std::max(std::abs(cell_x0 - u), std::abs(cell_x1 - u));
-          const int dy = std::max(std::abs(cell_y0 - v), std::abs(cell_y1 - v));
-          if (float(dx * dx + dy * dy) <= reach2) {
+          const float dx = std::max(std::abs(cell_x0 - u), std::abs(cell_x1 - u)) /
+                           float(w);
+          const float dy = std::max(std::abs(cell_y0 - v), std::abs(cell_y1 - v)) /
+                           float(h);
+          if (dx * dx + dy * dy <= reach2) {
             return 1.0f;
           }
           has_nonuniform_partial = true;
@@ -87,27 +107,28 @@ struct EdgeDetectKernel {
         return 0.0f;
       }
     }
-    const int radius2 = radius * radius;
+    const float search = reach + pixel_uv;
+    const float search2 = search * search;
     float coverage = 0.0f;
-    for (int jj = 0; jj <= radius; ++jj) {
+    for (int jj = 0; jj <= probe_radius_y; ++jj) {
+      const float dy = float(jj) / float(h);
+      if (dy * dy > search2) {
+        break;
+      }
+      const int max_i = std::min(probe_radius_x, int(std::floor(std::sqrt(search2 - dy * dy) * w)));
       for (int sy = 0; sy <= (jj == 0 ? 0 : 1); ++sy) {
         const int j = (sy == 0) ? -jj : jj;
-        /* If jj == 0, j = 0 once. For jj > 0 visit both -jj and +jj. */
         if (jj == 0 && sy == 1) {
           continue;
         }
-        for (int ii = 0; ii <= radius; ++ii) {
-          const int remaining = radius2 - j * j;
-          if (ii * ii > remaining) {
-            break;
-          }
+        for (int ii = 0; ii <= max_i; ++ii) {
           for (int sx = 0; sx <= (ii == 0 ? 0 : 1); ++sx) {
             const int i = (sx == 0) ? -ii : ii;
             const int x = bound(u + i, w);
             const int y = bound(v + j, h);
             if (std::abs(sample(x, y) - ref) > threshold) {
-              const float dist = std::sqrt(float(i * i + j * j));
-              const float c = reach + 1.0f - dist;
+              const float dist = texture_units::offset_distance_uv(i, j, w, h);
+              const float c = (reach + pixel_uv - dist) / pixel_uv;
               if (c >= 1.0f) {
                 return 1.0f;
               }
@@ -140,12 +161,15 @@ EdgeDetectKernel<Sample> edge_detect_kernel(const int w,
                                             const float roundness,
                                             Sample sample)
 {
-  const float scale = float(std::min(w, h)) / 512.0f;
-  const int radius = int(std::clamp(roundness, 0.0f, 32.0f) * scale + 0.5f);
-  const float half_gap = std::clamp(gap, 0.0f, 32.0f) * scale * 0.5f;
-  const float reach = float(radius) + half_gap;
-  const int probe_radius = int(std::ceil(reach));
-  return EdgeDetectKernel<Sample>{w, h, probe_radius, tile, threshold, reach, half_gap, sample};
+  const float pixel_uv = texture_units::pixel_size_uv(w, h);
+  const float half_gap = texture_units::relative_size(gap, kMaxWidthUV) * 0.5f;
+  const float radius = texture_units::relative_size(roundness, kMaxRoundnessUV);
+  const float reach = radius + half_gap;
+  const float search = reach + pixel_uv;
+  const int probe_radius_x = int(std::ceil(search * float(w)));
+  const int probe_radius_y = int(std::ceil(search * float(h)));
+  return EdgeDetectKernel<Sample>{
+      w, h, probe_radius_x, probe_radius_y, tile, threshold, reach, half_gap, pixel_uv, sample};
 }
 
 /* Coverage field of a single cell, independent of the output pixel center. Materialized once
@@ -162,10 +186,10 @@ float edge_detect_coverage_value(const int w,
                                  Sample sample)
 {
   const auto kernel = edge_detect_kernel(w, h, tile, threshold, gap, roundness, sample);
-  if (kernel.half_gap <= 0.0f || kernel.radius <= 0) {
+  if (kernel.half_gap <= 0.0f) {
     return 0.0f;
   }
-  return std::min(kernel.coverage(u, v), kernel.half_gap);
+  return std::min(kernel.coverage(u, v), kernel.coverage_cap());
 }
 
 /* Shrink (erosion) stage around one output pixel using a precomputed edge evaluator
@@ -181,24 +205,31 @@ float edge_detect_shrink_value(const int w,
                                const float roundness,
                                EdgeFn edge_at)
 {
-  const float scale = float(std::min(w, h)) / 512.0f;
-  const int r = int(std::clamp(roundness, 0.0f, 32.0f) * scale + 0.5f);
-  const float half_gap = std::clamp(gap, 0.0f, 32.0f) * scale * 0.5f;
+  const float pixel_uv = texture_units::pixel_size_uv(w, h);
+  const float half_gap = texture_units::relative_size(gap, kMaxWidthUV) * 0.5f;
   if (half_gap <= 0.0f) {
     return 0.0f;
   }
   (void)threshold;
+  const float radius = texture_units::relative_size(roundness, kMaxRoundnessUV);
+  const float radius2 = radius * radius;
+  const int rx = int(std::ceil(radius * float(w)));
+  const int ry = int(std::ceil(radius * float(h)));
   const auto bound = [tile](const int a, const int n) {
     return tile ? (a + n) % n : std::clamp(a, 0, n - 1);
   };
   float result = edge_at(x, y);
-  for (int j = -r; j <= r && result > 0.0f; ++j) {
-    const int span = int(std::sqrt(float(r * r - j * j)));
+  for (int j = -ry; j <= ry && result > 0.0f; ++j) {
+    const float v = float(j) / float(h);
+    if (v * v > radius2) {
+      continue;
+    }
+    const int span = std::min(rx, int(std::floor(std::sqrt(radius2 - v * v) * w)));
     for (int i = -span; i <= span && result > 0.0f; ++i) {
       result = std::min(result, edge_at(bound(x + i, w), bound(y + j, h)));
     }
   }
-  return std::min(result, half_gap);
+  return std::min(result, std::min(1.0f, half_gap / pixel_uv));
 }
 
 /* Mirror the two compute stages. Visit the center first so flat interiors
@@ -223,16 +254,21 @@ float edge_detect_value(const int w,
     return tile ? (a + n) % n : std::clamp(a, 0, n - 1);
   };
   float result = kernel.edge(x, y, center);
-  const int r = int(std::clamp(roundness, 0.0f, 32.0f) *
-                    (float(std::min(w, h)) / 512.0f) + 0.5f);
-  for (int j = -r; j <= r && result > 0.0f; ++j) {
-    const int span = int(std::sqrt(float(r * r - j * j)));
+  const float radius = texture_units::relative_size(roundness, kMaxRoundnessUV);
+  const float radius2 = radius * radius;
+  const int rx = int(std::ceil(radius * float(w)));
+  const int ry = int(std::ceil(radius * float(h)));
+  for (int j = -ry; j <= ry && result > 0.0f; ++j) {
+    const float v = float(j) / float(h);
+    if (v * v > radius2) {
+      continue;
+    }
+    const int span = std::min(rx, int(std::floor(std::sqrt(radius2 - v * v) * w)));
     for (int i = -span; i <= span && result > 0.0f; ++i) {
-      result = std::min(result,
-                        kernel.edge(bound(x + i, w), bound(y + j, h), center));
+      result = std::min(result, kernel.edge(bound(x + i, w), bound(y + j, h), center));
     }
   }
-  return std::min(result, kernel.half_gap);
+  return std::min(result, kernel.coverage_cap());
 }
 
 }  // namespace blender::texture_edge_detect

@@ -92,6 +92,7 @@ constexpr int TEX_NODE_BEVEL = 462;
 constexpr int TEX_NODE_AUTO_LEVELS = 463;
 constexpr int TEX_NODE_EDGE_DETECT = 464;
 constexpr int TEX_NODE_EDGE_WEAR = 468;
+constexpr int TEX_NODE_PATTERN_MAKER = 469;
 constexpr int TEX_NODE_DIRT = 467;
 constexpr int TEX_NODE_FLOOD_FILL_RANDOM_COLOR = 465;
 constexpr int TEX_NODE_FLOOD_FILL_GRADIENT = 466;
@@ -178,6 +179,7 @@ static_assert(TEX_NODE_EDGE_DETECT == 464);
 static_assert(TEX_NODE_DIRT == 467);
 static_assert(TEX_NODE_FLOOD_FILL_RANDOM_COLOR == 465);
 static_assert(TEX_NODE_FLOOD_FILL_GRADIENT == 466);
+static_assert(TEX_NODE_PATTERN_MAKER == 469);
 static_assert(TEX_NODE_PROC == 500);
 static_assert(TEX_NODE_PROC_MAX == 600);
 static_assert(TEX_NODE_MODERN_FIRST == 601);
@@ -470,6 +472,7 @@ OpClassInfo classify_node(const int type_id)
     case TEX_NODE_AT:
     case TEX_NODE_MAPPING:
     case TEX_NODE_VECTOR_ROTATE:
+    case TEX_NODE_PATTERN_MAKER:
       return remapper();
 
     /* Internal validation node: 3x3 box filter (radius 1 pixel). */

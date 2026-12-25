@@ -20,8 +20,9 @@
  * - GPU05 global pass dispatch, GPU03 cache (sockets + custom1/custom2 + links) and the
  *   Viewer / Image Output routes.
  *
- * Backends: CPU (`evaluate`, 1024x1024 reference grid like COM01), GPU compute (Global pass),
- * and explicit rejection in EEVEE material code generation and Cycles (no pixel grid there).
+ * Backends: CPU (`evaluate`, consumer resolution with the 1024x1024 reference fallback like
+ * COM01), GPU compute (Global pass), and explicit rejection in EEVEE material code generation
+ * and Cycles (no pixel grid there).
  */
 
 #include <algorithm>
@@ -49,13 +50,13 @@ static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_RGBA, N_("Guide"), 0.5f, 0.5f, 0.5f, 1.0f},
     {SOCK_FLOAT,
      N_("Radius"),
-     4.0f,
+     texture_blur::kDefaultSizeUV,
      0.0f,
      0.0f,
      0.0f,
      0.0f,
-     float(texture_blur::kMaxRadiusPixels),
-     PROP_PIXEL},
+     texture_blur::kMaxSizeUV,
+     PROP_NONE},
     {SOCK_FLOAT,
      N_("Sensitivity"),
      0.1f,
@@ -75,7 +76,7 @@ static bke::bNodeSocketTemplate outputs[] = {
 
 static int blur_filter(const bNode *node)
 {
-  return texture_blur::filter_is_valid(node->custom1) ? node->custom1 : int(BlurFilter::Gauss);
+  return texture_blur::bilateral_filter_is_valid(node->custom1) ? node->custom1 : int(BlurFilter::Gauss);
 }
 
 static bool guide_is_linked(const bNode *node)
@@ -100,21 +101,25 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int filter = blur_filter(node);
   const bool tileable = (node->custom2 & TEX_TILE_ON) != 0;
   const bool use_guide = guide_is_linked(node);
-  const float radius = texture_blur::clamp_radius(tex_input_value(in[2], p, thread));
+  const float size_uv = tex_input_value(in[2], p, thread);
   const float sensitivity = std::max(0.0f, tex_input_value(in[3], p, thread));
-  const int n = texture_blur::tap_count(radius);
-
-  /* Radius 0 or Sensitivity 0 are the identity, like the compositor Bilateral Blur with
-   * Size = 0 or Threshold = 0. */
-  if (n == 0 || !(sensitivity > 0.0f)) {
-    tex_input_rgba(out, in[0], p, thread);
-    return;
-  }
 
   /* Real evaluation resolution when the consumer provides one, otherwise the 1024 reference
    * grid (same convention as Blur COM01). */
   const int width = texture_blur::grid_extent(p->resolution_x);
   const int height = texture_blur::grid_extent(p->resolution_y);
+  const float radius_x = texture_blur::size_uv_to_pixels(size_uv, width);
+  const float radius_y = texture_blur::size_uv_to_pixels(size_uv, height);
+  const int nx = texture_blur::tap_count(radius_x);
+  const int ny = texture_blur::tap_count(radius_y);
+
+  /* Radius 0 or Sensitivity 0 are the identity, like the compositor Bilateral Blur with
+   * Size = 0 or Threshold = 0. */
+  if (nx == 0 || ny == 0 || !(sensitivity > 0.0f)) {
+    tex_input_rgba(out, in[0], p, thread);
+    return;
+  }
+
   const int center_x = texture_blur::grid_index(p->co[0], width);
   const int center_y = texture_blur::grid_index(p->co[1], height);
 
@@ -145,15 +150,15 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
 
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   float total = 0.0f;
-  for (int dy = -n; dy <= n; dy++) {
-    for (int dx = -n; dx <= n; dx++) {
+  for (int dy = -ny; dy <= ny; dy++) {
+    for (int dx = -nx; dx <= nx; dx++) {
       float color[4];
       float guide[4];
       sample(dx, dy, color, guide);
       const float diff = texture_blur::guide_difference(center_guide, guide);
       const float range_weight = texture_blur::bilateral_range_weight(diff, sensitivity);
-      const float weight = texture_blur::spatial_weight(filter, dx, dy, radius, radius) *
-                           range_weight;
+      const float weight =
+          texture_blur::spatial_weight(filter, dx, dy, radius_x, radius_y) * range_weight;
       total += weight;
       for (int c = 0; c < 4; c++) {
         acc[c] += weight * color[c];
@@ -192,7 +197,7 @@ static void init(bNodeTree * /*ntree*/, bNode *node)
 
 static void update(bNodeTree * /*ntree*/, bNode *node)
 {
-  if (!texture_blur::filter_is_valid(node->custom1)) {
+  if (!texture_blur::bilateral_filter_is_valid(node->custom1)) {
     node->custom1 = int16_t(BlurFilter::Gauss);
   }
 }

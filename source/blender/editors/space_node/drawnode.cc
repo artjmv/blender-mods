@@ -1412,18 +1412,18 @@ static void draw_texture_transform_actions(ui::Layout &column, PointerRNA *socke
     RNA_string_set(&props, "action", action);
   };
   if (rotate) {
-    button("âˆ’45Â°", "ROTATE_MINUS");
-    button("+45Â°", "ROTATE_PLUS");
+    button("−45°", "ROTATE_MINUS");
+    button("+45°", "ROTATE_PLUS");
     row = &column.row(true);
     row->context_ptr_set("texture_transform_socket", socket);
-    button("âˆ’90Â°", "ROTATE_MINUS_90");
-    button("+90Â°", "ROTATE_PLUS_90");
+    button("−90°", "ROTATE_MINUS_90");
+    button("+90°", "ROTATE_PLUS_90");
   }
   else {
-    button("â†”", "MIRROR_X");
-    button("â†•", "MIRROR_Y");
-    button("Ã—2", "DOUBLE");
-    button("Ã·2", "HALF");
+    button("↔", "MIRROR_X");
+    button("↕", "MIRROR_Y");
+    button("×2", "DOUBLE");
+    button("÷2", "HALF");
   }
 }
 

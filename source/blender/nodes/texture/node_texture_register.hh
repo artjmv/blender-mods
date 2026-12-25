@@ -31,6 +31,7 @@ void register_node_type_tex_value_scan();
 void register_node_type_tex_value_range();
 void register_node_type_tex_height_blend();
 void register_node_type_tex_pattern();
+void register_node_type_tex_pattern_maker();
 void register_node_type_tex_curve_vector();
 void register_node_type_tex_normal_blend();
 void register_node_type_tex_shape();

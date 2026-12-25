@@ -8,7 +8,9 @@
  * Shared definition of the Blur filter kernel used by the Texture Node Editor (task COM01).
  *
  * The Blur node convolves its input with a symmetric 2D kernel evaluated on the normalized
- * distance to the center. The 1D weight function is `math::filter_kernel_value` of BLI, the
+ * distance to the center. `Size X` and `Size Y` are relative lengths per axis (task REL02):
+ * 1.0 spans the full tile width/height, like Bevel and Slope Blur. The 1D weight function is
+ * `math::filter_kernel_value` of BLI, the
  * same kernel set used by the compositor Blur node (`CompositorNodeBlur`) and its
  * `SymmetricBlurWeights` cache. The GPU code generator in `node_texture_gpu.cc` emits a GLSL
  * copy of the very same formulas, so CPU, compute and reference tests agree. The Box kernel is
@@ -17,16 +19,17 @@
  *
  * Two kinds of sampling exist for one node:
  *
- * - GPU (compute pass, `OpClass::Global`): the radius is expressed in pixels of the image
- *   being evaluated. Every output pixel reads its neighbors from the materialized input image
+ * - GPU (compute pass, `OpClass::Global`): the relative radius is converted to pixels of the
+ *   image being evaluated (per axis) and the tap count is rounded once on that grid. Every
+ *   output pixel reads its neighbors from the materialized input image
  *   through the GPU04 sampling library (`bl_ts_sample_pixel_center`), wrapping with the nominal
  *   image size when the tree is Tileable and clamping to the border otherwise (the same
  *   behavior as the compositor Blur with "Extend Bounds" disabled).
  * - CPU (`exec_fn`): the classic texture evaluator evaluates one coordinate at a time. When
  *   the consumer fills #TexParams::resolution_x / resolution_y (Image Output and Viewer do),
- *   the node maps pixels to the real evaluation grid, snapping every tap to pixel centers, so
- *   the CPU fallback matches the GPU pass at any resolution (including rectangular and odd
- *   sizes). Consumers that do not provide a resolution (material/render evaluation, legacy
+ *   the relative radii convert to pixels of that real grid and the tap count is rounded with
+ *   the same `ceil` rule as the GPU, so the CPU fallback matches the GPU pass at any
+ *   resolution (including rectangular and odd sizes). Consumers that do not provide a resolution (material/render evaluation, legacy
  *   callers) keep the 1024x1024 reference grid of #kReferenceResolution, which is the
  *   historical behavior and still matches the GPU at 1024x1024.
  */
@@ -38,16 +41,30 @@
 
 #include "BLI_math_filter.hh"
 
+#include "node_texture_units.hh"
+
 namespace blender::texture_blur {
 
-/** Largest radius, in pixels, accepted by CPU and GPU. Larger socket values are clamped. The
- * direct 2D convolution costs O((2r + 1)^2) taps per pixel, so the bound keeps a single pass
- * affordable. */
-constexpr int kMaxRadiusPixels = 32;
+/** Canonical UV radius of Bilateral Blur `Radius`: 1.0 spans the full tile along that axis.
+ * The default preserves the historical appearance at the 1024 fallback grid (4 px). */
+constexpr float kDefaultSizeUV = 4.0f / float(texture_units::kFallbackResolution);
+/** Blur `Size X` / `Size Y` default: 0 makes a freshly added Blur node an exact identity,
+ * like the compositor Blur node whose Size vector defaults to zero. */
+constexpr float kDefaultBlurSizeUV = 0.0f;
+constexpr float kBlurSliderMaxUV = 1.0f;
+constexpr float kMaxBlurSizeUV = 2.0f;
+
+/** Bilateral Blur (COM02) still uses the historical 32/1024 cap for its non-separable
+ * O(taps^2) range loop; Blur (COM01) no longer has that upper limit. */
+constexpr float kMaxSizeUV = 32.0f / float(texture_units::kFallbackResolution);
+
+/** Bilateral Blur (COM02) keeps its historical 32-pixel sample budget. Blur (COM01) uses
+ * the exact compositor tap window (`ceil(radius) + 1` per side, no upper cap). */
+constexpr int kMaxSamplesPerSide = 32;
 
 /** Fallback resolution of the CPU evaluator when the consumer does not provide one: one pixel
  * of the reference grid spans `2 / kReferenceResolution` in the [-1, 1] texture domain. */
-constexpr int kReferenceResolution = 1024;
+constexpr int kReferenceResolution = texture_units::kFallbackResolution;
 
 /** `custom1` filter type values, identical to `eTex_BlurFilter` in DNA_texture_types.h. */
 enum class BlurFilter : int {
@@ -58,9 +75,18 @@ enum class BlurFilter : int {
   Catrom = 4,
   Gauss = 5,
   Mitch = 6,
+  /** Compositor "Fast Gaussian". The texture node evaluates it as the exact full-resolution
+   * Gaussian because the per-pixel evaluator has no intermediate pyramid buffer. */
+  FastGauss = 7,
 };
 
 inline bool filter_is_valid(const int filter)
+{
+  return filter >= int(BlurFilter::Box) && filter <= int(BlurFilter::FastGauss);
+}
+
+/** Filter set of Bilateral Blur (COM02): the historical seven kernels, no Fast Gaussian. */
+inline bool bilateral_filter_is_valid(const int filter)
 {
   return filter >= int(BlurFilter::Box) && filter <= int(BlurFilter::Mitch);
 }
@@ -81,6 +107,7 @@ inline math::FilterKernel to_blend_kernel(const int filter)
     case int(BlurFilter::Mitch):
       return math::FilterKernel::Mitch;
     case int(BlurFilter::Gauss):
+    case int(BlurFilter::FastGauss):
     default:
       return math::FilterKernel::Gauss;
   }
@@ -92,16 +119,55 @@ inline float filter_weight(const int filter, const float x)
   return math::filter_kernel_value(to_blend_kernel(filter), x);
 }
 
-/** Radius in pixels after clamping negative and oversized values. */
-inline float clamp_radius(const float radius)
+/** Clamp a relative Blur `Size X` / `Size Y` socket to [0, 2.0]. */
+inline float clamp_blur_size_uv(const float size)
 {
-  if (!(radius > 0.0f)) {
-    return 0.0f;
-  }
-  return radius > float(kMaxRadiusPixels) ? float(kMaxRadiusPixels) : radius;
+  return texture_units::relative_size(size, kMaxBlurSizeUV);
 }
 
-/** Half-width of the tap window for a clamped radius: `ceil(radius)` taps per side. */
+/** Convert a Blur relative size to a pixel radius on a grid axis of `extent` cells. */
+inline float blur_size_uv_to_pixels(const float size_uv, const int extent)
+{
+  return clamp_blur_size_uv(size_uv) * float(texture_units::extent_or_fallback(extent));
+}
+
+/** Number of positive taps per side for a pixel radius: `ceil(radius)` while the radius is
+ * within #kMaxSamplesPerSide, otherwise the fixed budget. 0 for a non-positive radius. */
+inline int blur_sample_count(const float radius_px)
+{
+  if (!(radius_px > 0.0f)) {
+    return 0;
+  }
+  if (radius_px <= float(kMaxSamplesPerSide)) {
+    return int(std::ceil(radius_px));
+  }
+  return kMaxSamplesPerSide;
+}
+
+/** Pixel offset of tap `index` (1..count) on one side of the center. Inside the exact
+ * budget this is `index`; beyond it the taps are spread evenly over the radius and rounded
+ * to the nearest pixel, matching `bl_ts_blur_sample_offset` in the GPU emitter. */
+inline int blur_sample_offset(const int index, const int count, const float radius_px)
+{
+  if (radius_px <= float(kMaxSamplesPerSide)) {
+    return index;
+  }
+  return int(std::floor(float(index) * radius_px / float(count) + 0.5f));
+}
+
+/** Clamp a relative Bilateral Blur `Radius` socket to [0, kMaxSizeUV]. */
+inline float clamp_size_uv(const float size)
+{
+  return texture_units::relative_size(size, kMaxSizeUV);
+}
+
+/** Convert a clamped Bilateral Blur radius to pixels on a grid axis of `extent` cells. */
+inline float size_uv_to_pixels(const float size_uv, const int extent)
+{
+  return clamp_size_uv(size_uv) * float(texture_units::extent_or_fallback(extent));
+}
+
+/** Half-width of the Bilateral Blur tap window for a clamped radius. */
 inline int tap_count(const float clamped_radius)
 {
   return clamped_radius > 0.0f ? int(std::ceil(clamped_radius)) : 0;
@@ -186,6 +252,77 @@ inline float spatial_weight(const int filter,
   const float dist = (filter == int(BlurFilter::Box)) ? std::max(gx, gy) :
                                                        std::sqrt(gx * gx + gy * gy);
   return filter_weight(filter, dist);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Compositor-compatible Blur weights (COM01)
+ * \{ */
+
+/** Positive tap count of one axis, identical to the compositor weights caches:
+ * `ceil(radius)` with no upper cap; 0 for a non-positive radius. */
+inline int blur_axis_tap_count(const float radius_px)
+{
+  return (radius_px > 0.0f) ? int(std::ceil(radius_px)) : 0;
+}
+
+/** Sum of the symmetric 1D weights over [-n, n]. */
+inline float blur_axis_sum(const int filter, const int n, const float radius_px)
+{
+  float sum = filter_weight(filter, 0.0f);
+  if (n > 0) {
+    for (int i = 1; i <= n; i++) {
+      sum += 2.0f * filter_weight(filter, float(i) / radius_px);
+    }
+  }
+  return sum;
+}
+
+/** Whether Blur (COM01) evaluates the separable product of two 1D kernels. Matches the
+ * compositor: Gaussian and Fast Gaussian are always separable; other kernels follow the
+ * `Separable` toggle. */
+inline bool blur_uses_separable(const int filter, const bool separable)
+{
+  return separable || filter == int(BlurFilter::Gauss) ||
+         filter == int(BlurFilter::FastGauss);
+}
+
+/** Normalized 1D weight along the positive axis for a precomputed sum. */
+inline float blur_axis_weight(const int filter,
+                              const int i,
+                              const float radius_px,
+                              const float sum)
+{
+  if (i == 0) {
+    return filter_weight(filter, 0.0f) / sum;
+  }
+  return filter_weight(filter, float(i) / radius_px) / sum;
+}
+
+/** Sum of the symmetric 2D radial weights (nonseparable route), identical to the compositor
+ * `SymmetricBlurWeights`: center, positive axes and one quadrant, all on isotropic distance. */
+inline float blur_radial_sum(const int filter,
+                             const int nx,
+                             const int ny,
+                             const float rx,
+                             const float ry)
+{
+  float sum = filter_weight(filter, 0.0f);
+  for (int x = 1; x <= nx; x++) {
+    sum += 2.0f * filter_weight(filter, float(x) / rx);
+  }
+  for (int y = 1; y <= ny; y++) {
+    sum += 2.0f * filter_weight(filter, float(y) / ry);
+  }
+  for (int y = 1; y <= ny; y++) {
+    const float gy = float(y) / ry;
+    for (int x = 1; x <= nx; x++) {
+      const float gx = float(x) / rx;
+      sum += 4.0f * filter_weight(filter, std::sqrt(gx * gx + gy * gy));
+    }
+  }
+  return sum;
 }
 
 /** \} */

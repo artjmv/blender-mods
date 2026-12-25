@@ -143,6 +143,10 @@ uint64_t tex_profiler_next_generation(void);
 
 /** Begin a profiling session. Returns nullptr when disabled or paused. */
 TexProfilerSession *tex_profiler_session_begin(const char *consumer, const char *tree_name);
+/** Begin a profiling session for work that was already requested while capturing.
+ * Unlike #tex_profiler_session_begin, it ignores the current enable/pause state so an
+ * in-flight background job still records its result after Capture is stopped. */
+TexProfilerSession *tex_profiler_session_begin_inflight(const char *consumer, const char *tree_name);
 /**
  * Finish a session. \a status is a #TexProfilerStatus value.
  * \a note is optional diagnostic text (e.g. cancellation or fallback reason).
@@ -374,6 +378,12 @@ class TexProfilerEvalSession {
   {
     if (owns_) {
       status_ = TEX_PROF_STATUS_CANCELLED;
+    }
+  }
+  void mark_pending()
+  {
+    if (owns_) {
+      status_ = TEX_PROF_STATUS_PENDING;
     }
   }
   TexProfilerEvalSession(const TexProfilerEvalSession &) = delete;

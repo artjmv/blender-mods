@@ -10,15 +10,18 @@
  * Semantics (identical for CPU, GPU compute and the independent numpy reference):
  *
  * - The Height input is a scalar field materialized on the evaluated pixel grid. Its gradient is
- *   the central difference in pixel units:
- *       gx = (H(x + 1, y) - H(x - 1, y)) / 2
- *       gy = (H(x, y + 1) - H(x, y - 1)) / 2
- *   so the gradient unit is "height units per pixel". Non-finite height taps count as 0.
- * - The Intensity input is linkable and expressed in pixels of displacement per unit of height
- *   slope ("pixels per height-unit/pixel"). It is clamped to +/-kMaxIntensity and non-finite
- *   values count as 0 (identity).
- * - The Color input is sampled at the displaced pixel position
- *       (x, y) + clamp(Intensity * (gx, gy), -kMaxDisplacementPixels, +kMaxDisplacementPixels)
+ *   the central difference converted to height per normalized UV:
+ *       gx = (H(x + 1, y) - H(x - 1, y)) * 0.5 * width
+ *       gy = (H(x, y + 1) - H(x, y - 1)) * 0.5 * height
+ *   so the gradient unit is "height units per full tile" (height per normalized UV) and is
+ *   resolution independent. Non-finite height taps count as 0.
+ * - The Intensity input is linkable and expressed as a tile fraction of displacement per unit
+ *   of height-per-UV gradient. It is clamped to +/-kMaxIntensity and non-finite values count
+ *   as 0 (identity). Default and soft range are expressed relative to the 1024 reference grid.
+ * - The displacement is computed in UV and clamped to +/-kMaxDisplacement (tile fractions):
+ *       (u, v) + clamp(Intensity * (gx, gy), -kMaxDisplacement, +kMaxDisplacement)
+ *   and converted to pixels only when sampling the Color input
+ *       (x, y) + (dx_uv * width, dy_uv * height)
  *   with bilinear filtering. A constant height has a zero gradient, which makes Warp an exact
  *   identity (the sample stays on the pixel center).
  * - Borders:
@@ -27,9 +30,11 @@
  *   - Otherwise gradient taps clamp to the first/last pixel (Extend) and the displaced sample
  *     clamps bilinearly to the border pixel centers; nothing is zero-padded.
  *
- * Units: all pixel quantities refer to the evaluation resolution supplied by the consumer
- * (Image Output/Viewer), or to the shared 1024x1024 reference grid when no resolution is
- * provided, exactly like COM01-COM04.
+ * Units: Intensity and displacement are relative UV (tile fractions), so 1.0 corresponds to a
+ * full tile along the axis (1024 pixels on the shared reference grid). The evaluation
+ * resolution supplied by the consumer (Image Output/Viewer) is only used to convert height taps
+ * to UV gradients and the final UV displacement to pixels; without a resolution the shared
+ * 1024x1024 reference grid is used, exactly like COM01-COM04.
  */
 
 #pragma once
@@ -45,18 +50,19 @@ namespace blender::texture_warp {
  * resolution: the same 1024x1024 grid as COM01-COM04. */
 constexpr int kReferenceResolution = texture_blur::kReferenceResolution;
 
-/** Largest absolute Intensity accepted by CPU and GPU (pixels per unit height slope). */
-constexpr float kMaxIntensity = 1024.0f;
+/** Largest absolute Intensity accepted by CPU and GPU, as a tile fraction per unit of
+ * height-per-UV gradient. */
+constexpr float kMaxIntensity = 1.0f;
 
-/** Largest absolute displacement per axis, in pixels, after multiplying Intensity by the
- * height gradient. Keeps sampling coordinates and integer pixel indices finite. */
-constexpr float kMaxDisplacementPixels = 4096.0f;
+/** Largest absolute displacement per axis, as a tile fraction (UV), after multiplying
+ * Intensity by the height gradient. Converted to pixels only at sampling time. */
+constexpr float kMaxDisplacement = 4.0f;
 
-/** Default Intensity socket value, in pixels per unit height slope. */
-constexpr float kDefaultIntensity = 8.0f;
+/** Default Intensity socket value: 8 pixels on the 1024 reference grid (8 / 1024 UV). */
+constexpr float kDefaultIntensity = 8.0f / float(kReferenceResolution);
 
-/** Soft UI range of the Intensity socket. */
-constexpr float kSoftIntensity = 64.0f;
+/** Soft UI range of the Intensity socket: 64 pixels on the 1024 reference grid. */
+constexpr float kSoftIntensity = 64.0f / float(kReferenceResolution);
 
 /** Sanitize a height value: non-finite values count as 0 (flat). */
 inline float sanitize_height(const float height)
@@ -73,28 +79,30 @@ inline float clamp_intensity(const float intensity)
   return std::clamp(intensity, -kMaxIntensity, kMaxIntensity);
 }
 
-/** Central-difference height gradient in height units per pixel. */
+/** Central-difference height gradient in height units per normalized UV (full tile). */
 inline void height_gradient(const float h_left,
                             const float h_right,
                             const float h_down,
                             const float h_up,
+                            const int width,
+                            const int height,
                             float &gx,
                             float &gy)
 {
-  gx = (sanitize_height(h_right) - sanitize_height(h_left)) * 0.5f;
-  gy = (sanitize_height(h_up) - sanitize_height(h_down)) * 0.5f;
+  gx = (sanitize_height(h_right) - sanitize_height(h_left)) * 0.5f * float(width);
+  gy = (sanitize_height(h_up) - sanitize_height(h_down)) * 0.5f * float(height);
 }
 
-/** Displacement in pixels for a gradient (height per pixel) and Intensity (pixels per slope). */
-inline void displacement_pixels(const float gx,
-                                const float gy,
-                                const float intensity,
-                                float &dx,
-                                float &dy)
+/** Displacement as a tile fraction (UV) for a height-per-UV gradient and Intensity. */
+inline void displacement_uv(const float gx,
+                            const float gy,
+                            const float intensity,
+                            float &dx,
+                            float &dy)
 {
   const float scale = clamp_intensity(intensity);
-  dx = std::clamp(scale * gx, -kMaxDisplacementPixels, kMaxDisplacementPixels);
-  dy = std::clamp(scale * gy, -kMaxDisplacementPixels, kMaxDisplacementPixels);
+  dx = std::clamp(scale * gx, -kMaxDisplacement, kMaxDisplacement);
+  dy = std::clamp(scale * gy, -kMaxDisplacement, kMaxDisplacement);
   /* Guard against overflow from extreme finite height values. */
   if (!std::isfinite(dx)) {
     dx = 0.0f;

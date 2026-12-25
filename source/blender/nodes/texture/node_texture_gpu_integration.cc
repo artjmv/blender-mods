@@ -197,50 +197,65 @@ CollectedGraph collect_graph(const Span<TexEvalTarget> targets)
   return graph;
 }
 
+static void add_socket_default_param(const bNodeSocket &sock,
+                                     const std::string &prefix,
+                                     std::vector<tex_gpu_graph::Param> &params)
+{
+  const void *value = sock.default_value;
+  if (value == nullptr) {
+    return;
+  }
+  switch (sock.type) {
+    case SOCK_FLOAT: {
+      const auto *v = static_cast<const bNodeSocketValueFloat *>(value);
+      params.push_back(tex_gpu_graph::Param::number(prefix + "float", v->value));
+      break;
+    }
+    case SOCK_INT: {
+      const auto *v = static_cast<const bNodeSocketValueInt *>(value);
+      params.push_back(tex_gpu_graph::Param::integer(prefix + "int", v->value));
+      break;
+    }
+    case SOCK_BOOLEAN: {
+      const auto *v = static_cast<const bNodeSocketValueBoolean *>(value);
+      params.push_back(tex_gpu_graph::Param::boolean(prefix + "bool", v->value));
+      break;
+    }
+    case SOCK_VECTOR: {
+      const auto *v = static_cast<const bNodeSocketValueVector *>(value);
+      params.push_back(tex_gpu_graph::Param::vector3(
+          prefix + "vector", v->value[0], v->value[1], v->value[2]));
+      break;
+    }
+    case SOCK_RGBA: {
+      const auto *v = static_cast<const bNodeSocketValueRGBA *>(value);
+      params.push_back(tex_gpu_graph::Param::color(
+          prefix + "color", v->value[0], v->value[1], v->value[2], v->value[3]));
+      break;
+    }
+    case SOCK_STRING: {
+      const auto *v = static_cast<const bNodeSocketValueString *>(value);
+      params.push_back(tex_gpu_graph::Param::text(prefix + "string", v->value));
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 void add_socket_params(const bNode &node, std::vector<tex_gpu_graph::Param> &params)
 {
+  /* Input defaults carry node settings; output defaults carry values produced by dynamic
+   * nodes such as TextureNodeParameter (its Value lives on the output socket). Both take
+   * part in the cache revision so editing either invalidates cached results. */
   int index = 0;
   for (const bNodeSocket &sock : node.inputs) {
-    const std::string prefix = "in." + std::to_string(index) + ".";
-    const void *value = sock.default_value;
-    if (value != nullptr) {
-      switch (sock.type) {
-        case SOCK_FLOAT: {
-          const auto *v = static_cast<const bNodeSocketValueFloat *>(value);
-          params.push_back(tex_gpu_graph::Param::number(prefix + "float", v->value));
-          break;
-        }
-        case SOCK_INT: {
-          const auto *v = static_cast<const bNodeSocketValueInt *>(value);
-          params.push_back(tex_gpu_graph::Param::integer(prefix + "int", v->value));
-          break;
-        }
-        case SOCK_BOOLEAN: {
-          const auto *v = static_cast<const bNodeSocketValueBoolean *>(value);
-          params.push_back(tex_gpu_graph::Param::boolean(prefix + "bool", v->value));
-          break;
-        }
-        case SOCK_VECTOR: {
-          const auto *v = static_cast<const bNodeSocketValueVector *>(value);
-          params.push_back(tex_gpu_graph::Param::vector3(
-              prefix + "vector", v->value[0], v->value[1], v->value[2]));
-          break;
-        }
-        case SOCK_RGBA: {
-          const auto *v = static_cast<const bNodeSocketValueRGBA *>(value);
-          params.push_back(tex_gpu_graph::Param::color(
-              prefix + "color", v->value[0], v->value[1], v->value[2], v->value[3]));
-          break;
-        }
-        case SOCK_STRING: {
-          const auto *v = static_cast<const bNodeSocketValueString *>(value);
-          params.push_back(tex_gpu_graph::Param::text(prefix + "string", v->value));
-          break;
-        }
-        default:
-          break;
-      }
-    }
+    add_socket_default_param(sock, "in." + std::to_string(index) + ".", params);
+    index++;
+  }
+  index = 0;
+  for (const bNodeSocket &sock : node.outputs) {
+    add_socket_default_param(sock, "out." + std::to_string(index) + ".", params);
     index++;
   }
 }
@@ -342,6 +357,33 @@ struct StorageHasher {
     return out.str();
   }
 };
+
+static void hash_group_tree_content(const bNodeTree &tree,
+                                    StorageHasher &h,
+                                    std::vector<const bNodeTree *> &stack);
+
+static void hash_param_list(StorageHasher &h, const std::vector<tex_gpu_graph::Param> &params)
+{
+  const size_t count = params.size();
+  h.value(count);
+  for (const tex_gpu_graph::Param &p : params) {
+    const size_t name_size = p.name.size();
+    h.value(name_size);
+    h.bytes(p.name.data(), name_size);
+    h.value(int(p.kind));
+    h.value(p.b);
+    h.value(p.i);
+    h.value(p.f);
+    const size_t text_size = p.s.size();
+    h.value(text_size);
+    h.bytes(p.s.data(), text_size);
+    const size_t vec_size = p.vec.size();
+    h.value(vec_size);
+    for (const float v : p.vec) {
+      h.value(v);
+    }
+  }
+}
 
 void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param> &params)
 {
@@ -567,15 +609,60 @@ void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param
     const bNodeTree *group_tree = id_cast<const bNodeTree *>(node.id);
     if (group_tree != nullptr) {
       StorageHasher h;
-      for (const bNode &child : group_tree->nodes) {
-        h.value(child.identifier);
-        h.value(child.type_legacy);
-        h.value(child.custom1);
-        h.value(child.custom2);
+      std::vector<const bNodeTree *> stack;
+      for (const bNodeSocket &sock : node.outputs) {
+        h.value(int(sock.type));
       }
+      hash_group_tree_content(*group_tree, h, stack);
       params.push_back(Param::text("group.content", h.str()));
     }
   }
+}
+
+static void hash_group_tree_content(const bNodeTree &tree,
+                                    StorageHasher &h,
+                                    std::vector<const bNodeTree *> &stack)
+{
+  for (const bNodeTree *active : stack) {
+    if (active == &tree) {
+      return;
+    }
+  }
+  stack.push_back(&tree);
+  int node_count = 0;
+  for (const bNode &child : tree.nodes) {
+    (void)child;
+    node_count++;
+  }
+  h.value(node_count);
+  for (const bNode &child : tree.nodes) {
+    h.value(child.identifier);
+    h.value(child.type_legacy);
+    h.value(child.custom1);
+    h.value(child.custom2);
+    h.value(child.custom3);
+    h.value(child.custom4);
+    for (const bNodeSocket &sock : child.inputs) {
+      h.value(int(sock.type));
+      h.value(int(sock.flag));
+    }
+    for (const bNodeSocket &sock : child.outputs) {
+      h.value(int(sock.type));
+    }
+    std::vector<tex_gpu_graph::Param> tmp;
+    add_socket_params(child, tmp);
+    if (!child.is_group()) {
+      add_node_storage_params(child, tmp);
+    }
+    hash_param_list(h, tmp);
+    if (child.is_group()) {
+      const bNodeTree *sub = id_cast<const bNodeTree *>(child.id);
+      if (sub != nullptr) {
+        hash_group_tree_content(*sub, h, stack);
+      }
+    }
+  }
+  stack.pop_back();
 }
 
 }  // namespace
@@ -678,6 +765,12 @@ bool build_plan_request(const bNodeTree &ntree,
     if (node->idname != nullptr && STREQ(node->idname, "TextureNodeParameter")) {
       /* TextureNodeParameter is a dynamic node without a TEX_NODE_* id. Its output is a
        * constant (compute/preview) or shader parameter (materials), never a pixel pass. */
+      desc.class_override.cls = tex_gpu_graph::OpClass::Pointwise;
+    }
+    if (node->is_group()) {
+      /* Group nodes expand inline into their tree during compilation. They are planned as
+       * pointwise consumers of their inputs; invalid or non-pointwise groups are rejected by
+       * the compiler with an explicit fallback diagnostic. */
       desc.class_override.cls = tex_gpu_graph::OpClass::Pointwise;
     }
     if (r_node_keys != nullptr) {
@@ -849,11 +942,10 @@ bool build_cache_request(const bNodeTree &ntree,
     for (const bNodeSocket &sock : node.inputs) {
       const ResolvedSource src = resolve_producer(sock);
       /* TextureNodeParameter is resolved inline by the GPU builder (constant in compute mode,
-       * shader parameter in material mode); it never produces a pixel pass, so no plan edge
-       * must request its output. */
-      if (src.node != nullptr && (src.node->idname == nullptr ||
-                                  !STREQ(src.node->idname, "TextureNodeParameter")))
-      {
+       * shader parameter in material mode) and never produces a pixel pass, but its output
+       * value still feeds the cache revision through this edge so editing it invalidates
+       * downstream cached results. */
+      if (src.node != nullptr) {
         auto it = graph.index.find(src.node);
         if (it != graph.index.end() && it->second >= 0) {
           const int out_socket = socket_index_in(src.node->outputs, src.socket);

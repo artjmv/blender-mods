@@ -3342,6 +3342,234 @@ class TexTreeLower {
         fail("Slope Blur (TextureNodeSlopeBlur) is not supported in Cycles materials");
         return zero_outs();
       }
+      case TEX_NODE_PATTERN_MAKER: {
+        /* Pattern Maker: deterministic cell grid that samples the connected Texture input at
+         * the cell-local coordinate. Mirrors `node_texture_pattern_maker_math.hh` and the GLSL
+         * emitted by `node_texture_gpu.cc`. */
+        const blender::bNodeSocket *tex_sock = node.inputs.first();
+        const blender::bNodeSocket *coord_sock = tex_sock != nullptr ? tex_sock->next : nullptr;
+        const blender::bNodeLink *coord_link = coord_sock != nullptr ? coord_sock->link : nullptr;
+        const bool coord_linked = coord_link != nullptr &&
+                                  !(coord_link->flag & blender::NODE_LINK_MUTED) &&
+                                  (coord_link->flag & blender::NODE_LINK_VALID) &&
+                                  coord_link->fromnode != nullptr &&
+                                  coord_link->fromsock != nullptr;
+        ShaderOutput *pm_coord = coord_linked ? as_vector(in(1)).value : coord;
+        const int mode = std::clamp(
+            int(node.custom1), 0, int(blender::TEX_PATTERN_MAKER_MAX) - 1);
+
+        ShaderOutput *pm_cx, *pm_cy, *pm_cz;
+        separate_xyz(pm_coord, pm_cx, pm_cy, pm_cz);
+        auto floor_out = [&](ShaderOutput *v) { return math_out(NODE_MATH_FLOOR, v); };
+        auto mul = [&](ShaderOutput *a, ShaderOutput *b) {
+          return math_out(NODE_MATH_MULTIPLY, a, b);
+        };
+        auto add = [&](ShaderOutput *a, ShaderOutput *b) {
+          return math_out(NODE_MATH_ADD, a, b);
+        };
+        auto sub = [&](ShaderOutput *a, ShaderOutput *b) {
+          return math_out(NODE_MATH_SUBTRACT, a, b);
+        };
+        auto even_count = [&](ShaderOutput *r) {
+          ShaderOutput *scaled = mul(r, float_const(0.5f));
+          ShaderOutput *shifted = add(scaled, float_const(0.5f));
+          ShaderOutput *clamped = clamp_float(floor_out(shifted), 1.0f, 32.0f);
+          return mul(clamped, float_const(2.0f));
+        };
+        auto odd_count = [&](ShaderOutput *r) {
+          ShaderOutput *shifted = add(r, float_const(0.5f));
+          return clamp_float(floor_out(shifted), 1.0f, 64.0f);
+        };
+        auto wrap = [&](ShaderOutput *v, ShaderOutput *m) {
+          ShaderOutput *q = math_out(NODE_MATH_DIVIDE, v, m);
+          return sub(v, mul(m, floor_out(q)));
+        };
+        auto one_minus = [&](ShaderOutput *v) {
+          return sub(float_const(1.0f), v);
+        };
+        auto ge = [&](ShaderOutput *a, ShaderOutput *b) {
+          return one_minus(math_out(NODE_MATH_LESS_THAN, a, b));
+        };
+        auto le = [&](ShaderOutput *a, ShaderOutput *b) {
+          return one_minus(math_out(NODE_MATH_GREATER_THAN, a, b));
+        };
+
+        const bool even_x = mode == blender::TEX_PATTERN_MAKER_MIRROR_X ||
+                            mode == blender::TEX_PATTERN_MAKER_CHECKER_MIRROR ||
+                            mode == blender::TEX_PATTERN_MAKER_CHECKER_SWAP;
+        const bool even_y = mode == blender::TEX_PATTERN_MAKER_MIRROR_Y ||
+                            mode == blender::TEX_PATTERN_MAKER_CHECKER_MIRROR ||
+                            mode == blender::TEX_PATTERN_MAKER_CHECKER_SWAP;
+        ShaderOutput *rx = clamp_float(as_float_input(in(2)), 1.0f, 64.0f);
+        ShaderOutput *ry = clamp_float(as_float_input(in(3)), 1.0f, 64.0f);
+        ShaderOutput *row_offset = clamp_float(as_float_input(in(4)), -1.0f, 1.0f);
+        ShaderOutput *nx = even_x ? even_count(rx) : odd_count(rx);
+        ShaderOutput *ny = even_y ? even_count(ry) : odd_count(ry);
+
+        ShaderOutput *qy = mul(mul(pm_cy, float_const(0.5f)), ny);
+        ShaderOutput *row = floor_out(qy);
+        ShaderOutput *rowp = sub(row, mul(float_const(2.0f), floor_out(mul(row, float_const(0.5f)))));
+        ShaderOutput *qx_base = mul(mul(pm_cx, float_const(0.5f)), nx);
+        ShaderOutput *qx = sub(qx_base, mul(rowp, row_offset));
+        ShaderOutput *cell_x = floor_out(qx);
+        ShaderOutput *cell_y = row;
+        ShaderOutput *fx = sub(qx, cell_x);
+        ShaderOutput *fy = sub(qy, cell_y);
+        ShaderOutput *px = sub(cell_x,
+                               mul(float_const(2.0f), floor_out(mul(cell_x, float_const(0.5f)))));
+        ShaderOutput *sum_xy = add(cell_x, cell_y);
+        ShaderOutput *chk = sub(sum_xy,
+                                mul(float_const(2.0f), floor_out(mul(sum_xy, float_const(0.5f)))));
+
+        ShaderOutput *sx = fx;
+        ShaderOutput *sy = fy;
+        if (mode == blender::TEX_PATTERN_MAKER_MIRROR_X) {
+          sx = mix_float(
+              math_out(NODE_MATH_GREATER_THAN, px, float_const(0.5f)), fx, one_minus(fx));
+        }
+        else if (mode == blender::TEX_PATTERN_MAKER_MIRROR_Y) {
+          sy = mix_float(
+              math_out(NODE_MATH_GREATER_THAN, rowp, float_const(0.5f)), fy, one_minus(fy));
+        }
+        else if (mode == blender::TEX_PATTERN_MAKER_CHECKER_MIRROR) {
+          ShaderOutput *flip = math_out(NODE_MATH_GREATER_THAN, chk, float_const(0.5f));
+          sx = mix_float(flip, fx, one_minus(fx));
+          sy = mix_float(flip, fy, one_minus(fy));
+        }
+
+        ShaderOutput *margin = clamp_float(as_float_input(in(10)), 0.0f, 0.49f);
+        ShaderOutput *hi = one_minus(margin);
+        ShaderOutput *covered = mul(mul(ge(fx, margin), le(fx, hi)),
+                                    mul(ge(fy, margin), le(fy, hi)));
+        ShaderOutput *swapped = (mode == blender::TEX_PATTERN_MAKER_CHECKER_SWAP) ?
+                                    math_out(NODE_MATH_GREATER_THAN, chk, float_const(0.5f)) :
+                                    float_const(0.0f);
+        ShaderOutput *bgflag = math_out(NODE_MATH_MAXIMUM, one_minus(covered), swapped);
+
+        ShaderOutput *margin_scale = one_minus(mul(float_const(2.0f), margin));
+        ShaderOutput *base_x = mul(mul(sub(sx, float_const(0.5f)), float_const(2.0f)),
+                                   margin_scale);
+        ShaderOutput *base_y = mul(mul(sub(sy, float_const(0.5f)), float_const(2.0f)),
+                                   margin_scale);
+
+        ShaderOutput *pm_wx = wrap(cell_x, nx);
+        ShaderOutput *pm_wy = wrap(cell_y, ny);
+        ShaderOutput *seed = as_float_input(in(17));
+        auto hash_channel = [&](const float channel) {
+          const float hash_mod = 1021.0f;
+          const float out_mod = 8191.0f;
+          ShaderOutput *ha = wrap(
+              add(add(add(mul(pm_wx, float_const(131.0f)),
+                          mul(pm_wy, float_const(271.0f))),
+                      mul(seed, float_const(337.0f))),
+                  float_const(channel * 419.0f + 17.0f)),
+              float_const(hash_mod));
+          ha = wrap(add(mul(ha, ha),
+                        add(mul(ha, float_const(13.0f)), float_const(7.0f))),
+                    float_const(hash_mod));
+          ShaderOutput *hb = wrap(
+              add(add(add(mul(pm_wx, float_const(97.0f)),
+                          mul(pm_wy, float_const(173.0f))),
+                      mul(seed, float_const(211.0f))),
+                  float_const(channel * 331.0f + 5.0f)),
+              float_const(hash_mod));
+          hb = wrap(add(mul(hb, hb),
+                        add(mul(hb, float_const(29.0f)), float_const(11.0f))),
+                    float_const(hash_mod));
+          ShaderOutput *rnd = wrap(
+              add(add(mul(ha, float_const(8237.0f)), mul(hb, float_const(4919.0f))),
+                  float_const(4099.0f)),
+              float_const(out_mod));
+          return math_out(NODE_MATH_DIVIDE, rnd, float_const(out_mod));
+        };
+        auto signed_rand = [&](const float channel) {
+          return sub(mul(hash_channel(channel), float_const(2.0f)), float_const(1.0f));
+        };
+
+        ShaderOutput *off_x = add(
+            clamp_float(as_float_input(in(5)), -2.0f, 2.0f),
+            mul(clamp_float(as_float_input(in(12)), 0.0f, 2.0f), signed_rand(2.0f)));
+        ShaderOutput *off_y = add(
+            clamp_float(as_float_input(in(6)), -2.0f, 2.0f),
+            mul(clamp_float(as_float_input(in(13)), 0.0f, 2.0f), signed_rand(3.0f)));
+        ShaderOutput *scl_x = mul(
+            clamp_float(as_float_input(in(8)), -64.0f, 64.0f),
+            add(float_const(1.0f),
+                mul(clamp_float(as_float_input(in(15)), 0.0f, 0.95f), signed_rand(5.0f))));
+        ShaderOutput *scl_y = mul(
+            clamp_float(as_float_input(in(9)), -64.0f, 64.0f),
+            add(float_const(1.0f),
+                mul(clamp_float(as_float_input(in(16)), 0.0f, 0.95f), signed_rand(6.0f))));
+        ShaderOutput *angle_deg = add(
+            clamp_float(as_float_input(in(7)), -360.0f, 360.0f),
+            mul(clamp_float(as_float_input(in(14)), 0.0f, 360.0f), signed_rand(4.0f)));
+        ShaderOutput *angle = mul(angle_deg, float_const(0.017453292519943295f));
+        ShaderOutput *tr_px = sub(base_x, off_x);
+        ShaderOutput *tr_py = sub(base_y, off_y);
+        ShaderOutput *ca = math_out(NODE_MATH_COSINE, angle);
+        ShaderOutput *sa = math_out(NODE_MATH_SINE, angle);
+        ShaderOutput *zero_x = math_out(
+            NODE_MATH_LESS_THAN,
+            math_out(NODE_MATH_ABSOLUTE, scl_x),
+            float_const(1.0e-6f));
+        ShaderOutput *zero_y = math_out(
+            NODE_MATH_LESS_THAN,
+            math_out(NODE_MATH_ABSOLUTE, scl_y),
+            float_const(1.0e-6f));
+        ShaderOutput *zero_scale = math_out(NODE_MATH_MAXIMUM, zero_x, zero_y);
+        ShaderOutput *inv_x = math_out(
+            NODE_MATH_DIVIDE,
+            float_const(1.0f),
+            math_out(NODE_MATH_ADD, scl_x, float_const(1.0e-12f)));
+        ShaderOutput *inv_y = math_out(
+            NODE_MATH_DIVIDE,
+            float_const(1.0f),
+            math_out(NODE_MATH_ADD, scl_y, float_const(1.0e-12f)));
+        ShaderOutput *lx = mul(
+            add(mul(ca, tr_px), mul(sa, tr_py)), inv_x);
+        ShaderOutput *ly = mul(
+            sub(mul(ca, tr_py), mul(sa, tr_px)), inv_y);
+        ShaderOutput *local_coord = combine_xyz(lx, ly, pm_cz);
+        /* Sampling outside the canonical [-1, 1] cell frame falls to Background: periodic
+         * sources such as Polygon would otherwise wrap and draw seam fragments. */
+        ShaderOutput *out_of_frame = math_out(
+            NODE_MATH_MAXIMUM,
+            math_out(NODE_MATH_GREATER_THAN,
+                     math_out(NODE_MATH_ABSOLUTE, lx),
+                     float_const(1.0f)),
+            math_out(NODE_MATH_GREATER_THAN,
+                     math_out(NODE_MATH_ABSOLUTE, ly),
+                     float_const(1.0f)));
+        bgflag = math_out(NODE_MATH_MAXIMUM, bgflag, math_out(NODE_MATH_MAXIMUM, out_of_frame, zero_scale));
+
+        TVal sampled = as_color(resolve_input(node, tex_sock, local_coord, allow_params));
+        TVal bg = as_color(in(11));
+        ShaderOutput *fac3 = combine_xyz(bgflag, bgflag, bgflag);
+        ShaderOutput *diff = vec_math(NODE_VECTOR_MATH_SUBTRACT, sampled.value, bg.value)
+                                 ->output("Vector");
+        ShaderOutput *rgb = vec_math(NODE_VECTOR_MATH_MULTIPLY_ADD, diff, fac3, bg.value)
+                                ->output("Vector");
+        ShaderOutput *alpha = mix_float(
+            bgflag, alpha_or_one(sampled), alpha_or_one(bg));
+        outs[0] = color_val(rgb, alpha);
+        if (out_count > 1) {
+          outs[1] = float_val(alpha);
+        }
+        ShaderOutput *pm_rand = hash_channel(1.0f);
+        if (out_count > 2) {
+          outs[2] = float_val(pm_rand);
+        }
+        if (out_count > 3) {
+          ShaderOutput *value_random = clamp_float(as_float_input(in(18)), 0.0f, 1.0f);
+          ShaderOutput *value_expr = sub(
+              float_const(1.0f), mul(value_random, one_minus(pm_rand)));
+          ShaderOutput *alpha_positive = math_out(
+              NODE_MATH_GREATER_THAN, alpha_or_one(sampled), float_const(0.0f));
+          ShaderOutput *active = mul(one_minus(bgflag), alpha_positive);
+          outs[3] = float_val(mul(active, value_expr));
+        }
+        break;
+      }
       case TEX_NODE_SCATTER: {
         /* GEN06 Scatter distributes a connected pattern by a density and mask field. */
         fail("Scatter (TextureNodeScatter) is not supported in Cycles materials");

@@ -7,14 +7,16 @@
  *
  * Warp image deformation for the Texture Node Editor (task WRP01), inspired by the Substance
  * Designer Warp node: the Height input drives a central-difference gradient and the linkable
- * Intensity decides how many pixels the Color input is displaced along that gradient.
+ * Intensity (relative UV, tile fraction) decides how far the Color input is displaced along
+ * that gradient.
  *
  * Sockets:
  * - Color (Color): image to deform.
  * - Height (Float): height field; its gradient drives the displacement. Flat (default 0) is the
  *   identity.
- * - Intensity (Float, pixels per unit height slope): signed displacement scale. Negative values
- *   invert the direction. Clamped to +/-1024, non-finite values act as 0.
+ * - Intensity (Float, relative UV tile fraction per height-per-UV gradient): signed
+ *   displacement scale. Negative values invert the direction. Default 8/1024, soft range
+ *   +/-64/1024, clamped to +/-1.0; non-finite values act as 0.
  *
  * Properties:
  * - tileable: wraps the height taps and the displaced Color sample across the tile boundaries
@@ -65,7 +67,7 @@ static bke::bNodeSocketTemplate inputs[] = {
      0.0f,
      -kSoftIntensity,
      kSoftIntensity,
-     PROP_PIXEL},
+     PROP_NONE},
     {-1, ""},
 };
 
@@ -99,23 +101,30 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   };
 
   float gx, gy;
-  height_gradient(
-      sample_height(-1, 0), sample_height(1, 0), sample_height(0, -1), sample_height(0, 1), gx, gy);
+  height_gradient(sample_height(-1, 0),
+                  sample_height(1, 0),
+                  sample_height(0, -1),
+                  sample_height(0, 1),
+                  width,
+                  height,
+                  gx,
+                  gy);
   const float intensity = tex_input_value(in[2], p, thread);
-  float dx, dy;
-  displacement_pixels(gx, gy, intensity, dx, dy);
+  float dx_uv, dy_uv;
+  displacement_uv(gx, gy, intensity, dx_uv, dy_uv);
 
-  if (dx == 0.0f && dy == 0.0f) {
+  if (dx_uv == 0.0f && dy_uv == 0.0f) {
     /* Exact identity for a constant height or zero/negligible Intensity. */
     tex_input_rgba(out, in[0], p, thread);
     return;
   }
 
-  /* Bilinear sample of the Color input at the displaced pixel-center coordinate. Evaluating the
-   * four pixel-center taps (wrapped when Tileable, clamped to the border otherwise) matches the
-   * materialized GPU pass instead of extrapolating upstream fields across the tile seam. */
-  const float sample_x = float(center_x) + dx;
-  const float sample_y = float(center_y) + dy;
+  /* Convert the relative UV displacement to pixels only at sampling time. Bilinear sample of the
+   * Color input at the displaced pixel-center coordinate. Evaluating the four pixel-center taps
+   * (wrapped when Tileable, clamped to the border otherwise) matches the materialized GPU pass
+   * instead of extrapolating upstream fields across the tile seam. */
+  const float sample_x = float(center_x) + dx_uv * float(width);
+  const float sample_y = float(center_y) + dy_uv * float(height);
   const int x0 = int(std::floor(sample_x));
   const int y0 = int(std::floor(sample_y));
   const float fx = sample_x - float(x0);

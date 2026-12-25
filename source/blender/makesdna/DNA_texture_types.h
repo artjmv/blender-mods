@@ -212,6 +212,16 @@ enum eTex_PatternKind : short {
   TEX_PATTERN_MAX = 14,
 };
 
+/** #bNode::custom1 layout mode for the procedural Pattern Maker texture node. */
+enum eTex_PatternMakerLayout : short {
+  TEX_PATTERN_MAKER_NONE = 0,
+  TEX_PATTERN_MAKER_MIRROR_X = 1,
+  TEX_PATTERN_MAKER_MIRROR_Y = 2,
+  TEX_PATTERN_MAKER_CHECKER_MIRROR = 3,
+  TEX_PATTERN_MAKER_CHECKER_SWAP = 4,
+  TEX_PATTERN_MAKER_MAX = 5,
+};
+
 /** Curated Shape families exposed as the ornamental motif of the Pattern node (`custom2`).
  * The ids are `eTex_ShapeType` values so the Shape math library is reused without duplicating
  * the figures. */
@@ -237,8 +247,14 @@ enum eTex_BlurFilter : short {
   TEX_BLUR_CATROM = 4,
   TEX_BLUR_GAUSS = 5,
   TEX_BLUR_MITCH = 6,
-  TEX_BLUR_MAX = 7,
+  /** Compositor "Fast Gaussian"; evaluated as an exact Gaussian by the texture Blur node. */
+  TEX_BLUR_FAST_GAUSS = 7,
+  TEX_BLUR_MAX = 8,
 };
+
+/** #bNode::custom2 bit of the Blur texture node: evaluate the kernel as a separable product
+ * of two 1D convolutions (compositor "Separable" toggle). */
+#define TEX_BLUR_SEPARABLE_ON (1 << 1)
 
 /** #bNode::custom1 method for the Dilate/Erode texture node. The values match the order of the
  * compositor Dilate/Erode method menu. */

@@ -65,6 +65,7 @@ set(SRC
   nodes/node_texture_normal_combine.cc
   nodes/node_texture_output.cc
   nodes/node_texture_pattern.cc
+  nodes/node_texture_pattern_maker.cc
   nodes/node_texture_polygon.cc
   nodes/node_texture_proc.cc
   nodes/node_texture_rotate.cc
@@ -111,6 +112,8 @@ set(SRC
   node_texture_gpu_periodic_magic.hh
   node_texture_periodic_glsl.hh
   node_texture_shape_math.hh
+  node_texture_pattern_maker_math.hh
+  node_texture_units.hh
   node_texture_blur_math.hh
   node_texture_dilate_erode_math.hh
   node_texture_distance_transform_math.hh

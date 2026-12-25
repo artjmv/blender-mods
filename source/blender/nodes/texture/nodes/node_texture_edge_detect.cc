@@ -7,8 +7,8 @@
  *
  * Edge Detect for the Texture Node Editor (task DST03).
  *
- * Width and Roundness use a fixed 512-unit short side. The first pass shrinks
- * constant regions by half the gap plus the rounding radius. The second restores
+ * Width and Roundness are relative to the evaluated tile (UV per axis). The first pass
+ * shrinks constant regions by half the gap plus the rounding radius. The second restores
  * the radius with a disk, rounding corners without widening straight gaps.
  */
 
@@ -34,8 +34,24 @@ namespace texture_edge_detect_node {
 static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_FLOAT, N_("Mask"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
     {SOCK_FLOAT, N_("Threshold"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
-    {SOCK_FLOAT, N_("Width"), 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 32.0f, PROP_NONE},
-    {SOCK_FLOAT, N_("Roundness"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 32.0f, PROP_NONE},
+    {SOCK_FLOAT,
+     N_("Width"),
+     texture_edge_detect::kDefaultWidthUV,
+     0.0f,
+     0.0f,
+     0.0f,
+     0.0f,
+     texture_edge_detect::kMaxWidthUV,
+     PROP_NONE},
+    {SOCK_FLOAT,
+     N_("Roundness"),
+     0.0f,
+     0.0f,
+     0.0f,
+     0.0f,
+     0.0f,
+     texture_edge_detect::kMaxRoundnessUV,
+     PROP_NONE},
     {-1, ""},
 };
 
@@ -130,10 +146,9 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
                               in[3]->data == nullptr;
   if (cache_coverage) {
     auto fill_coverage = [&](std::vector<float> &values) -> bool {
-      const float scale = float(std::min(width, height)) / 512.0f;
-      const int probe_radius = int(std::ceil(float(std::clamp(roundness, 0.0f, 32.0f)) * scale +
-                                              0.5f +
-                                              std::clamp(gap, 0.0f, 32.0f) * scale * 0.5f));
+      const auto kernel = edge_detect_kernel(
+          width, height, tileable, threshold, gap, roundness, sample_at);
+      const int probe_radius = std::min(kernel.probe_radius_x, kernel.probe_radius_y);
       std::vector<float> tile_min;
       std::vector<float> tile_max;
       EdgeDetectCoverageTiles tiles{};
@@ -178,9 +193,7 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
           tiles_ptr = &tiles;
         }
       }
-      const auto kernel = edge_detect_kernel(
-          width, height, tileable, threshold, gap, roundness, sample_at);
-      if (kernel.half_gap <= 0.0f || kernel.radius <= 0) {
+      if (kernel.half_gap <= 0.0f || (kernel.probe_radius_x <= 0 && kernel.probe_radius_y <= 0)) {
         return true;
       }
       for (int py = 0; py < height; ++py) {
@@ -189,7 +202,7 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
             return false;
           }
           values[size_t(py) * size_t(width) + size_t(px)] =
-              std::min(kernel.coverage(px, py, tiles_ptr), kernel.half_gap);
+              std::min(kernel.coverage(px, py, tiles_ptr), kernel.coverage_cap());
         }
       }
       return true;
@@ -276,8 +289,8 @@ void register_node_type_tex_edge_detect()
   tex_node_type_base(&ntype, "TextureNodeEdgeDetect"_ustr, TEX_NODE_EDGE_DETECT);
   ntype.ui_name = "Edge Detect";
   ntype.ui_description =
-      "Detect mask differences and round region corners. Width and Roundness use 512 units "
-      "along the shorter side";
+      "Detect mask differences and round region corners. Width and Roundness are relative "
+      "to the tile (1.0 spans the full width and height)";
   ntype.nclass = NODE_CLASS_OP_FILTER;
   ntype.default_width = 180;
   ntype.draw_buttons = draw_buttons;

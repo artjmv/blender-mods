@@ -171,6 +171,7 @@ class NODE_MT_texture_node_generator_base(Menu):
         self.node_operator(layout, "TextureNodePolygon")
         self.node_operator(layout, "TextureNodeRandomTransform")
         self.node_operator(layout, "TextureNodePattern")
+        self.node_operator(layout, "TextureNodePatternMaker")
         self.node_operator(layout, "TextureNodeScatter")
 
 

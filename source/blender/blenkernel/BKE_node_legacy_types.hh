@@ -365,6 +365,8 @@
  * external mask, with Amount/Contrast/Scale sockets and a Tileable flag. */
 #define TEX_NODE_DIRT 467
 #define TEX_NODE_EDGE_WEAR 468
+/* Pattern Maker (GEN09): samples an input texture inside a deterministic cell grid. */
+#define TEX_NODE_PATTERN_MAKER 469
 
 /* 501-599 reserved. Use like this: TEX_NODE_PROC + TEX_CLOUDS, etc */
 #define TEX_NODE_PROC 500

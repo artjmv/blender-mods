@@ -10,9 +10,10 @@
  *
  * Sockets:
  * - Mask (Float): grayscale mask, continuous or binary.
- * - Distance (Float, pixels): positive dilates, negative erodes, zero is the identity.
- * - Falloff Size (Float, pixels, visible for Threshold): width of the anti-aliased threshold
- *   band. Hidden (SOCK_UNAVAIL) for the other methods.
+ * - Distance (Float, relative UV): positive dilates, negative erodes, zero is the identity.
+ *   A value of 1.0 spans the full tile along the axis; the evaluator converts it per axis.
+ * - Falloff Size (Float, relative UV, visible for Threshold): width of the anti-aliased
+ *   threshold band. Hidden (SOCK_UNAVAIL) for the other methods.
  *
  * Properties:
  * - method: Step, Distance, Threshold or Feather (compositor Dilate/Erode methods).
@@ -58,9 +59,9 @@ static bke::bNodeSocketTemplate inputs[] = {
      0.0f,
      0.0f,
      0.0f,
-     -float(texture_dilate_erode::kMaxDistancePixels),
-     float(texture_dilate_erode::kMaxDistancePixels),
-     PROP_PIXEL},
+     -texture_dilate_erode::kMaxDistanceUV,
+     texture_dilate_erode::kMaxDistanceUV,
+     PROP_NONE},
     {SOCK_FLOAT,
      N_("Falloff Size"),
      0.0f,
@@ -68,8 +69,8 @@ static bke::bNodeSocketTemplate inputs[] = {
      0.0f,
      0.0f,
      0.0f,
-     float(texture_dilate_erode::kMaxFalloffPixels),
-     PROP_PIXEL},
+     texture_dilate_erode::kMaxFalloffUV,
+     PROP_NONE},
     {-1, ""},
 };
 
@@ -149,28 +150,20 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   float result;
   switch (method) {
     case int(Method::Step): {
-      const int radius = rounded_radius(distance);
-      result = radius == 0 ? sample(0, 0) :
-                             step_sample(radius, is_dilate(distance), sample);
+      result = step_sample(distance, width, height, sample);
       break;
     }
     case int(Method::Distance): {
-      const int radius = rounded_radius(distance);
-      result = radius == 0 ? sample(0, 0) :
-                             distance_sample(radius, is_dilate(distance), sample);
+      result = distance_sample(distance, width, height, sample);
       break;
     }
     case int(Method::Threshold): {
-      result = distance == 0.0f ? sample(0, 0) :
-                                  threshold_sample(distance, falloff_size, sample);
+      result = threshold_sample(distance, falloff_size, width, height, sample);
       break;
     }
     case int(Method::Feather):
     default: {
-      const int radius = rounded_radius(distance);
-      result = radius == 0 ?
-                   sample(0, 0) :
-                   feather_sample(radius, is_dilate(distance), falloff_type, sample);
+      result = feather_sample(distance, falloff_type, width, height, sample);
       break;
     }
   }

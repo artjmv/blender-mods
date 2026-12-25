@@ -457,9 +457,13 @@ void tex_profiler_reset(void)
   g_reset_generation = g_generation.load();
 }
 
-TexProfilerSession *tex_profiler_session_begin(const char *consumer, const char *tree_name)
+static TexProfilerSession *session_begin_impl(const char *consumer,
+                                              const char *tree_name,
+                                              const bool inflight)
 {
-  if (!g_enabled.load(std::memory_order_acquire) || g_paused.load(std::memory_order_acquire)) {
+  if (!inflight && (!g_enabled.load(std::memory_order_acquire) ||
+                    g_paused.load(std::memory_order_acquire)))
+  {
     return nullptr;
   }
   auto session = std::make_shared<Session>();
@@ -474,6 +478,17 @@ TexProfilerSession *tex_profiler_session_begin(const char *consumer, const char 
   auto *api = new TexProfilerSession;
   api->session = std::move(session);
   return api;
+}
+
+TexProfilerSession *tex_profiler_session_begin(const char *consumer, const char *tree_name)
+{
+  return session_begin_impl(consumer, tree_name, false);
+}
+
+TexProfilerSession *tex_profiler_session_begin_inflight(const char *consumer,
+                                                        const char *tree_name)
+{
+  return session_begin_impl(consumer, tree_name, true);
 }
 
 void tex_profiler_session_end(TexProfilerSession *api,
