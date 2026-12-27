@@ -768,90 +768,6 @@ static void def_tex_auto_levels(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p34.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-static void def_tex_bevel(BlenderRNA * /*brna*/, rna::StructBuilder srna)
-{
-  static const EnumPropertyItem profile_items[] = {
-      {TEX_BEVEL_PROFILE_LINEAR,
-       "LINEAR",
-       0,
-       "Linear",
-       "Linear ramp from the edge to the interior"},
-      {TEX_BEVEL_PROFILE_SMOOTH,
-       "SMOOTH",
-       0,
-       "Smooth",
-       "Smoothstep ramp from the edge to the interior"},
-      {TEX_BEVEL_PROFILE_ROUND,
-       "ROUND",
-       0,
-       "Round",
-       "Circular bevel ramp from the edge to the interior"},
-  };
-  auto p35 = srna.add_enum("profile", PROP_NONE);;
-  p35.items(profile_items);
-  p35.sdna("custom1");
-  p35.default_value(TEX_BEVEL_PROFILE_LINEAR);
-  p35.label("Profile").description("Shape of the bevel ramp");
-  p35.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p36 = srna.add_bool("tileable", PROP_NONE);;
-  p36.sdna("custom2", TEX_TILE_ON);
-  p36.default_value(true);
-  p36.label("Tileable").description("Wrap the bevel distance across the tile boundaries");
-  p36.update(NC_NODE | NA_EDITED, "rna_Node_update");
-  /* Bits 4-5 of custom2, see texture_bevel::Direction. */
-  static const EnumPropertyItem directions[] = {
-      {0, "SIGNED", 0, "Signed", "Negative distance bevels inward and positive distance outward"},
-      {16, "INSIDE", 0, "Inside", "Bevel inward from the mask edge"},
-      {32, "OUTSIDE", 0, "Outside", "Bevel outward from the mask edge"},
-      {48, "BOTH", 0, "Both", "Center the ramp on the mask edge"},
-  };
-  auto p37 = srna.add_enum("direction", PROP_NONE);;
-  p37.sdna_bitflag("custom2");
-  p37.items(directions);
-  p37.default_value(0);
-  p37.label("Direction").description("Which side of the mask receives the bevel");
-  p37.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p38 = srna.add_float("distance", PROP_NONE);;
-  p38.sdna("custom3");
-  p38.default_value(0.2f);
-  p38.range(-1.0f, 1.0f);
-  p38.soft_range(-0.5f, 0.5f).step(0.01f).precision(4);
-  p38.label("Distance").description("Width in UV units, only Signed uses the sign, zero keeps the mask");
-  p38.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p39 = srna.add_float("smoothing", PROP_NONE);;
-  p39.sdna("custom4");
-  p39.range(0.0f, 1.0f);
-  p39.soft_range(0.0f, 1.0f).step(0.1f).precision(4);
-  p39.label("Smoothing").description("Blur radius as a fraction of the bevel width");
-  p39.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  static const EnumPropertyItem corners[] = {
-      {0, "ROUND", 0, "Round", "Euclidean distance"},
-      {2, "ANGULAR", 0, "Angular", "Square distance kernel"},
-  };
-  auto p40 = srna.add_enum("corner_type", PROP_NONE);;
-  p40.sdna_bitflag("custom2");
-  p40.items(corners);
-  p40.label("Corner Type").description("Distance kernel for signed bevels");
-  p40.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p41 = srna.add_bool("use_non_uniform_blur", PROP_NONE);;
-  p41.sdna("custom2", 4);
-  p41.default_value(true);
-  p41.label("Use Non-Uniform Blur").description("Concentrate smoothing on the bevel slope");
-  p41.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p42 = srna.add_bool("use_custom_curve", PROP_NONE);;
-  p42.sdna("custom2", 8);
-  p42.default_value(true);
-  p42.label("Use Custom Curve").description("Shape the ramp with two cubic Bezier control heights");
-  p42.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-}
-
 /** Edge Detect uses custom1 for inversion and custom2 for periodic sampling. */
 static void def_tex_edge_detect(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
@@ -2018,7 +1934,6 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeBilateralBlur", def_tex_bilateral_blur);
   define("TextureNode", "TextureNodeDilateErode", def_tex_dilate_erode);
   define("TextureNode", "TextureNodeDistanceTransform", def_tex_distance_transform);
-  define("TextureNode", "TextureNodeBevel", def_tex_bevel);
   define("TextureNode", "TextureNodeEdgeDetect", def_tex_edge_detect);
   define("TextureNode", "TextureNodeDirt", def_tex_dirt);
   define("TextureNode", "TextureNodeHeightToNormal", def_tex_height_to_normal);

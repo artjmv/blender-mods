@@ -28,8 +28,7 @@
  *   the upstream graph runs once per grid cell instead of once per distance-transform probe.
  * - GPU compute: classified `OpClass::Global`. The dispatcher runs two compute stages inside
  *   one Global pass: stage 1 stores the horizontal squared distance per pixel into a scratch
- *   texture, stage 2 combines the rows into the final distance. The same scratch approach is
- *   meant to be reused by the Bevel node (DST02).
+ *   texture, stage 2 combines the rows into the final distance.
  * - Materials EEVEE/Cycles: no pixel grid, rejected until GPU06 materialization, like
  *   COM01/COM02/COM03.
  */

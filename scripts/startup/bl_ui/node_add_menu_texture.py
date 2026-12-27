@@ -2,14 +2,13 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from bpy.types import Menu
 from bpy.app.translations import (
     contexts as i18n_contexts,
 )
 from bl_ui import node_add_menu
 
 
-class NODE_MT_texture_node_input_base(Menu):
+class NODE_MT_texture_node_input_base(node_add_menu.NodeMenu):
     bl_label = "Input"
 
     def draw(self, _context):
@@ -20,9 +19,10 @@ class NODE_MT_texture_node_input_base(Menu):
         self.node_operator(layout, "TextureNodeCurveTime")
         self.node_operator(layout, "TextureNodeImage")
         self.node_operator(layout, "TextureNodeTexture")
+        self.draw_assets_for_catalog(layout, self.bl_label)
 
 
-class NODE_MT_texture_node_input_constant_base(Menu):
+class NODE_MT_texture_node_input_constant_base(node_add_menu.NodeMenu):
     bl_label = "Constant"
     menu_path = "Input/Constant"
     bl_translation_context = i18n_contexts.id_nodetree
@@ -36,9 +36,10 @@ class NODE_MT_texture_node_input_constant_base(Menu):
         self.node_operator(layout, "TextureNodeString")
         self.node_operator(layout, "TextureNodeValue")
         self.node_operator(layout, "TextureNodeVector")
+        self.draw_assets_for_catalog(layout, self.menu_path)
 
 
-class NODE_MT_texture_node_output_base(Menu):
+class NODE_MT_texture_node_output_base(node_add_menu.NodeMenu):
     bl_label = "Output"
 
     def draw(self, _context):
@@ -46,9 +47,10 @@ class NODE_MT_texture_node_output_base(Menu):
         self.node_operator(layout, "TextureNodeOutput")
         self.node_operator(layout, "TextureNodeImageOutput")
         self.node_operator(layout, "TextureNodeViewer")
+        self.draw_assets_for_catalog(layout, self.bl_label)
 
 
-class NODE_MT_texture_node_color_base(Menu):
+class NODE_MT_texture_node_color_base(node_add_menu.NodeMenu):
     bl_label = "Color"
 
     def draw(self, _context):
@@ -71,9 +73,10 @@ class NODE_MT_texture_node_color_base(Menu):
         self.node_operator(layout, "TextureNodeSeparateColor")
         layout.separator()
         self.node_operator(layout, "TextureNodeRGBToBW")
+        self.draw_assets_for_catalog(layout, self.bl_label)
 
 
-class NODE_MT_texture_node_math_base(Menu):
+class NODE_MT_texture_node_math_base(node_add_menu.NodeMenu):
     bl_label = "Math"
     menu_path = "Utilities/Math"
 
@@ -89,9 +92,10 @@ class NODE_MT_texture_node_math_base(Menu):
             "operation",
             defaults_callback=node_add_menu.set_math_node_default_props,
         )
+        self.draw_assets_for_catalog(layout, self.menu_path)
 
 
-class NODE_MT_texture_node_vector_base(Menu):
+class NODE_MT_texture_node_vector_base(node_add_menu.NodeMenu):
     bl_label = "Vector"
     menu_path = "Utilities/Vector"
 
@@ -110,9 +114,10 @@ class NODE_MT_texture_node_vector_base(Menu):
             defaults_callback=node_add_menu.set_vector_math_node_defaults,
         )
         self.node_operator(layout, "TextureNodeVectorRotate")
+        self.draw_assets_for_catalog(layout, self.menu_path)
 
 
-class NODE_MT_texture_node_normal_base(Menu):
+class NODE_MT_texture_node_normal_base(node_add_menu.NodeMenu):
     bl_label = "Normal"
     menu_path = "Utilities/Normal"
 
@@ -127,9 +132,10 @@ class NODE_MT_texture_node_normal_base(Menu):
         self.node_operator(layout, "TextureNodeValueToAO")
         self.node_operator(layout, "TextureNodeNormalToAO")
         self.node_operator(layout, "TextureNodeNormalToHeight")
+        self.draw_assets_for_catalog(layout, self.menu_path)
 
 
-class NODE_MT_texture_node_transform_base(Menu):
+class NODE_MT_texture_node_transform_base(node_add_menu.NodeMenu):
     bl_label = "Transform"
 
     def draw(self, _context):
@@ -138,9 +144,10 @@ class NODE_MT_texture_node_transform_base(Menu):
         self.node_operator(layout, "TextureNodeRotate")
         self.node_operator(layout, "TextureNodeScale")
         self.node_operator(layout, "TextureNodeTranslate")
+        self.draw_assets_for_catalog(layout, self.bl_label)
 
 
-class NODE_MT_texture_node_utilities_base(Menu):
+class NODE_MT_texture_node_utilities_base(node_add_menu.NodeMenu):
     bl_label = "Utilities"
 
     def draw(self, context):
@@ -158,6 +165,7 @@ class NODE_MT_texture_node_utilities_base(Menu):
         self.node_operator(layout, "GeometryNodeIndexSwitch")
         self.node_operator(layout, "GeometryNodeMenuSwitch")
         self.node_operator(layout, "TextureNodeSwitch")
+        self.draw_assets_for_catalog(layout, self.bl_label)
 
 
 class NODE_MT_texture_node_utilities_bundle_base(node_add_menu.NodeMenu):
@@ -169,6 +177,7 @@ class NODE_MT_texture_node_utilities_bundle_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "NodeCombineBundle")
         self.node_operator(layout, "NodeJoinBundle")
         self.node_operator(layout, "NodeSeparateBundle")
+        self.draw_assets_for_catalog(layout, self.menu_path)
 
 
 class NODE_MT_texture_node_utilities_closure_base(node_add_menu.NodeMenu):
@@ -179,9 +188,10 @@ class NODE_MT_texture_node_utilities_closure_base(node_add_menu.NodeMenu):
         layout = self.layout
         self.closure_zone(layout, label="Closure")
         self.evaluate_closure_node(context, layout)
+        self.draw_assets_for_catalog(layout, self.menu_path)
 
 
-class NODE_MT_texture_node_filter_blur_base(Menu):
+class NODE_MT_texture_node_filter_blur_base(node_add_menu.NodeMenu):
     bl_label = "Blur"
     menu_path = "Filter/Blur"
 
@@ -190,9 +200,10 @@ class NODE_MT_texture_node_filter_blur_base(Menu):
         self.node_operator(layout, "TextureNodeBlur")
         self.node_operator(layout, "TextureNodeBilateralBlur")
         self.node_operator(layout, "TextureNodeSlopeBlur")
+        self.draw_assets_for_catalog(layout, self.menu_path)
 
 
-class NODE_MT_texture_node_filter_base(Menu):
+class NODE_MT_texture_node_filter_base(node_add_menu.NodeMenu):
     bl_label = "Filter"
 
     def draw(self, _context):
@@ -201,7 +212,7 @@ class NODE_MT_texture_node_filter_base(Menu):
         layout.separator()
         self.node_operator(layout, "TextureNodeDilateErode")
         self.node_operator(layout, "TextureNodeDistanceTransform")
-        self.node_operator(layout, "TextureNodeBevel")
+        self.draw_assets_for_catalog(layout, self.bl_label)
         self.node_operator(layout, "TextureNodeEdgeDetect")
         layout.separator()
         self.node_operator(layout, "TextureNodeDirt")
@@ -219,7 +230,7 @@ class NODE_MT_texture_node_filter_base(Menu):
         self.node_operator(layout, "TextureNodeMultiDirectionalWarp")
 
 
-class NODE_MT_texture_node_generator_base(Menu):
+class NODE_MT_texture_node_generator_base(node_add_menu.NodeMenu):
     bl_label = "Generator"
 
     def draw(self, _context):
@@ -230,9 +241,10 @@ class NODE_MT_texture_node_generator_base(Menu):
         self.node_operator(layout, "TextureNodePattern")
         self.node_operator(layout, "TextureNodePatternMaker")
         self.node_operator(layout, "TextureNodeScatter")
+        self.draw_assets_for_catalog(layout, self.bl_label)
 
 
-class NODE_MT_texture_node_texture_legacy_base(Menu):
+class NODE_MT_texture_node_texture_legacy_base(node_add_menu.NodeMenu):
     bl_label = "Legacy"
     menu_path = "Texture/Legacy"
 
@@ -250,9 +262,10 @@ class NODE_MT_texture_node_texture_legacy_base(Menu):
         self.node_operator(layout, "TextureNodeTexStucci")
         self.node_operator(layout, "TextureNodeTexVoronoi")
         self.node_operator(layout, "TextureNodeTexWood")
+        self.draw_assets_for_catalog(layout, self.menu_path)
 
 
-class NODE_MT_texture_node_texture_base(Menu):
+class NODE_MT_texture_node_texture_base(node_add_menu.NodeMenu):
     bl_label = "Texture"
 
     def draw(self, _context):
@@ -268,6 +281,7 @@ class NODE_MT_texture_node_texture_base(Menu):
         self.node_operator(layout, "TextureNodeWhiteNoise")
         layout.separator()
         self.draw_menu(layout, "Texture/Legacy")
+        self.draw_assets_for_catalog(layout, self.bl_label)
 
 
 class NODE_MT_texture_node_all_base(node_add_menu.NodeMenu):

@@ -6,7 +6,7 @@
  * \ingroup texnodes
  *
  * Shared definition of the Distance Transform operation used by the Texture Node Editor
- * (task DST01) and intended to be reused by the Bevel node (DST02).
+ * (DST01).
  *
  * Definition:
  * - Input mask is a scalar field (the red channel for Color/Vector links, matching COM03).

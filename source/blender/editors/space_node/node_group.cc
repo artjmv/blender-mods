@@ -146,6 +146,30 @@ static bNode *node_group_get_active(bContext *C, const UString node_idname)
 /** \name Edit Group Operator
  * \{ */
 
+/**
+ * Go up one level from the current node tree.
+ *
+ * Inside a node group this pops back to the parent (group) tree, as always.
+ * At the root of a texture tree there is no parent tree to pop to, so go back
+ * to the Shader editor this Texture editor was switched from instead of doing
+ * nothing. Other tree types keep the historical no-op at their root.
+ *
+ * \return True if either a pop or the switch back to the Shader editor happened.
+ */
+static bool node_tree_pop_or_return_to_shader(bContext *C, ARegion *region, SpaceNode *snode)
+{
+  if (snode->treepath.last() != snode->treepath.first_) {
+    ED_node_tree_pop(region, snode);
+    return true;
+  }
+  if (ED_node_is_texture(snode)) {
+    ED_node_set_tree_type(snode, ntreeType_Shader);
+    WM_event_add_notifier(C, NC_SPACE | ND_SPACE_NODE, nullptr);
+    return true;
+  }
+  return false;
+}
+
 static wmOperatorStatus node_group_edit_exec(bContext *C, wmOperator *op)
 {
   SpaceNode *snode = CTX_wm_space_node(C);
@@ -165,7 +189,7 @@ static wmOperatorStatus node_group_edit_exec(bContext *C, wmOperator *op)
     }
   }
   else {
-    ED_node_tree_pop(region, snode);
+    node_tree_pop_or_return_to_shader(C, region, snode);
   }
 
   WM_event_add_notifier(C, NC_SCENE | ND_NODES, nullptr);
@@ -215,7 +239,7 @@ static wmOperatorStatus node_group_enter_exit_invoke(bContext *C,
   bNode *node = node_under_mouse_get(snode, cursor);
 
   if (!node || node->is_frame()) {
-    ED_node_tree_pop(&region, &snode);
+    node_tree_pop_or_return_to_shader(C, &region, &snode);
     return OPERATOR_FINISHED;
   }
   if (!node->is_group()) {

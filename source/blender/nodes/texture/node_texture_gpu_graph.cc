@@ -88,7 +88,6 @@ constexpr int TEX_NODE_MULTI_DIRECTIONAL_WARP = 458;
 constexpr int TEX_NODE_SLOPE_BLUR = 459;
 constexpr int TEX_NODE_DISTANCE_TRANSFORM = 460;
 constexpr int TEX_NODE_FLOOD_FILL = 461;
-constexpr int TEX_NODE_BEVEL = 462;
 constexpr int TEX_NODE_AUTO_LEVELS = 463;
 constexpr int TEX_NODE_EDGE_DETECT = 464;
 constexpr int TEX_NODE_EDGE_WEAR = 468;
@@ -194,7 +193,6 @@ static_assert(TEX_NODE_MULTI_DIRECTIONAL_WARP == 458);
 static_assert(TEX_NODE_SLOPE_BLUR == 459);
 static_assert(TEX_NODE_DISTANCE_TRANSFORM == 460);
 static_assert(TEX_NODE_FLOOD_FILL == 461);
-static_assert(TEX_NODE_BEVEL == 462);
 static_assert(TEX_NODE_AUTO_LEVELS == 463);
 static_assert(TEX_NODE_EDGE_DETECT == 464);
 static_assert(TEX_NODE_DIRT == 467);
@@ -617,14 +615,6 @@ OpClassInfo classify_node(const int type_id)
      * it is a Global pass like Blur/Dilate-Erode. The GPU evaluator runs it in two compute
      * stages inside the pass (horizontal distance scratch + vertical combine). */
     case TEX_NODE_DISTANCE_TRANSFORM: {
-      OpClassInfo info;
-      info.cls = OpClass::Global;
-      info.radius = RADIUS_NONE;
-      return info;
-    }
-
-    /* Signed UV bevel searches rows and columns in a two-stage global pass. */
-    case TEX_NODE_BEVEL: {
       OpClassInfo info;
       info.cls = OpClass::Global;
       info.radius = RADIUS_NONE;

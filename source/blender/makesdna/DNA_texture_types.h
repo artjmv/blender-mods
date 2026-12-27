@@ -289,17 +289,6 @@ enum eTex_DistanceTransformUnits : short {
   TEX_DT_UNITS_MAX = 2,
 };
 
-/** #bNode::custom1 profile for the Bevel texture node (DST02), low 2 bits. */
-enum eTex_BevelProfile : short {
-  /** Linear ramp `t`. */
-  TEX_BEVEL_PROFILE_LINEAR = 0,
-  /** Smoothstep ramp `t * t * (3 - 2t)`. */
-  TEX_BEVEL_PROFILE_SMOOTH = 1,
-  /** Circular arc `sqrt(1 - (1 - t)^2)`. */
-  TEX_BEVEL_PROFILE_ROUND = 2,
-  TEX_BEVEL_PROFILE_MAX = 3,
-};
-
 /** #bNode::custom1 method for the Auto Levels texture node (MSK04), low bit. */
 enum eTex_AutoLevelsMethod : short {
   /** Normalize all RGB channels with the global luminance range. */
@@ -307,12 +296,6 @@ enum eTex_AutoLevelsMethod : short {
   /** Normalize every RGB channel independently with its own global range. */
   TEX_AUTO_LEVELS_CHANNEL = 1,
   TEX_AUTO_LEVELS_METHOD_MAX = 2,
-};
-
-enum eTex_BevelFlags : short {
-  TEX_BEVEL_ANGULAR = 2,
-  TEX_BEVEL_NON_UNIFORM = 4,
-  TEX_BEVEL_CURVE = 8,
 };
 
 /** #bNode::custom1 combination mode for the Multi Directional Warp texture node (WRP03). Each of

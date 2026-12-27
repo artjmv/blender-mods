@@ -14,6 +14,7 @@
 #include "BLI_vector.hh"
 
 #include "DNA_node_types.h"
+#include "DNA_texture_types.h"
 
 #include "BKE_compositor.hh"
 #include "BKE_context.hh"
@@ -257,6 +258,25 @@ static void get_context_path_node_shader(const bContext &C,
   }
 }
 
+static void get_context_path_node_texture(const bContext &C,
+                                            SpaceNode &snode,
+                                            Vector<ui::ContextPathItem> &path)
+{
+  if (snode.flag & SNODE_PIN) {
+    context_path_add_node_tree_and_node_groups(snode, path);
+    return;
+  }
+
+  /* Mirror the Shader editor context path: the owner of the root texture tree
+   * followed by one item per entered node group, so going up to the selected
+   * node group (or back to the root texture) works the same for textures. */
+  Tex *texture = snode.nodetree ? id_cast<Tex *>(snode.nodetree->id) : snode.selected_texture;
+  if (texture) {
+    context_path_add_top_level_shader_node_tree(snode, path, *RNA_Texture, texture, snode.nodetree);
+  }
+  context_path_add_node_tree_and_node_groups(snode, path, true);
+}
+
 static void get_context_path_node_compositor(const bContext &C,
                                              SpaceNode &snode,
                                              Vector<ui::ContextPathItem> &path)
@@ -352,6 +372,9 @@ Vector<ui::ContextPathItem> context_path_for_space_node(const bContext &C)
   }
   else if (ED_node_is_compositor(snode)) {
     get_context_path_node_compositor(C, *snode, context_path);
+  }
+  else if (ED_node_is_texture(snode)) {
+    get_context_path_node_texture(C, *snode, context_path);
   }
 
   return context_path;

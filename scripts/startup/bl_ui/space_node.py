@@ -302,6 +302,10 @@ class NODE_HT_header(Header):
         if len(snode.path) > 1:
             op = layout.operator("node.tree_path_parent", text="", icon='FILE_PARENT')
             op.parent_tree_index = len(snode.path) - 2
+        elif snode.tree_type == 'TextureNodeTree' and snode.edit_tree:
+            # At the texture root, going up returns to the Shader editor.
+            op = layout.operator("node.tree_path_parent", text="", icon='FILE_PARENT')
+            op.parent_tree_index = -1
 
         # Backdrop
         if is_compositor and snode.node_tree_sub_type == 'SCENE':
@@ -812,6 +816,12 @@ class NODE_MT_context_menu(Menu):
                     "node.tree_path_parent",
                     text="Exit Group",
                     icon='FILE_PARENT').parent_tree_index = parent_tree_index
+            elif snode.tree_type == 'TextureNodeTree' and group:
+                layout.separator()
+                layout.operator(
+                    "node.tree_path_parent",
+                    text="Return to Shader",
+                    icon='FILE_PARENT').parent_tree_index = -1
 
             return
 

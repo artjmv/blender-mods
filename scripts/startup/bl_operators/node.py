@@ -1175,11 +1175,21 @@ class NODE_OT_tree_path_parent(Operator):
     @classmethod
     def poll(cls, context):
         space = context.space_data
-        # Needs active node editor and a tree.
-        return (space and (space.type == 'NODE_EDITOR') and len(space.path) > 1)
+        # Needs active node editor and a tree. At the root of a texture tree
+        # there is no parent tree to pop to, but going up returns to the
+        # Shader editor the texture editor was switched from.
+        return (space and (space.type == 'NODE_EDITOR') and
+                (len(space.path) > 1 or
+                 (space.tree_type == 'TextureNodeTree' and space.edit_tree)))
 
     def execute(self, context):
         space = context.space_data
+
+        if self.parent_tree_index < 0:
+            # Root of a texture tree: return to the Shader editor.
+            if space.tree_type == 'TextureNodeTree':
+                space.tree_type = 'ShaderNodeTree'
+            return {'FINISHED'}
 
         parent_number_to_pop = len(space.path) - 1 - self.parent_tree_index
         for _ in range(parent_number_to_pop):

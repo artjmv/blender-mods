@@ -344,13 +344,11 @@
 /* Slope Blur (WRP04): iterative gradient-aligned blur of Color along the Slope field gradient
  * combined channel-wise (Average, Maximum or Minimum). */
 #define TEX_NODE_SLOPE_BLUR 459
-/* Distance Transform (DST01): exact Euclidean distance to the closest mask pixel, reusable by
- * the Bevel node (DST02). */
+/* Distance Transform (DST01): exact Euclidean distance to the closest mask pixel. */
 #define TEX_NODE_DISTANCE_TRANSFORM 460
 /* Flood Fill (REG01): deterministic labels for connected foreground regions of a mask. */
 #define TEX_NODE_FLOOD_FILL 461
-/* Bevel (DST02): profiled Bevel of mask edges using exact Euclidean distance fields. */
-#define TEX_NODE_BEVEL 462
+/* 462 was the experimental texture Bevel node. Do not reuse. */
 /* Auto Levels (MSK04): global min/max normalization by luminance or per RGB channel. */
 #define TEX_NODE_AUTO_LEVELS 463
 /* Edge Detect (DST03): mask contours from the COM04 Sobel gradient, thresholded, with a

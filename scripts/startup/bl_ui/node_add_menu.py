@@ -101,6 +101,7 @@ class NodeMenu(Menu):
     zone_operator_id: str
     new_empty_group_operator_id: str
 
+    asset_operator: str
     root_asset_menu: str
     pathing_dict: dict[str, str]
 
@@ -534,6 +535,11 @@ class NodeMenu(Menu):
         return props
 
     @classmethod
+    def draw_assets_for_catalog(cls, layout, catalog_path):
+        if cls.draw_assets:
+            layout.template_node_asset_menu_items(catalog_path=catalog_path, operator=cls.asset_operator)
+
+    @classmethod
     def draw_root_assets(cls, layout):
         if cls.draw_assets:
             layout.menu_contents(cls.root_asset_menu)
@@ -550,10 +556,7 @@ class AddNodeMenu(NodeMenu):
 
     root_asset_menu = "NODE_MT_node_add_root_catalogs"
 
-    @classmethod
-    def draw_assets_for_catalog(cls, layout, catalog_path):
-        if cls.draw_assets:
-            layout.template_node_asset_menu_items(catalog_path=catalog_path, operator='ADD')
+    asset_operator = 'ADD'
 
 
 class SwapNodeMenu(NodeMenu):
@@ -568,10 +571,7 @@ class SwapNodeMenu(NodeMenu):
 
     root_asset_menu = "NODE_MT_node_swap_root_catalogs"
 
-    @classmethod
-    def draw_assets_for_catalog(cls, layout, catalog_path):
-        if cls.draw_assets:
-            layout.template_node_asset_menu_items(catalog_path=catalog_path, operator='SWAP')
+    asset_operator = 'SWAP'
 
 
 class NODE_MT_group_base(NodeMenu):
@@ -682,7 +682,7 @@ def custom_group_menu_class(menu_cls, segments):
     return custom_cls
 
 
-def generate_menu(bl_idname: str, template: Menu, layout_base: Menu, pathing_dict: dict = None):
+def generate_menu(bl_idname: str, template: type[NodeMenu], layout_base: type[Menu], pathing_dict: dict | None = None):
     menu_cls = type(bl_idname, (template, layout_base), {"bl_idname": bl_idname, "pathing_dict": pathing_dict})
 
     def draw(self, context):
@@ -695,7 +695,7 @@ def generate_menu(bl_idname: str, template: Menu, layout_base: Menu, pathing_dic
     return menu_cls
 
 
-def generate_menus(menus: dict, template: Menu, base_dict: dict):
+def generate_menus(menus: dict, template: type[NodeMenu], base_dict: dict):
     import copy
     pathing_dict = copy.copy(base_dict)
     menus = tuple(

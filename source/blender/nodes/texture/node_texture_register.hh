@@ -96,7 +96,6 @@ void register_node_type_tex_blur();
 void register_node_type_tex_bilateral_blur();
 void register_node_type_tex_dilate_erode();
 void register_node_type_tex_distance_transform();
-void register_node_type_tex_bevel();
 void register_node_type_tex_edge_detect();
 void register_node_type_tex_dirt();
 void register_node_type_tex_edge_wear();

@@ -100,7 +100,6 @@ void register_texture_nodes()
   register_node_type_tex_bilateral_blur();
   register_node_type_tex_dilate_erode();
   register_node_type_tex_distance_transform();
-  register_node_type_tex_bevel();
   register_node_type_tex_edge_detect();
   register_node_type_tex_dirt();
   register_node_type_tex_edge_wear();

@@ -156,6 +156,25 @@ static Set<StringRef> get_builtin_menus(const int tree_type)
               "Utilities/Vector",
               "Group",
               "Layout"};
+    case NTREE_TEXTURE:
+      return {"Input",
+              "Input/Constant",
+              "Output",
+              "Color",
+              "Filter",
+              "Filter/Blur",
+              "Texture",
+              "Texture/Legacy",
+              "Generator",
+              "Transform",
+              "Utilities",
+              "Utilities/Bundle",
+              "Utilities/Closure",
+              "Utilities/Math",
+              "Utilities/Vector",
+              "Utilities/Normal",
+              "Group",
+              "Layout"};
     case NTREE_SHADER:
       return {"Input",
               "Input/Constant",

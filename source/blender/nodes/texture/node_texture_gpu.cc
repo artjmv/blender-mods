@@ -26,7 +26,6 @@
 #include "node_texture_gpu_periodic_voronoi.hh"
 #include "node_texture_periodic_glsl.hh"
 #include "node_texture_blur_math.hh"
-#include "node_texture_bevel_math.hh"
 #include "node_texture_dilate_erode_math.hh"
 #include "node_texture_filter_math.hh"
 #include "node_texture_warp_math.hh"
@@ -2029,7 +2028,6 @@ class ProgramBuilder {
         node->type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP ||
         node->type_legacy == TEX_NODE_SLOPE_BLUR ||
         node->type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
-        node->type_legacy == TEX_NODE_BEVEL ||
         node->type_legacy == TEX_NODE_EDGE_DETECT ||
         node->type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
         node->type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
@@ -2907,394 +2905,6 @@ class CodeGenerator {
     for (size_t k = 0; k < outputs.size(); k++) {
       const PassOutputSpec &spec = outputs[k];
       std::string expr = "dt_dist";
-      if (spec.is_target) {
-        if (spec.source_type != spec.target_channel) {
-          expr = convert_expr(expr, spec.source_type, spec.target_channel);
-        }
-        expr = convert_expr(expr, spec.target_channel, VType::Color);
-      }
-      else {
-        expr = convert_expr(expr, spec.source_type, VType::Color);
-      }
-      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
-    }
-    out += "}\n";
-    return out;
-  }
-
-  static std::string bevel_constants(const bNode &node)
-  {
-    using namespace texture_bevel;
-    const Direction direction = resolved_direction(node.custom2, node.custom3);
-    std::string out = "#define bv_dist params[15]\n";
-    out += direction == Direction::Both ? "const bool bv_both=true;\n" : "const bool bv_both=false;\n";
-    out += direction == Direction::Outside ? "const bool bv_out=true;\n" : "const bool bv_out=false;\n";
-    return out;
-  }
-
-  /* Each invocation handles a short row segment. Interior runs need only two linear
-   * sweeps. Only the two end runs can have a nearer seed outside the segment. */
-  std::string generate_bevel_stage1()
-  {
-    const CNode &cn = prog_.nodes[0];
-    std::string out;
-    if (!prog_.pass_inputs.is_empty()) {
-      out += tex_gpu_graph::glsl_library();
-    }
-    out += emit_distance_transform_scalar_helper(cn.inputs[0], "bv_mask");
-    out += emit_distance_transform_scalar_helper(cn.inputs[1], "bv_threshold");
-    if ((cn.node->custom2 & TEX_BEVEL_CURVE) && cn.inputs.size() >= 4) {
-      out += emit_distance_transform_scalar_helper(cn.inputs[2], "bv_a");
-      out += emit_distance_transform_scalar_helper(cn.inputs[3], "bv_b");
-      out += "vec2 bv_curve(ivec2 p){return clamp(vec2(bv_a(p),bv_b(p)),0.0,1.0);}\n";
-    }
-    else {
-      out += "vec2 bv_curve(ivec2 p){return vec2(0.0);}\n";
-    }
-    out += prog_.pass_inputs.is_empty() ? "const bool bv_uniform=true;\n" :
-                                         "const bool bv_uniform=false;\n";
-    out += (cn.node->custom2 & TEX_TILE_ON) ? "const bool bv_tile=true;\n" :
-                                              "const bool bv_tile=false;\n";
-    out += R"GLSL(
-float bv_phi(ivec2 p){return bv_mask(p)-bv_threshold(p);}
-float bv_cross(float a,float b){
-  float d=a-b;
-  return abs(d)>1e-20 ? clamp(a/d,0.0,1.0) : 0.5;
-}
-float bv_run(ivec2 p,int step_x,int width,bool fg,float phi0,int limit){
-  float prev=phi0;
-  for(int i=1;i<limit;i++){
-    int x=p.x+i*step_x;
-    if(bv_tile) x=((x%width)+width)%width;
-    else if(x<0 || x>=width) break;
-    float cur=bv_phi(ivec2(x,p.y));
-    if((cur>0.0)!=fg) return float(i-1)+bv_cross(prev,cur);
-    prev=cur;
-  }
-  return float(limit);
-}
-void main(){
-  ivec2 p=ivec2(gl_GlobalInvocationID.xy)*ivec2(16,1);
-  ivec2 n=ivec2(int(params[0]+0.5),int(params[1]+0.5));
-  if(any(greaterThanEqual(p,n))) return;
-  float radius=params[15];
-  if(radius==0.0){
-    for(int i=0;i<min(16,n.x-p.x);i++){
-      ivec2 q=p+ivec2(i,0);
-      imageStore(img_output0,q,vec4(0.0,bv_phi(q),0.0,0.0));
-    }
-    return;
-  }
-  if(bv_uniform){
-    for(int i=0;i<min(16,n.x-p.x);i++){
-      ivec2 q=p+ivec2(i,0);
-      imageStore(img_output0,q,vec4(radius*float(n.x),bv_phi(q),bv_curve(q)));
-    }
-    return;
-  }
-  int limit=min(n.x,int(ceil(radius*float(n.x)))+1);
-  int count=min(16,n.x-p.x);
-  float phi[16];
-  bool fg[16];
-  float left[16];
-  for(int i=0;i<count;i++){
-    phi[i]=bv_phi(p+ivec2(i,0));
-    fg[i]=phi[i]>0.0;
-  }
-  left[0]=bv_run(p,-1,n.x,fg[0],phi[0],limit);
-  for(int i=1;i<count;i++){
-    if(fg[i]!=fg[i-1]){
-      left[i]=1.0-bv_cross(phi[i-1],phi[i]);
-    }
-    else {
-      left[i]=(left[i-1]>=float(limit))?float(limit):min(float(limit),left[i-1]+1.0);
-    }
-  }
-  float right=bv_run(p+ivec2(count-1,0),1,n.x,fg[count-1],phi[count-1],limit);
-  float rightv[16];
-  for(int i=count-1;i>=0;i--){
-    if(i<count-1){
-      if(fg[i]!=fg[i+1]) right=bv_cross(phi[i],phi[i+1]);
-      else right=(right>=float(limit))?float(limit):min(float(limit),right+1.0);
-    }
-    rightv[i]=right;
-  }
-  for(int i=0;i<count;i++){
-    float amount=min(left[i],rightv[i]);
-    float signed_px=(left[i]<=rightv[i])?-amount:amount;
-    ivec2 q=p+ivec2(i,0);
-    imageStore(img_output0,q,vec4(signed_px,phi[i],bv_curve(q)));
-  }
-}
-)GLSL";
-    return out;
-  }
-
-  /* The vertical reduction is independent of direction, profile and smoothing.
-   * Keep both classes so a sign change can reuse the complete field. */
-  std::string generate_bevel_field()
-  {
-    const bNode &node = *prog_.nodes[0].node;
-    std::string out;
-    out += (node.custom2 & TEX_TILE_ON) ?
-               "const bool bv_tile=true;\nivec2 resolve_bv(ivec2 p,ivec2 n){ivec2 m=p%n;return ivec2(m.x<0?m.x+n.x:m.x,m.y<0?m.y+n.y:m.y);}\n" :
-               "const bool bv_tile=false;\nivec2 resolve_bv(ivec2 p,ivec2 n){return clamp(p,ivec2(0),n-1);}\n";
-    const bool angular = (node.custom2 & TEX_BEVEL_ANGULAR) != 0;
-    out += angular ? "const bool bv_angular=true;\nfloat metric_bv(float x,float y){return max(x,y);}\n" :
-                     "const bool bv_angular=false;\nfloat metric_bv(float x,float y){return x+y;}\n";
-    out += R"GLSL(
-float bv_cross_f(float a,float b){
-  float d=a-b;
-  return abs(d)>1e-20 ? clamp(a/d,0.0,1.0) : 0.5;
-}
-float bv_phi_at(ivec2 q,ivec2 n){
-  return texelFetch(img_pass0,resolve_bv(q,n),0).y;
-}
-float bv_seg2(vec2 p,vec2 a,vec2 b){
-  if(bv_angular){
-    vec2 ab=b-a;
-    if(dot(ab,ab)<=1e-20){ vec2 e=p-a; float m=max(abs(e.x),abs(e.y)); return m*m; }
-    vec2 e0=p-a; float m0=max(abs(e0.x),abs(e0.y)); float best=m0*m0;
-    vec2 e1=p-b; float m1=max(abs(e1.x),abs(e1.y)); best=min(best,m1*m1);
-    for(int sgn=-1;sgn<=1;sgn+=2){
-      float den=ab.x-float(sgn)*ab.y;
-      if(abs(den)<=1e-20) continue;
-      float num=(p.x-a.x)-float(sgn)*(p.y-a.y);
-      float t=num/den;
-      if(t>0.0 && t<1.0){
-        vec2 e=p-(a+t*ab);
-        float m=max(abs(e.x),abs(e.y));
-        best=min(best,m*m);
-      }
-    }
-    return best;
-  }
-  vec2 ab=b-a;
-  float l2=dot(ab,ab);
-  float t=l2>1e-20 ? clamp(dot(p-a,ab)/l2,0.0,1.0) : 0.0;
-  vec2 d=p-(a+t*ab);
-  return dot(d,d);
-}
-float bv_cell_dist2(vec2 pp,int cx,int cy,ivec2 n,float invw,float invh){
-  float pa=bv_phi_at(ivec2(cx,cy),n);
-  float pb=bv_phi_at(ivec2(cx+1,cy),n);
-  float pc=bv_phi_at(ivec2(cx,cy+1),n);
-  float pd=bv_phi_at(ivec2(cx+1,cy+1),n);
-  bool A=pa>0.0;
-  bool B=pb>0.0;
-  bool C=pc>0.0;
-  bool D=pd>0.0;
-  int cross=int(A!=B)+int(B!=D)+int(C!=D)+int(A!=C);
-  if(cross==0) return 1e30;
-  vec2 pts[4];
-  int count=0;
-  if(A!=B) pts[count++]=vec2((float(cx)+bv_cross_f(pa,pb))*invw,float(cy)*invh);
-  if(B!=D) pts[count++]=vec2(float(cx+1)*invw,(float(cy)+bv_cross_f(pb,pd))*invh);
-  if(C!=D) pts[count++]=vec2((float(cx)+bv_cross_f(pc,pd))*invw,float(cy+1)*invh);
-  if(A!=C) pts[count++]=vec2(float(cx)*invw,(float(cy)+bv_cross_f(pa,pc))*invh);
-  if(count==2) return bv_seg2(pp,pts[0],pts[1]);
-  if(count==4){
-    bool center=((pa+pb+pc+pd)*0.25)>0.0;
-    if(A==center) return min(bv_seg2(pp,pts[0],pts[1]),bv_seg2(pp,pts[2],pts[3]));
-    return min(bv_seg2(pp,pts[0],pts[3]),bv_seg2(pp,pts[1],pts[2]));
-  }
-  return 1e30;
-}
-void bv_note(inout float best,inout int ncand,inout vec2 cps[4],inout bool crs[4],
-             float d,vec2 cp,bool row){
-  const float eps=3e-5;
-  if(d>best+eps) return;
-  bool improves=d<best;
-  if(!improves && ncand==0) return;
-  if(d<best-eps){best=d;ncand=0;}
-  else if(improves){best=d;}
-  for(int k=0;k<ncand;k++){
-    if(abs(cps[k].x-cp.x)<1e-4 && abs(cps[k].y-cp.y)<1e-4) return;
-  }
-  if(ncand<4){cps[ncand]=cp;crs[ncand]=row;ncand++;}
-}
-void main(){
-  ivec2 p=ivec2(gl_GlobalInvocationID.xy);
-  ivec2 n=ivec2(int(params[0]+0.5),int(params[1]+0.5));
-  if(any(greaterThanEqual(p,n))) return;
-  float radius=abs(params[15]);
-  float invw=1.0/float(n.x);
-  float invh=1.0/float(n.y);
-  vec4 row=texelFetch(img_pass0,p,0);
-  float phi0=row.y;
-  bool fg0=phi0>0.0;
-  float best=radius*radius;
-  vec2 cands[4];
-  bool cand_rs[4];
-  int ncand=0;
-  {
-    float dx0=min(float(n.x),abs(row.x))*invw;
-    float u0=min(radius,dx0);
-    if(u0<radius){
-      bv_note(best,ncand,cands,cand_rs,u0*u0,
-              vec2(float(p.x)+row.x,float(p.y)),true);
-    }
-  }
-  int jmax=min(n.y-1,int(ceil(radius*float(n.y)))+1);
-  float prev_p=phi0;
-  float prev_m=phi0;
-  bool hit_p=false;
-  bool hit_m=false;
-  for(int j=1;j<=jmax;j++){
-    float vprev=float(j-1)*invh;
-    if(vprev*vprev>=best) break;
-    float v=float(j)*invh;
-    float v2=v*v;
-    bool any=false;
-    for(int s=-1;s<=1;s+=2){
-      int yy=p.y+s*j;
-      if(!bv_tile && (yy<0 || yy>=n.y)) continue;
-      any=true;
-      vec4 rr=texelFetch(img_pass0,resolve_bv(ivec2(p.x,yy),n),0);
-      float sp=rr.x;
-      float dxp=min(float(n.x),abs(sp))*invw;
-      float u=min(radius,dxp);
-      float d=bv_angular ? max(u*u,v2) : (u*u+v2);
-      if(u<radius){
-        bv_note(best,ncand,cands,cand_rs,d,vec2(float(p.x)+sp,float(yy)),true);
-      }
-      if(s>0){
-        if(!hit_p){
-          float cur=rr.y;
-          if((cur>0.0)!=fg0){
-            float dv_px=float(j-1)+bv_cross_f(prev_p,cur);
-            float dv=dv_px*invh;
-            if(dv<radius){
-              bv_note(best,ncand,cands,cand_rs,dv*dv,
-                      vec2(float(p.x),float(p.y)+dv_px),false);
-            }
-            hit_p=true;
-          }
-          else prev_p=cur;
-        }
-      }
-      else {
-        if(!hit_m){
-          float cur=rr.y;
-          if((cur>0.0)!=fg0){
-            float dv_px=float(j-1)+bv_cross_f(prev_m,cur);
-            float dv=dv_px*invh;
-            if(dv<radius){
-              bv_note(best,ncand,cands,cand_rs,dv*dv,
-                      vec2(float(p.x),float(p.y)-dv_px),false);
-            }
-            hit_m=true;
-          }
-          else prev_m=cur;
-        }
-      }
-    }
-    if(!any && !bv_tile) break;
-  }
-  if(ncand>0){
-    vec2 pp=vec2(float(p.x)*invw,float(p.y)*invh);
-    float refined=best;
-    for(int k=0;k<ncand;k++){
-      vec2 cp=cands[k];
-      if(bv_tile){
-        vec2 dlt=cp-vec2(p);
-        dlt-=vec2(n)*round(dlt/vec2(n));
-        cp=vec2(p)+dlt;
-      }
-      int cx=int(floor(cp.x));
-      int cy=int(floor(cp.y));
-      float fx=cp.x-float(cx);
-      float fy=cp.y-float(cy);
-      if(cand_rs[k]){
-        refined=min(refined,bv_cell_dist2(pp,cx,cy-1,n,invw,invh));
-        refined=min(refined,bv_cell_dist2(pp,cx,cy,n,invw,invh));
-        if(fx<1e-4){
-          refined=min(refined,bv_cell_dist2(pp,cx-1,cy-1,n,invw,invh));
-          refined=min(refined,bv_cell_dist2(pp,cx-1,cy,n,invw,invh));
-        }
-        if(1.0-fx<1e-4){
-          refined=min(refined,bv_cell_dist2(pp,cx+1,cy-1,n,invw,invh));
-          refined=min(refined,bv_cell_dist2(pp,cx+1,cy,n,invw,invh));
-        }
-      }
-      else {
-        refined=min(refined,bv_cell_dist2(pp,cx-1,cy,n,invw,invh));
-        refined=min(refined,bv_cell_dist2(pp,cx,cy,n,invw,invh));
-        if(fy<1e-4){
-          refined=min(refined,bv_cell_dist2(pp,cx-1,cy-1,n,invw,invh));
-          refined=min(refined,bv_cell_dist2(pp,cx,cy-1,n,invw,invh));
-        }
-        if(1.0-fy<1e-4){
-          refined=min(refined,bv_cell_dist2(pp,cx-1,cy+1,n,invw,invh));
-          refined=min(refined,bv_cell_dist2(pp,cx,cy+1,n,invw,invh));
-        }
-      }
-    }
-    best=refined;
-  }
-  imageStore(img_output0,p,vec4(best,row.yzw));
-}
-)GLSL";
-    return out;
-  }
-
-  std::string generate_bevel_stage2(const std::vector<PassOutputSpec> &outputs)
-  {
-    const bNode &node = *prog_.nodes[0].node;
-    std::string out = bevel_constants(node);
-    out += "const float bv_smooth=" + glsl_float(node.custom4) + ";\n";
-    out += (node.custom2 & TEX_TILE_ON) ?
-               "ivec2 resolve_bv(ivec2 p,ivec2 n){ivec2 m=p%n;return ivec2(m.x<0?m.x+n.x:m.x,m.y<0?m.y+n.y:m.y);}\n" :
-               "ivec2 resolve_bv(ivec2 p,ivec2 n){return clamp(p,ivec2(0),n-1);}\n";
-    out += R"GLSL(
-float bv_height(ivec2 p,ivec2 n,vec2 curve){
-  p=resolve_bv(p,n);
-  vec2 row=texelFetch(img_pass0,p,0).xy;
-  bool fg=row.y>0.0;
-  if(bv_dist==0.0 || (!bv_both && (fg==bv_out))) return fg?1.0:0.0;
-  float best=min(row.x,bv_dist*bv_dist);
-  float t=min(1.0,sqrt(best)/abs(bv_dist));
-  float s=bv_both?t:(bv_out?1.0-t:t);
-  float u=1.0-s;
-  float ramp_p;
-)GLSL";
-    if (node.custom2 & TEX_BEVEL_CURVE)
-      out += "ramp_p=s*s*s+3.0*s*u*dot(vec2(u,s),curve);\n";
-    else if (node.custom1 == TEX_BEVEL_PROFILE_ROUND)
-      out += "ramp_p=sqrt(max(0.0,1.0-u*u));\n";
-    else if (node.custom1 == TEX_BEVEL_PROFILE_SMOOTH)
-      out += "ramp_p=s*s*(3.0-2.0*s);\n";
-    else
-      out += "ramp_p=s;\n";
-    out += R"GLSL(  if(bv_both) return fg?0.5+0.5*ramp_p:0.5-0.5*ramp_p;
-  return ramp_p;
-}
-)GLSL";
-    out += R"GLSL(
-void main(){
-  ivec2 gid=ivec2(gl_GlobalInvocationID.xy);
-  ivec2 n=ivec2(int(params[0]+0.5),int(params[1]+0.5));
-  if(any(greaterThanEqual(gid,n))) return;
-  vec2 curve=texelFetch(img_pass0,gid,0).zw;
-  float bv_value=bv_height(gid,n,curve);
-  float radius=abs(bv_dist)*bv_smooth;
-)GLSL";
-    if (node.custom2 & TEX_BEVEL_NON_UNIFORM)
-      out += "radius*=4.0*bv_value*(1.0-bv_value);\n";
-    out += R"GLSL(
-  ivec2 step_px=ivec2(radius*vec2(n)+0.5);
-  if(any(notEqual(step_px,ivec2(0)))){
-    float sum=0.0;
-    for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
-      float val=(i==0 && j==0)?bv_value:bv_height(gid+ivec2(i,j)*step_px,n,curve);
-      sum+=val*(i==0?2.0:1.0)*(j==0?2.0:1.0);
-    }
-    bv_value=sum/16.0;
-  }
-)GLSL";
-    for (size_t k = 0; k < outputs.size(); k++) {
-      const PassOutputSpec &spec = outputs[k];
-      std::string expr = "bv_value";
       if (spec.is_target) {
         if (spec.source_type != spec.target_channel) {
           expr = convert_expr(expr, spec.source_type, spec.target_channel);
@@ -7108,19 +6718,6 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       out += "}\n\n";
       return;
     }
-    if (node->type_legacy == TEX_NODE_BEVEL) {
-      /* Material code generation has no pixel grid; pass the mask through as a diagnostic
-       * fallback (same policy as DST01). */
-      std::string decls;
-      const std::string in_val = cn.inputs.is_empty() ?
-                                     "0.0" :
-                                     read_input(cn.inputs[0], VType::Float, "co", "bv_in", decls);
-      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
-      out += decls;
-      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
-      out += "}\n\n";
-      return;
-    }
     if (node->type_legacy == TEX_NODE_DIRT || node->type_legacy == TEX_NODE_EDGE_WEAR ||
         node->type_legacy == TEX_NODE_CURVATURE)
     {
@@ -7138,7 +6735,7 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     }
     if (node->type_legacy == TEX_NODE_EDGE_DETECT) {
       /* Material code generation has no pixel grid; pass the mask through as a diagnostic
-       * fallback (same policy as DST01/DST02). */
+       * fallback (same policy as DST01). */
       std::string decls;
       const std::string in_val = cn.inputs.is_empty() ?
                                      "0.0" :
@@ -7185,7 +6782,7 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     }
     if (node->type_legacy == TEX_NODE_AUTO_LEVELS) {
       /* Material code generation has no pixel grid; pass the color through as a diagnostic
-       * fallback (same policy as DST01/DST02/REG01). */
+       * fallback (same policy as DST01/REG01). */
       std::string decls;
       const std::string in_val = cn.inputs.is_empty() ?
                                      "vec4(0.0, 0.0, 0.0, 1.0)" :
@@ -9980,24 +9577,6 @@ uint64_t g_payload_clock = 0;
 size_t g_pool_budget_bytes = 0;
 size_t g_cache_budget_bytes = 0;
 
-/* One radius-bounded, two-sided distance field owned by the secondary context, protected
- * by g_eval_mutex. No node pointers survive an evaluation. */
-struct BevelField {
-  gpu::Texture *texture = nullptr;
-  std::vector<std::string> sources;
-  std::vector<float> params;
-  std::string shader;
-  float radius = 0;
-  void clear()
-  {
-    if (texture) {
-      GPU_texture_free(texture);
-    }
-    *this = {};
-  }
-};
-BevelField g_bevel_field;
-
 /* Keep at most one costly multipass input. Its revision includes upstream parameters,
  * image content and evaluation domain. A requested output is never substituted here. */
 struct GlobalInputCache {
@@ -10414,7 +9993,6 @@ void prune_tree_cache_entries(const bNodeTree &ntree,
 
 void clear_output_cache_runtime()
 {
-  g_bevel_field.clear();
   g_global_input.clear();
   if (g_output_cache) {
     const tex_gpu_graph::InvalidationResult inv = g_output_cache->clear();
@@ -10925,88 +10503,6 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
   return true;
 }
 
-struct BevelKey {
-  std::vector<std::string> sources;
-  std::vector<float> params;
-  std::string shader;
-  bool valid = false;
-
-  bool matches(const BevelField &rows, float radius) const
-  {
-    return valid && rows.texture && radius > 0 && rows.radius >= radius &&
-           rows.shader == shader && rows.params == params && rows.sources == sources;
-  }
-};
-
-static BevelKey bevel_key(const bNodeTree &tree,
-                          const tex_gpu_graph::Plan &plan,
-                          const std::vector<const bNode *> &nodes,
-                          const ProgramBuilder &builder,
-                          const tex_gpu_graph::RevisionTable &table,
-                          const TexEvalOptions &options,
-                          const std::string &shader)
-{
-  BevelKey key;
-  /* Avoid displacing a full-resolution field for every small inline thumbnail. */
-  const size_t bytes = size_t(options.width) * options.height * 16;
-  if (bytes > g_cache_budget_bytes / 2 || bytes < 1024 * 1024) {
-    return key;
-  }
-  for (const GPassInput &input : builder.pass_inputs) {
-    const auto &image = plan.images[size_t(input.plan_image)];
-    const bNode *source = nodes[size_t(image.node)];
-    if (!source || source->identifier <= 0) {
-      return key;
-    }
-    const std::string name = tex_gpu_integration::tree_scope_key(tree) + ":" +
-                             std::to_string(source->identifier);
-    key.sources.push_back(table.revision(name, image.socket));
-    if (key.sources.back().empty()) {
-      return key;
-    }
-  }
-  fill_param_buffer(options, builder.params, key.params);
-  key.shader = shader + CodeGenerator(builder).generate_bevel_field();
-  key.valid = true;
-  return key;
-}
-
-/* A single terminal Bevel reads only the retained field on a hit. In that case
- * its producers have no other consumer outside the prefix. Keep lease lifetimes
- * intact even when their dispatches are skipped. */
-static bool bevel_prefix_cached(bNodeTree &tree,
-                                const tex_gpu_graph::Plan &plan,
-                                const std::vector<const bNode *> &nodes,
-                                const tex_gpu_graph::RevisionTable &table,
-                                const TexEvalOptions &options,
-                                const Span<TexEvalTarget> targets)
-{
-  if (!g_bevel_field.texture || plan.targets.size() != 1 || plan.passes.size() < 2) {
-    return false;
-  }
-  const int last = int(plan.passes.size()) - 1;
-  const auto &pass = plan.passes.back();
-  const auto &target = plan.images[size_t(plan.targets.front())];
-  if (target.producer_pass != last || pass.nodes.size() != 1 ||
-      pass.kind != tex_gpu_graph::OpClass::Global)
-  {
-    return false;
-  }
-  const bNode *node = nodes[size_t(pass.nodes.front())];
-  if (!node || node->type_legacy != TEX_NODE_BEVEL) {
-    return false;
-  }
-  ProgramBuilder builder(tree);
-  builder.set_pass_contract_size(target.contract.width, target.contract.height);
-  if (!builder.build_pass(plan, last, nodes, targets)) {
-    return false;
-  }
-  CodeGenerator generator(builder);
-  const BevelKey key = bevel_key(
-      tree, plan, nodes, builder, table, options, generator.generate_bevel_stage1());
-  return key.matches(g_bevel_field, std::abs(node->custom3));
-}
-
 bool dispatch_multipass_plan(bNodeTree &ntree,
                              const tex_gpu_graph::Plan &plan,
                              const std::vector<const bNode *> &plan_nodes,
@@ -11053,14 +10549,13 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
       return false;
     }
 
-    const bool reuse_field = bevel_prefix_cached(ntree, plan, plan_nodes, table, options, targets);
     const auto &last = plan.passes.back();
     const int last_index = int(plan.passes.size()) - 1;
     int input_id = -1;
     std::string revision;
     /* The last pass must be the sole sink. Multiple inputs or targets would require
      * retaining the entire cut through the graph, not just one texture. */
-    if (!reuse_field && last_index >= 2 && last.kind == tex_gpu_graph::OpClass::Global &&
+    if (last_index >= 2 && last.kind == tex_gpu_graph::OpClass::Global &&
         last.inputs.size() == 1 && plan.targets.size() == 1 &&
         plan.images[size_t(plan.targets.front())].producer_pass == last_index)
     {
@@ -11084,7 +10579,6 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
     const bool reuse_input = input_id >= 0 && g_global_input.texture &&
                              g_global_input.revision == revision &&
                              g_global_input.contract == plan.images[size_t(input_id)].contract;
-    const bool skip_prefix = reuse_input || reuse_field;
     const double t_eval_start = now_seconds();
     bool success = true;
     TexProfilerSession *prof = tex_profiler_get_thread_session();
@@ -11103,7 +10597,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         break;
       }
       const tex_gpu_graph::Pass &pass = plan.passes[size_t(pass_index)];
-      if (pass.outputs.empty() || (skip_prefix && pass_index + 1 < int(plan.passes.size()))) {
+      if (pass.outputs.empty() || (reuse_input && pass_index + 1 < int(plan.passes.size()))) {
         if (!allocator.end_pass(pass_index, &pool_status)) {
           allocator.abort();
           r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
@@ -12278,204 +11772,6 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         profile_completed_pass();
         continue;
       }
-      const bool bv_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
-                           pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
-                           pass.nodes[0] < int(plan_nodes.size()) &&
-                           plan_nodes[size_t(pass.nodes[0])] != nullptr &&
-                           plan_nodes[size_t(pass.nodes[0])]->type_legacy == TEX_NODE_BEVEL;
-      if (bv_pass) {
-        CodeGenerator gen1(builder);
-        const std::string glsl1 = gen1.generate_bevel_stage1();
-        CodeGenerator gen2(builder);
-        const std::string glsl2 = gen2.generate_bevel_stage2(outputs);
-        stats.nodes_evaluated += int(builder.nodes.size());
-        bool hit1 = false;
-        bool hit2 = false;
-        ShaderCacheEntry *entry1 = acquire_shader(glsl1,
-                                                  1,
-                                                  0,
-                                                  int(builder.pass_inputs.size()),
-                                                  stats,
-                                                  hit1,
-                                                  r_fallback,
-                                                  r_error);
-        if (entry1 == nullptr) {
-          allocator.abort();
-          success = false;
-          break;
-        }
-        ShaderCacheEntry *entry2 = acquire_shader(glsl2,
-                                                  int(outputs.size()),
-                                                  0,
-                                                  1,
-                                                  stats,
-                                                  hit2,
-                                                  r_fallback,
-                                                  r_error);
-        if (entry2 == nullptr) {
-          allocator.abort();
-          success = false;
-          break;
-        }
-        if (!hit1 || !hit2) {
-          compiled_any = true;
-        }
-        std::vector<float> buffer;
-        fill_param_buffer(options, builder.params, buffer);
-        const float radius = std::abs(plan_nodes[size_t(pass.nodes[0])]->custom3);
-        BevelField &rows = g_bevel_field;
-        const BevelKey key = bevel_key(ntree, plan, plan_nodes, builder, table, options, glsl1);
-        const bool reuse = key.matches(rows, radius);
-        const bool cacheable = radius > 0 && key.valid;
-        if (reuse_field && !reuse) {
-          allocator.abort();
-          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-          r_error = "Bevel input revision changed during dispatch";
-          return false;
-        }
-        const bool reduce = !reuse && radius > 0 && !builder.pass_inputs.is_empty();
-        ShaderCacheEntry *vertical = nullptr;
-        if (reduce) {
-          bool hit = false;
-          vertical = acquire_shader(
-              gen1.generate_bevel_field(), 1, 0, 1, stats, hit, r_fallback, r_error);
-          if (!vertical) {
-            allocator.abort();
-            success = false;
-            break;
-          }
-          compiled_any |= !hit;
-        }
-        /* Slot 15 follows the three luminance coefficients and precedes the noise tables. */
-        buffer[15] = radius;
-        gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(buffer.size() * sizeof(float),
-                                                          buffer.data(),
-                                                          GPU_USAGE_STATIC,
-                                                          "tex_bevel_params");
-        if (ssbo == nullptr) {
-          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-          r_error = "Failed to create GPU parameter buffer";
-          allocator.abort();
-          success = false;
-          break;
-        }
-        const int bv_w = std::max(options.width, 1);
-        const int bv_h = std::max(options.height, 1);
-        if (!reuse && cacheable) {
-          rows.clear();
-        }
-        gpu::Texture *scratch = rows.texture;
-        if (!reuse) {
-          scratch = GPU_texture_create_2d("tex_bevel_scratch",
-                                          uint(bv_w),
-                                          uint(bv_h),
-                                          1,
-                                          gpu::TextureFormat::SFLOAT_32_32_32_32,
-                                          GPU_TEXTURE_USAGE_GENERAL,
-                                          nullptr);
-        }
-        /* Borrow the destination for the horizontal pass. Its first actual output
-         * is written by the profile pass, so this needs no third 4K allocation. */
-        const auto *dest = allocator.image_texture(pass.outputs.front());
-        gpu::Texture *horizontal = reduce && dest ?
-                                       static_cast<gpu::Texture *>(dest->backend_handle) :
-                                       scratch;
-        bool bv_ok = scratch && dest;
-        if (!bv_ok) {
-          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-          r_error = "Bevel scratch texture allocation failed";
-        }
-        const uint groups_x = (uint(bv_w) + 7) / 8;
-        const uint groups_y = (uint(bv_h) + 7) / 8;
-        if (bv_ok && !reuse) {
-          GPU_shader_bind(entry1->shader);
-          GPU_storagebuf_bind(ssbo, entry1->ssbo_binding);
-          GPU_texture_image_bind(horizontal, entry1->image_bindings[0]);
-          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
-            const int image_id = builder.pass_inputs[int(i)].plan_image;
-            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
-            if (tex == nullptr) {
-              bv_ok = false;
-              break;
-            }
-            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
-                             entry1->pass_sampler_bindings[int(i)]);
-          }
-          if (bv_ok) {
-            GPU_compute_dispatch(entry1->shader, (groups_x + 15) / 16, groups_y, 1);
-          }
-          GPU_shader_unbind();
-          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
-                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
-        }
-        if (bv_ok && reduce) {
-          GPU_texture_image_unbind(horizontal);
-          GPU_shader_bind(vertical->shader);
-          GPU_storagebuf_bind(ssbo, vertical->ssbo_binding);
-          GPU_texture_bind(horizontal, vertical->pass_sampler_bindings[0]);
-          GPU_texture_image_bind(scratch, vertical->image_bindings[0]);
-          GPU_compute_dispatch(vertical->shader, groups_x, groups_y, 1);
-          GPU_shader_unbind();
-          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
-                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
-          GPU_texture_unbind(horizontal);
-        }
-        if (bv_ok && !reuse) {
-          GPU_texture_image_unbind(scratch);
-        }
-        if (bv_ok) {
-          GPU_shader_bind(entry2->shader);
-          GPU_storagebuf_bind(ssbo, entry2->ssbo_binding);
-          GPU_texture_bind(scratch, entry2->pass_sampler_bindings[0]);
-          for (size_t k = 0; k < pass.outputs.size(); k++) {
-            const tex_gpu_pool::AcquiredTexture *tex =
-                allocator.image_texture(pass.outputs[k]);
-            if (tex == nullptr) {
-              bv_ok = false;
-              break;
-            }
-            GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
-                                   entry2->image_bindings[int(k)]);
-          }
-          if (bv_ok) {
-            GPU_compute_dispatch(entry2->shader, groups_x, groups_y, 1);
-          }
-          GPU_shader_unbind();
-          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
-                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
-          GPU_finish();
-        }
-        if (scratch != nullptr) {
-          GPU_texture_unbind(scratch);
-          if (!reuse && bv_ok && cacheable) {
-            buffer[15] = 0;
-            rows = {scratch, key.sources, std::move(buffer), key.shader, radius};
-          }
-          else if (!reuse) {
-            GPU_texture_free(scratch);
-          }
-        }
-        GPU_storagebuf_unbind(ssbo);
-        GPU_storagebuf_free(ssbo);
-        if (!bv_ok) {
-          if (r_error.empty()) {
-            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-            r_error = "Bevel GPU dispatch failed";
-          }
-          allocator.abort();
-          success = false;
-          break;
-        }
-        if (!allocator.end_pass(pass_index, &pool_status)) {
-          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-          r_error = "Pass end: " + pool_status.message;
-          allocator.abort();
-          success = false;
-          break;
-        }
-        profile_completed_pass();
-        continue;
-      }
       /* Limit long compute dispatches on the display GPU. Each invocation writes
        * its own pixel and reads only the previous stage, including across strip edges. */
       auto dispatch_rows = [](gpu::Shader *shader, uint x, uint y, uint batch) {
@@ -13263,7 +12559,6 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP ||
       node.type_legacy == TEX_NODE_SLOPE_BLUR ||
       node.type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
-      node.type_legacy == TEX_NODE_BEVEL ||
       node.type_legacy == TEX_NODE_EDGE_DETECT ||
       node.type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
       node.type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
@@ -13655,7 +12950,6 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_MULTI_DIRECTIONAL_WARP &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_SLOPE_BLUR &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DISTANCE_TRANSFORM &&
-               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_BEVEL &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_DETECT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_HEIGHT_TO_NORMAL &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_VALUE_TO_NORMAL &&

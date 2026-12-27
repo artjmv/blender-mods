@@ -25,7 +25,6 @@ set(SRC
   nodes/node_texture_bilateral_blur.cc
   nodes/node_texture_dilate_erode.cc
   nodes/node_texture_distance_transform.cc
-  nodes/node_texture_bevel.cc
   nodes/node_texture_edge_detect.cc
   nodes/node_texture_dirt.cc
   nodes/node_texture_curvature.cc
@@ -130,7 +129,6 @@ set(SRC
   node_texture_dilate_erode_math.hh
   node_texture_distance_transform_math.hh
   node_texture_auto_levels_math.hh
-  node_texture_bevel_math.hh
   node_texture_edge_detect_math.hh
   node_texture_flood_fill_math.hh
   node_texture_flood_fill_random_color_math.hh
