@@ -506,7 +506,8 @@ void PanelDeclaration::build(bNodePanelState &panel) const
 {
   panel = {0};
   panel.identifier = this->identifier;
-  SET_FLAG_FROM_TEST(panel.flag, this->default_collapsed, NODE_PANEL_COLLAPSED);
+  SET_FLAG_FROM_TEST(
+      panel.flag, this->is_collapsible && this->default_collapsed, NODE_PANEL_COLLAPSED);
 }
 
 bool PanelDeclaration::matches(const bNodePanelState &panel) const
@@ -519,7 +520,8 @@ void PanelDeclaration::update_or_build(const bNodePanelState &old_panel,
 {
   build(new_panel);
   /* Copy existing state to the new panel */
-  SET_FLAG_FROM_TEST(new_panel.flag, old_panel.is_collapsed(), NODE_PANEL_COLLAPSED);
+  SET_FLAG_FROM_TEST(
+      new_panel.flag, this->is_collapsible && old_panel.is_collapsed(), NODE_PANEL_COLLAPSED);
 }
 
 int PanelDeclaration::depth() const
@@ -1074,6 +1076,12 @@ PanelDeclarationBuilder &PanelDeclarationBuilder::translation_context(
 PanelDeclarationBuilder &PanelDeclarationBuilder::default_closed(bool closed)
 {
   decl_->default_collapsed = closed;
+  return *this;
+}
+
+PanelDeclarationBuilder &PanelDeclarationBuilder::collapsible(bool value)
+{
+  decl_->is_collapsible = value;
   return *this;
 }
 

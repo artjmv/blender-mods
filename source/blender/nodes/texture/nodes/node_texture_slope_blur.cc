@@ -86,45 +86,6 @@ static bke::bNodeSocketTemplate outputs[] = {
     {-1, ""},
 };
 
-/** Materialize the whole evaluation grid once per pass, or privately when no shared cache is
- * present. Returns null only when the pass was cancelled. */
-static std::shared_ptr<const TexEvalGridBuffer> grid_get_or_local(
-    const TexParams *p,
-    bNode *node,
-    const TexEvalGridKind kind,
-    const int width,
-    const int height,
-    const int channels,
-    const TexEvalGridFill &fill)
-{
-  if (auto cached = tex_eval_grid_get(p->eval_cache,
-                                     node,
-                                     kind,
-                                     width,
-                                     height,
-                                     p->resolution_x,
-                                     p->resolution_y,
-                                     p->cfra,
-                                     p->co[2],
-                                     fill,
-                                     channels))
-  {
-    return cached;
-  }
-  if (tex_eval_is_cancelled()) {
-    return nullptr;
-  }
-  auto buffer = std::make_shared<TexEvalGridBuffer>();
-  buffer->width = width;
-  buffer->height = height;
-  buffer->channels = channels;
-  buffer->values.assign(size_t(width) * size_t(height) * size_t(channels), 0.0f);
-  if (!fill(buffer->values)) {
-    return nullptr;
-  }
-  return buffer;
-}
-
 /** Materialize the Slope input as a scalar grid (one `tex_input_value` per grid cell). */
 static std::shared_ptr<const TexEvalGridBuffer> materialize_slope(const TexParams *p,
                                                                   bNode *node,
@@ -151,43 +112,8 @@ static std::shared_ptr<const TexEvalGridBuffer> materialize_slope(const TexParam
     }
     return true;
   };
-  return grid_get_or_local(
+  return tex_eval_grid_get_or_local(
       p, node, TEX_EVAL_GRID_VALUE, width, height, 1, fill);
-}
-
-/** Materialize the Color input as an interleaved RGBA grid (one `tex_input_rgba` per grid cell). */
-static std::shared_ptr<const TexEvalGridBuffer> materialize_color(const TexParams *p,
-                                                                  bNode *node,
-                                                                  bNodeStack **in,
-                                                                  const short thread,
-                                                                  const int width,
-                                                                  const int height)
-{
-  const TexEvalGridFill fill = [&](std::vector<float> &values) -> bool {
-    for (int py = 0; py < height; py++) {
-      if (tex_eval_is_cancelled()) {
-        return false;
-      }
-      for (int px = 0; px < width; px++) {
-        float co[3];
-        co[0] = texture_blur::grid_coordinate(px, width);
-        co[1] = texture_blur::grid_coordinate(py, height);
-        co[2] = p->co[2];
-        TexParams np = *p;
-        np.co = co;
-        np.previewco = co;
-        float rgba[4];
-        tex_input_rgba(rgba, in[0], &np, thread);
-        const size_t base = (size_t(py) * size_t(width) + size_t(px)) * 4;
-        for (int c = 0; c < 4; c++) {
-          values[base + c] = rgba[c];
-        }
-      }
-    }
-    return true;
-  };
-  return grid_get_or_local(
-      p, node, TEX_EVAL_GRID_RGBA, width, height, 4, fill);
 }
 
 /** Read one materialized scalar grid value with Tileable wrapping or border clamping. */
@@ -298,8 +224,8 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const float dx = dx_uv * float(width);
   const float dy = dy_uv * float(height);
 
-  const std::shared_ptr<const TexEvalGridBuffer> color_grid = materialize_color(
-      p, node, in, thread, width, height);
+  const std::shared_ptr<const TexEvalGridBuffer> color_grid = tex_eval_grid_materialize_rgba(
+      p, node, in[0], thread, width, height);
   if (!color_grid) {
     for (int c = 0; c < 4; c++) {
       out[c] = 0.0f;

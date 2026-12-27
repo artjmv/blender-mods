@@ -53,9 +53,9 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int center_x = texture_blur::grid_index(p->co[0], width);
   const int center_y = texture_blur::grid_index(p->co[1], height);
 
-  auto sample_at = [&](const int px, const int py) -> bool {
+  auto sample_phi_at = [&](const int px, const int py) -> float {
     if (tex_eval_is_cancelled()) {
-      return false;
+      return 0.0f;
     }
     float co[3];
     co[0] = texture_blur::grid_coordinate(texture_blur::grid_resolve(px, width, tileable), width);
@@ -67,7 +67,7 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
     np.previewco = co;
     float rgba[4];
     tex_input_rgba(rgba, in[0], &np, thread);
-    return rgba[0] > threshold;
+    return rgba[0] - threshold;
   };
 
   /* A materialization owns a fixed frame and grid. A linked threshold can vary per
@@ -94,87 +94,174 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
       field->height = height;
       field->threshold = threshold;
       field->ready = std::make_unique<std::once_flag[]>(height);
-      field->offsets.resize(size_t(width) * height);
+      field->phi.resize(size_t(width) * height);
+      field->row_dx.resize(size_t(width) * height);
     }
   }
 
-  auto row_at = [&](int y) {
-    int *row = field->offsets.data() + size_t(y) * width;
+  auto row_at = [&](int y) -> const float * {
+    const float *phi_row = field->phi.data() + size_t(y) * width;
     std::call_once(field->ready[y], [&]() {
-      /* Rotate a wrapped row to a transition, so even a run crossing the seam
-       * has two ordinary endpoints. A uniform row has no horizontal seed. */
-      int start = 0;
+      float *phi = const_cast<float *>(phi_row);
+      float *row_dx = field->row_dx.data() + size_t(y) * width;
       for (int x = 0; x < width; x++) {
         if ((x & 31) == 0 && tex_eval_is_cancelled()) {
           for (int rx = x; rx < width; rx++) {
-            row[rx] = 1;
+            phi[rx] = 0.0f;
+            row_dx[rx] = 0.0f;
           }
           return;
         }
-        row[x] = sample_at(x, y) ? 1 : -1;
-        if (x > 0 && tileable && row[x] != row[x - 1]) {
-          start = x;
-        }
+        phi[x] = sample_phi_at(x, y);
       }
       if (tex_eval_is_cancelled()) {
         return;
       }
-      for (int i = 0; i < width;) {
-        int end = i + 1;
-        const int sign = row[(start + i) % width];
-        while (end < width && row[(start + end) % width] == sign) {
-          end++;
+      auto boundary_cross = [&](int bx, float &coord) -> bool {
+        int nx = bx + 1;
+        if (nx >= width) {
+          if (!tileable) {
+            return false;
+          }
+          nx = 0;
         }
-        for (int k = i; k < end; k++) {
-          const bool wrap = tileable && end - i < width;
-          const int left = i > 0 || wrap ? k - i + 1 : width;
-          const int right = end < width || wrap ? end - k : width;
-          row[(start + k) % width] = sign * std::min(left, right);
+        const float pa = phi[bx];
+        const float pb = phi[nx];
+        if ((pa > 0.0f) == (pb > 0.0f)) {
+          return false;
         }
-        i = end;
+        coord = float(bx) + cross_fraction(pa, pb);
+        return true;
+      };
+      bool any = false;
+      float cmin = 0.0f, cmax = 0.0f;
+      const int last_bx = tileable ? width : width - 1;
+      for (int bx = 0; bx < last_bx; bx++) {
+        float c;
+        if (boundary_cross(bx, c)) {
+          if (!any) {
+            cmin = cmax = c;
+            any = true;
+          }
+          else {
+            cmin = std::min(cmin, c);
+            cmax = std::max(cmax, c);
+          }
+        }
+      }
+      if (!tileable) {
+        float last = -1.0e30f;
+        for (int x = 0; x < width; x++) {
+          if (x > 0) {
+            float c;
+            if (boundary_cross(x - 1, c)) {
+              last = c;
+            }
+          }
+          row_dx[x] = last > -1.0e29f ? float(x) - last : float(width);
+        }
+        float next = 1.0e30f;
+        for (int x = width - 1; x >= 0; x--) {
+          if (x < width - 1) {
+            float c;
+            if (boundary_cross(x, c)) {
+              next = c;
+            }
+          }
+          const float left = row_dx[x];
+          const float right = next < 1.0e29f ? next - float(x) : float(width);
+          if (left >= float(width) && right >= float(width)) {
+            row_dx[x] = float(width);
+          }
+          else {
+            row_dx[x] = left <= right ? -left : right;
+          }
+        }
+      }
+      else if (!any) {
+        for (int x = 0; x < width; x++) {
+          row_dx[x] = float(width);
+        }
+      }
+      else {
+        float wrap_c = 0.0f;
+        const bool has_wrap = boundary_cross(width - 1, wrap_c);
+        float last = has_wrap ? wrap_c - float(width) : cmax - float(width);
+        for (int x = 0; x < width; x++) {
+          if (x > 0) {
+            float c;
+            if (boundary_cross(x - 1, c)) {
+              last = c;
+            }
+          }
+          row_dx[x] = float(x) - last;
+        }
+        float next = has_wrap ? wrap_c : cmin + float(width);
+        for (int x = width - 1; x >= 0; x--) {
+          if (x < width - 1) {
+            float c;
+            if (boundary_cross(x, c)) {
+              next = c;
+            }
+          }
+          const float left = row_dx[x];
+          const float right = next - float(x);
+          row_dx[x] = left <= right ? -left : right;
+        }
       }
     });
-    return row;
+    return phi_row;
   };
 
   auto cached_height = [&](int x, int y) {
     if (tex_eval_is_cancelled()) {
       return 0.0f;
     }
-    const int offset = row_at(y)[x];
+    const float phi0 = row_at(y)[x];
     if (tex_eval_is_cancelled()) {
       return 0.0f;
     }
-    const bool fg = offset > 0;
+    const bool fg = phi0 > 0.0f;
     const Direction direction = resolved_direction(node->custom2, node->custom3);
     if (direction != Direction::Both && fg == (direction == Direction::Outside)) {
       return float(fg);
     }
     const float radius = std::abs(node->custom3);
-    const float dx = float(std::abs(offset)) / width;
-    float best = std::min(radius * radius, dx * dx);
-    for (int j = 1; j < height; j++) {
-      if ((j & 15) == 0 && tex_eval_is_cancelled()) {
-        return 0.0f;
+    auto phi_field = [&](int px, int py) -> float {
+      if (tileable) {
+        px = ((px % width) + width) % width;
+        py = ((py % height) + height) % height;
       }
-      const float v = float(j) / height;
-      if (v * v >= best) {
-        break;
+      else {
+        px = std::clamp(px, 0, width - 1);
+        py = std::clamp(py, 0, height - 1);
       }
-      for (int sy : {-1, 1}) {
-        if (tex_eval_is_cancelled()) {
-          return 0.0f;
-        }
-        const int yy = texture_blur::grid_resolve(y + sy * j, height, tileable);
-        const int other = row_at(yy)[x];
-        if (tex_eval_is_cancelled()) {
-          return 0.0f;
-        }
-        const float u = (other > 0) == fg ? float(std::abs(other)) / width : 0.0f;
-        const float d = (node->custom2 & TEX_BEVEL_ANGULAR) ? std::max(u * u, v * v) :
-                                                              u * u + v * v;
-        best = std::min(best, d);
+      row_at(py);
+      return field->phi[size_t(py) * width + px];
+    };
+    auto rowdx_field = [&](int xcol, int yy) -> float {
+      if (tileable) {
+        yy = ((yy % height) + height) % height;
       }
+      else if (yy < 0 || yy >= height) {
+        return float(width);
+      }
+      row_at(yy);
+      return field->row_dx[size_t(yy) * width + xcol];
+    };
+    const bool angular = (node->custom2 & TEX_BEVEL_ANGULAR) != 0;
+    const float best = contour_distance2(x,
+                                         y,
+                                         width,
+                                         height,
+                                         tileable,
+                                         angular,
+                                         radius,
+                                         phi_field,
+                                         rowdx_field,
+                                         []() { return tex_eval_is_cancelled(); });
+    if (tex_eval_is_cancelled()) {
+      return 0.0f;
     }
     const float t = std::min(1.0f, std::sqrt(best) / radius);
     const float value = profile_at(direction == Direction::Outside ? 1 - t : t,
@@ -196,7 +283,9 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
                      node->custom1,
                      a,
                      b,
-                     sample_at);
+                     tileable,
+                     sample_phi_at,
+                     []() { return tex_eval_is_cancelled(); });
   };
   const float center = ramp(center_x, center_y);
   if (tex_eval_is_cancelled()) {

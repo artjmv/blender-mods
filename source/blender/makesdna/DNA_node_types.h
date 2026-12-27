@@ -1995,6 +1995,12 @@ struct bNodeTree {
 
   bke::bNodeTreeRuntime *runtime = nullptr;
 
+  /**
+   * Category path in the Add and Swap node menus, separated by '/'.
+   * Empty means the default "Group" category.
+   */
+  char add_menu_path[128] = "";
+
 #ifdef __cplusplus
 
   /** A span containing all nodes in the node tree. */
@@ -2834,6 +2840,21 @@ struct TexNodeOutput {
   int resolution = 0;
   /* Custom sizing is kept when switching temporarily to a preset. Zero values from older
    * files resolve to 512x512. */
+  int custom_width = 512;
+  int custom_height = 512;
+  /** Keep the aspect ratio while editing custom resolution. */
+  char resolution_lock = 1;
+  char _pad[7] = {};
+};
+
+/** TEX_viewer: preview resolution of one Viewer node. Zero inherits the reference Output. */
+struct TexNodeViewer {
+  DNA_DEFINE_CXX_METHODS(TexNodeViewer)
+
+  /** Resolution preset: 128, 256, 512, 1024, 2048, 4096; 0 inherits the reference Output;
+   * -1 means Custom. */
+  int resolution = 0;
+  /* Custom sizing is kept when switching temporarily to a preset or back to inheriting. */
   int custom_width = 512;
   int custom_height = 512;
   /** Keep the aspect ratio while editing custom resolution. */

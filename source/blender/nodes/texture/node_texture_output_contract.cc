@@ -91,6 +91,9 @@ bool node_is_tileable(const bNode &node)
     if (node.type_legacy == TEX_NODE_MODERN_WHITE_NOISE) {
       return (node.custom2 & TEX_TILE_ON) != 0;
     }
+    if (ELEM(node.type_legacy, TEX_NODE_MODERN_SWITCH, TEX_NODE_MODERN_MIX)) {
+      return false;
+    }
     if (node.storage != nullptr) {
       const NodeTexBase &base = *static_cast<const NodeTexBase *>(node.storage);
       return (int(base.tile_flags) & TEX_TILE_ON) != 0;
@@ -113,7 +116,8 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_EDGE_DETECT ||
       node.type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
       node.type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
-      node.type_legacy == TEX_NODE_HEIGHT_TO_AO ||
+      node.type_legacy == TEX_NODE_VALUE_TO_AO ||
+      node.type_legacy == TEX_NODE_NORMAL_TO_AO ||
       node.type_legacy == TEX_NODE_NORMAL_TO_HEIGHT ||
       node.type_legacy == TEX_NODE_DIRT ||
       node.type_legacy == TEX_NODE_EDGE_WEAR ||
@@ -128,6 +132,21 @@ bool node_is_tileable(const bNode &node)
     return (node.custom2 & TEX_TILE_ON) != 0;
   }
   return false;
+}
+
+const bNodeSocket *output_input_socket(const bNode &output_node, const char *identifier)
+{
+  for (const bNodeSocket &socket : output_node.inputs) {
+    if (socket.identifier != nullptr && STREQ(socket.identifier, identifier)) {
+      return &socket;
+    }
+  }
+  return nullptr;
+}
+
+bool output_channel_is_connected(const bNode &output_node, const char *identifier)
+{
+  return tex_socket_is_connected(output_input_socket(output_node, identifier));
 }
 
 }  // namespace
@@ -378,7 +397,9 @@ Vector<TexPublishedSocket> tex_published_sockets_get(const Tex *texture, const i
   }
 
 
-  /* Default: publish every classic Output of the tree simultaneously. Names are made unique
+  /* Default: publish every connected channel of every classic Output of the tree
+   * simultaneously. A channel is published only while its source input carries a link, so an
+   * unused output input never shows up as a socket on the consumer node. Names are made unique
    * across the published set; identifiers stay tied to the Output node identifier. */
   Vector<std::string> used_names;
   auto unique_name = [&](const std::string &base) {
@@ -407,28 +428,44 @@ Vector<TexPublishedSocket> tex_published_sockets_get(const Tex *texture, const i
     if (selected && selected != &node) {
       continue;
     }
-    const std::string main_name = unique_name(node.name);
     char main_id[64];
     std::snprintf(main_id, sizeof(main_id), "tex_output_%d", node.identifier);
     switch (TextureChannel(node.custom2)) {
       case TextureChannel::Float:
-        append(&node, SOCK_FLOAT, false, selected ? "Value" : main_name, main_id);
+        if (output_channel_is_connected(node, "Color")) {
+          const std::string main_name = unique_name(node.name);
+          append(&node, SOCK_FLOAT, false, selected ? "Value" : main_name, main_id);
+        }
         break;
       case TextureChannel::Vector:
-        append(&node, SOCK_VECTOR, false, selected ? "Vector" : main_name, main_id);
+        if (output_channel_is_connected(node, "Color")) {
+          const std::string main_name = unique_name(node.name);
+          append(&node, SOCK_VECTOR, false, selected ? "Vector" : main_name, main_id);
+        }
         break;
       case TextureChannel::Color:
       default: {
-        append(&node, SOCK_RGBA, false, selected ? "Color" : main_name, main_id);
-        char alpha_id[64];
-        std::snprintf(alpha_id, sizeof(alpha_id), "tex_output_%d_alpha", node.identifier);
-        append(&node, SOCK_FLOAT, true, selected ? "Alpha" : unique_name(main_name + "_Alpha"), alpha_id);
+        const bool main_connected = output_channel_is_connected(node, "Color");
+        const bool alpha_connected = output_channel_is_connected(node, "Alpha");
+        if (!main_connected && !alpha_connected) {
+          break;
+        }
+        const std::string main_name = unique_name(node.name);
+        if (main_connected) {
+          append(&node, SOCK_RGBA, false, selected ? "Color" : main_name, main_id);
+        }
+        if (alpha_connected) {
+          char alpha_id[64];
+          std::snprintf(alpha_id, sizeof(alpha_id), "tex_output_%d_alpha", node.identifier);
+          append(&node,
+                 SOCK_FLOAT,
+                 true,
+                 selected ? "Alpha" : unique_name(main_name + "_Alpha"),
+                 alpha_id);
+        }
         break;
       }
     }
-  }
-  if (sockets.is_empty()) {
-    append_legacy();
   }
   return sockets;
 }

@@ -6,6 +6,7 @@
 
 #include "node_geometry_util.hh"
 #include "shader/node_shader_util.hh"
+#include "texture/node_texture_util.hh"
 
 #include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
@@ -454,6 +455,48 @@ static Span<EnumPropertyItem> data_type_items_callback(bContext * /*C*/,
       r_items);
 }
 
+static void index_switch_tex_value(float *out,
+                                   TexParams *params,
+                                   bNode *node,
+                                   bNodeStack **in,
+                                   short thread)
+{
+  const eNodeSocketDatatype out_type = node->outputs.first() ?
+                                           eNodeSocketDatatype(node->outputs.first()->type) :
+                                           SOCK_FLOAT;
+  const NodeIndexSwitch &storage = node_storage(*node);
+  if (!ELEM(out_type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA) ||
+      storage.items_num <= 0)
+  {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    return;
+  }
+  float raw_index[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  tex_input_channel(raw_index, in[0], SOCK_INT, params, thread);
+  const int index = int(raw_index[0]);
+  if (index < 0 || index >= storage.items_num) {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    return;
+  }
+  /* Input 0 is the index, the item inputs follow in item order, the extend socket is last. */
+  tex_input_channel(out, in[1 + index], out_type, params, thread);
+}
+
+static void index_switch_tex_exec(void *data,
+                                  int /*thread*/,
+                                  bNode *node,
+                                  bNodeExecData *execdata,
+                                  bNodeStack **in,
+                                  bNodeStack **out)
+{
+  tex_output(node,
+             execdata,
+             in,
+             out[0],
+             index_switch_tex_value,
+             static_cast<TexCallData *>(data));
+}
+
 static void node_rna(StructRNA *srna)
 {
   RNA_def_node_enum(srna,
@@ -531,6 +574,8 @@ static void register_node()
   ntype.blend_data_read_storage_content = node_blend_read;
   ntype.internally_linked_input = node_internally_linked_input;
   ntype.get_compositor_operation = get_compositor_operation;
+  ntype.poll = common_or_texture_poll_default;
+  ntype.exec_fn = index_switch_tex_exec;
   bke::node_register_type(ntype);
 
   node_rna(ntype.rna_ext.srna);

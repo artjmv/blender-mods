@@ -4,6 +4,7 @@
 
 #include "node_geometry_util.hh"
 #include "shader/node_shader_util.hh"
+#include "texture/node_texture_util.hh"
 
 #include "BKE_node_tree_reference_lifetimes.hh"
 
@@ -284,6 +285,41 @@ static const bNodeSocket *node_internally_linked_input(const bNodeTree & /*tree*
   return &node.input_socket(1);
 }
 
+static void switch_tex_value(float *out,
+                             TexParams *params,
+                             bNode *node,
+                             bNodeStack **in,
+                             short thread)
+{
+  const eNodeSocketDatatype out_type = node->outputs.first() ?
+                                           eNodeSocketDatatype(node->outputs.first()->type) :
+                                           SOCK_FLOAT;
+  if (!ELEM(out_type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA)) {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    return;
+  }
+  float condition[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  tex_input_channel(condition, in[0], SOCK_BOOLEAN, params, thread);
+  /* Inputs: Switch, False, True. */
+  tex_input_channel(out, in[condition[0] != 0.0f ? 2 : 1], out_type, params, thread);
+}
+
+static void switch_tex_exec(void *data,
+                            int thread,
+                            bNode *node,
+                            bNodeExecData *execdata,
+                            bNodeStack **in,
+                            bNodeStack **out)
+{
+  tex_output(node,
+             execdata,
+             in,
+             out[0],
+             switch_tex_value,
+             static_cast<TexCallData *>(data));
+  (void)thread;
+}
+
 static void node_rna(StructRNA *srna)
 {
   RNA_def_node_enum(srna,
@@ -328,6 +364,8 @@ static void register_node()
   ntype.ignore_inferred_input_socket_visibility = true;
   ntype.internally_linked_input = node_internally_linked_input;
   ntype.get_compositor_operation = get_compositor_operation;
+  ntype.poll = common_or_texture_poll_default;
+  ntype.exec_fn = switch_tex_exec;
 
   bke::node_register_type(ntype);
 

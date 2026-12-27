@@ -52,6 +52,25 @@ constexpr int TEX_NODE_OUTPUT_RESOLUTION_MAX = 4096;
  */
 void ntreeTexOutputResolution(const bNode *output, int &width, int &height);
 /**
+ * Decode a stored resolution setting: 128..4096 presets, 0 is the 512 preset and -1 is Custom
+ * (\a custom_width x \a custom_height clamped to the safe limit). Invalid values resolve to 512x512.
+ */
+void ntreeTexResolveResolution(const int resolution,
+                               const int custom_width,
+                               const int custom_height,
+                               int &width,
+                               int &height);
+/**
+ * Resolution of a Viewer node. A Viewer that pins its own resolution uses it; otherwise it
+ * inherits the resolution of \a reference_output (512x512 when null).
+ */
+void ntreeTexViewerResolution(const bNode *viewer,
+                              const bNode *reference_output,
+                              int &width,
+                              int &height);
+/** True when the Viewer node pins its own resolution instead of inheriting the reference Output. */
+bool ntreeTexViewerResolutionPinned(const bNode *viewer);
+/**
  * Default classic Output node: output index 1, otherwise the first Output node.
  */
 const bNode *ntreeTexDefaultOutput(const bNodeTree *ntree);
@@ -343,10 +362,11 @@ void tex_viewer_color_management_get(TexViewerTransform transform,
  * One socket published by a texture resource to consumer nodes (Shader Editor and Geometry
  * Nodes `ShaderNodeTexProcedural`).
  *
- * A concrete selected Output publishes only its channel (Color + Alpha, Value, or Vector).
- * With no selection (the selector's Default value), every classic Output of the texture node
- * tree is published simultaneously in tree order. Legacy non-node textures publish the
- * historical Color, Value and Alpha sockets.
+ * A concrete selected Output publishes only its connected channel (Color, Alpha, Value or Vector).
+ * With no selection (the selector's Default value), every connected channel of every classic
+ * Output of the texture node tree is published in tree order. A channel is published only while
+ * its corresponding input on the Output node has a link; unconnected channels are not exposed.
+ * Legacy non-node textures publish the historical Color, Value and Alpha sockets.
  */
 struct TexPublishedSocket {
   /** Classic Output node that produces this socket. Null for legacy non-node textures. */
@@ -364,9 +384,10 @@ struct TexPublishedSocket {
 /**
  * Enumerate the sockets a texture publishes to its consumers, in declaration order.
  * A concrete selected Output keeps the generic channel names (Color/Alpha, Value, Vector).
- * Default (no concrete selection) lists every classic Output simultaneously, named after its
- * Output node (Alpha as `<name>_Alpha`). Returns the legacy Color/Value/Alpha set for
- * non-node textures or node trees without classic Output nodes.
+ * Default (no concrete selection) lists every connected channel of every classic Output,
+ * named after its Output node (Alpha as `<name>_Alpha`). Unconnected channels are omitted, so a
+ * node tree with no connected Output inputs publishes no sockets. Returns the legacy
+ * Color/Value/Alpha set for non-node textures.
  * Pass a classic Output node identifier, or zero for Default. Missing IDs resolve to Default.
  * This function never consults the texture selection.
  */

@@ -9,6 +9,7 @@
  */
 
 #include "node_texture_gpu_integration.hh"
+#include "node_texture_profiler.hh"
 
 #include <algorithm>
 #include <cstdint>
@@ -46,6 +47,15 @@
 
 namespace blender::tex_gpu_integration {
 
+std::string node_key(const bNodeTree &ntree, const bNode &node)
+{
+  const std::string scope = tree_scope_key(ntree);
+  if (node.identifier > 0) {
+    return scope + ":" + std::to_string(node.identifier);
+  }
+  return scope + ":node:" + node.name;
+}
+
 namespace {
 
 constexpr int MAX_RESOLVE_DEPTH = 512;
@@ -77,125 +87,383 @@ int socket_index_in(const ListBaseT<bNodeSocket> &sockets, const bNodeSocket *ta
   return -1;
 }
 
-struct ResolvedSource {
-  const bNode *node = nullptr;
-  const bNodeSocket *socket = nullptr;
+struct FlatCtx {
+  const bNodeTree *tree = nullptr;
+  TexProfilerGroup profiler_group;
+  /** Group/nested instance id (0 for nodes in the root tree). */
+  int instance = 0;
+  /** Group instance node in the parent tree; null at the root and inside nested textures. */
+  const bNode *group_node = nullptr;
+  const FlatCtx *parent = nullptr;
+  bool nested = false;
+  /** Nesting depth of group instances. */
+  int depth = 0;
 };
 
-/** Follow links through reroutes and muted pass-through nodes to the real producer output. */
-ResolvedSource resolve_producer(const bNodeSocket &sock, const int depth = 0)
+int output_index_of(const bNode &node, const bNodeSocket *sock)
 {
-  if (depth > MAX_RESOLVE_DEPTH) {
-    return {};
-  }
-  const bNodeLink *link = sock.link;
-  if (link == nullptr || (link->flag & NODE_LINK_MUTED) || link->fromnode == nullptr ||
-      link->fromsock == nullptr)
+  return socket_index_in(node.outputs, sock);
+}
+
+/** Flatten the evaluation graph once: groups expand into real nodes, per-instance keys keep
+ * shared group trees distinct, reroutes/muted nodes resolve to their real producer and
+ * TextureNodeParameter nodes stay as Parameter bindings. */
+class FlatGraphBuilder {
+ public:
+  FlatGraphBuilder(const bNodeTree &root_tree, FlatGraph &graph, const Tex *root_tex)
+      : root_tree_(root_tree), graph_(graph), root_tex_(root_tex)
   {
-    return {};
   }
-  const bNode *node = link->fromnode;
-  const bNodeSocket *fromsock = link->fromsock;
-  if (node->is_reroute()) {
-    const bNodeSocket *in = static_cast<const bNodeSocket *>(node->inputs.first());
-    if (in == nullptr) {
+
+  /** Resolve `sock` (input of a node in `ctx`) into its source binding. */
+  FlatBinding resolve_in(const FlatCtx &ctx, const bNodeSocket &sock, const int depth)
+  {
+    if (depth > MAX_RESOLVE_DEPTH) {
+      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
       return {};
     }
-    return resolve_producer(*in, depth + 1);
-  }
-  if (node->is_muted()) {
-    const bNodeSocket *internal = fromsock->runtime ? fromsock->runtime->internal_link_input :
-                                                       nullptr;
-    if (internal != nullptr) {
-      return resolve_producer(*internal, depth + 1);
+    const bNodeLink *link = sock.link;
+    if (link != nullptr && !(link->flag & NODE_LINK_MUTED) && link->fromnode != nullptr &&
+        link->fromsock != nullptr)
+    {
+      if (!(link->flag & NODE_LINK_VALID)) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Invalid node link");
+        return {};
+      }
+      return resolve_out(ctx, *link->fromnode, *link->fromsock, depth + 1);
     }
-    return {};
+    return make_constant(&sock);
   }
-  return {node, fromsock};
-}
 
-std::string node_key(const bNodeTree &ntree, const bNode &node)
-{
-  const std::string scope = tree_scope_key(ntree);
-  if (node.identifier > 0) {
-    return scope + ":" + std::to_string(node.identifier);
+  /** Resolve output `outsock` of `node` (living in `ctx`) into its source binding. */
+  FlatBinding resolve_out(const FlatCtx &ctx,
+                          const bNode &node,
+                          const bNodeSocket &outsock,
+                          const int depth)
+  {
+    if (depth > MAX_RESOLVE_DEPTH) {
+      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
+      return {};
+    }
+    if (node.is_reroute()) {
+      const bNodeSocket *in = static_cast<const bNodeSocket *>(node.inputs.first());
+      if (in == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Reroute node has no input socket");
+        return {};
+      }
+      return resolve_in(ctx, *in, depth + 1);
+    }
+    if (node.is_muted()) {
+      const bNodeSocket *internal = outsock.runtime ? outsock.runtime->internal_link_input :
+                                                      nullptr;
+      if (internal != nullptr) {
+        return resolve_in(ctx, *internal, depth + 1);
+      }
+      return make_constant(&outsock);
+    }
+    if (node.idname != nullptr && STREQ(node.idname, "TextureNodeParameter")) {
+      FlatBinding binding;
+      binding.kind = FlatBinding::Kind::Parameter;
+      binding.parameter = &node;
+      binding.socket = output_index_of(node, &outsock);
+      return binding;
+    }
+    if (node.is_group_input()) {
+      if (ctx.group_node != nullptr && ctx.parent != nullptr) {
+        const int out_index = output_index_of(node, &outsock);
+        const bNodeSocket *sock = input_socket_at(*ctx.group_node, out_index);
+        if (sock != nullptr) {
+          return resolve_in(*ctx.parent, *sock, depth + 1);
+        }
+      }
+      return make_constant(&outsock);
+    }
+    if (node.is_group()) {
+      const bNodeTree *ngroup = id_cast<const bNodeTree *>(node.id);
+      if (ngroup == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group node has no node tree");
+        return {};
+      }
+      for (const FlatCtx *active = &ctx; active != nullptr; active = active->parent) {
+        if (active->tree == ngroup) {
+          fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency (group)");
+          return {};
+        }
+      }
+      if (ctx.depth + 1 > 64) {
+        fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
+        return {};
+      }
+      TexProfilerSession *profiler = tex_profiler_get_thread_session();
+      const double prepare_start = profiler ? tex_profiler_now_ms() : 0.0;
+      BKE_ntree_update_after_single_tree_change(*G.main, const_cast<bNodeTree &>(*ngroup));
+      const_cast<bNodeTree *>(ngroup)->ensure_topology_cache();
+      const bNode *gout = ngroup->group_output_node();
+      if (gout == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group has no output node");
+        return {};
+      }
+      const int out_index = output_index_of(node, &outsock);
+      const bNodeSocket *gout_sock = input_socket_at(*gout, out_index);
+      if (gout_sock == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group output socket not found");
+        return {};
+      }
+      FlatCtx child;
+      child.tree = ngroup;
+      child.instance = next_instance_++;
+      child.group_node = &node;
+      child.parent = &ctx;
+      child.nested = ctx.nested;
+      child.depth = ctx.depth + 1;
+      if (profiler != nullptr) {
+        const double prepare_ms = tex_profiler_now_ms() - prepare_start;
+        std::string instance_path = ":" + std::to_string(node.identifier);
+        const FlatCtx *owner = &ctx;
+        while (owner->group_node != nullptr) {
+          instance_path = ":" + std::to_string(owner->group_node->identifier) + instance_path;
+          owner = owner->parent;
+        }
+        const std::string key = "group:" + tree_scope_key(*owner->tree) + instance_path;
+        child.profiler_group = {key, node.name};
+        tex_profiler_node_set_info(profiler, key.c_str(), node.name, "TextureNodeGroup");
+        tex_profiler_node_end(profiler, key.c_str(), prepare_ms, prepare_ms, true, false);
+      }
+      return resolve_in(child, *gout_sock, depth + 1);
+    }
+    if (node.is_group_output()) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group output cannot be used as a producer");
+      return {};
+    }
+    const int flat = collect_node(ctx, node, depth + 1);
+    if (!graph_.ok || flat < 0) {
+      return {};
+    }
+    const int out_index = output_index_of(node, &outsock);
+    if (out_index < 0) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Output socket not found in node");
+      return {};
+    }
+    FlatBinding binding;
+    binding.kind = FlatBinding::Kind::Node;
+    binding.node = flat;
+    binding.socket = out_index;
+    return binding;
   }
-  return scope + ":node:" + node.name;
-}
 
-struct CollectedGraph {
-  std::vector<const bNode *> nodes;
-  std::map<const bNode *, int> index;
-  /** Producer output -> output request (node index, output socket index). */
-  struct TargetRef {
-    int node = -1;
-    int socket = -1;
-  };
-  std::vector<TargetRef> targets;
-  std::string error;
-  bool ok = true;
+  int collect_node(const FlatCtx &ctx, const bNode &node, const int depth)
+  {
+    if (depth > MAX_RESOLVE_DEPTH) {
+      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
+      return -1;
+    }
+    const std::pair<int, const bNode *> state_key{ctx.instance, &node};
+    const auto state_it = state_.find(state_key);
+    if (state_it != state_.end()) {
+      if (state_it->second == 1) {
+        fail(TEX_EVAL_FALLBACK_CYCLES, "Dependency cycle detected in node tree");
+        return -1;
+      }
+      return index_.find(state_key)->second;
+    }
+    if (graph_.nodes.size() >= 2048) {
+      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too large");
+      return -1;
+    }
+    const bool is_parameter = node.idname != nullptr && STREQ(node.idname, "TextureNodeParameter");
+    if (node.is_group() || node.is_group_input() || node.is_group_output() || node.is_reroute() ||
+        node.is_muted() || is_parameter)
+    {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Node is not supported by this backend");
+      return -1;
+    }
+    state_[state_key] = 1;
+    const int flat = static_cast<int>(graph_.nodes.size());
+    FlatNode fn;
+    fn.node = &node;
+    for (const FlatCtx *owner = &ctx; owner; owner = owner->parent) {
+      if (!owner->profiler_group.key.empty()) {
+        fn.profiler_groups.push_back(owner->profiler_group);
+      }
+    }
+    fn.instance = ctx.instance;
+    fn.nested = ctx.nested;
+    graph_.nodes.push_back(fn);
+    std::string key = node_key(root_tree_, node);
+    if (ctx.instance != 0) {
+      key += "|i" + std::to_string(ctx.instance);
+    }
+    graph_.keys.push_back(std::move(key));
+    graph_.inputs.emplace_back();
+    graph_.nested.emplace_back();
+    index_[state_key] = flat;
+
+    if (node.type_legacy == TEX_NODE_TEXTURE) {
+      const Tex *nested = id_cast<const Tex *>(node.id);
+      if (nested == nullptr || node.custom2 != 0) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Missing texture");
+        return flat;
+      }
+      if (!nested->use_nodes || nested->nodetree == nullptr) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Nested texture has no node tree");
+        return flat;
+      }
+      if (root_tex_ == nested) {
+        fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency");
+        return flat;
+      }
+      for (const Tex *active : nested_chain_) {
+        if (active == nested) {
+          fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency");
+          return flat;
+        }
+      }
+      bNodeTree *nnt = nested->nodetree;
+      BKE_ntree_update_after_single_tree_change(*G.main, *nnt);
+      nnt->ensure_topology_cache();
+      const bNode *out_node = BKE_texture_selected_output_node(nested);
+      if (out_node == nullptr || out_node->inputs.first() == nullptr) {
+        fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Nested texture has no output");
+        return flat;
+      }
+      FlatCtx nested_ctx;
+      nested_ctx.tree = nnt;
+      nested_ctx.instance = next_instance_++;
+      nested_ctx.nested = true;
+      nested_chain_.push_back(nested);
+      FlatNested resolved;
+      resolved.channel = int(TextureChannel(out_node->custom2));
+      resolved.input = resolve_in(
+          nested_ctx, *static_cast<const bNodeSocket *>(out_node->inputs.first()), 0);
+      nested_chain_.pop_back();
+      if (!graph_.ok) {
+        return flat;
+      }
+      resolved.valid = true;
+      graph_.nested[flat] = resolved;
+    }
+
+    for (const bNodeSocket &sock : node.inputs) {
+      if (sock.flag & SOCK_UNAVAIL) {
+        graph_.inputs[flat].push_back(make_constant(&sock));
+        continue;
+      }
+      FlatBinding binding = resolve_in(ctx, sock, depth + 1);
+      if (!graph_.ok) {
+        return flat;
+      }
+      graph_.inputs[flat].push_back(binding);
+    }
+    state_[state_key] = 2;
+    if (!ctx.nested) {
+      graph_.plan_nodes.push_back(flat);
+    }
+    return flat;
+  }
+
+  void fail(const int reason, const std::string &message)
+  {
+    if (graph_.ok) {
+      graph_.ok = false;
+      graph_.reason = reason;
+      graph_.error = message;
+    }
+  }
+
+ private:
+  FlatBinding make_constant(const bNodeSocket *sock)
+  {
+    FlatBinding binding;
+    binding.kind = FlatBinding::Kind::Constant;
+    binding.const_socket = sock;
+    return binding;
+  }
+
+  const bNodeTree &root_tree_;
+  FlatGraph &graph_;
+  const Tex *root_tex_ = nullptr;
+  int next_instance_ = 1;
+  std::vector<const Tex *> nested_chain_;
+  std::map<std::pair<int, const bNode *>, int> state_;
+  std::map<std::pair<int, const bNode *>, int> index_;
 };
 
-void collect_node(const bNode &node,
-                  const int depth,
-                  std::vector<const bNode *> &ordered,
-                  std::map<const bNode *, int> &index)
-{
-  if (depth > MAX_RESOLVE_DEPTH) {
-    return;
-  }
-  if (index.find(&node) != index.end()) {
-    return;
-  }
-  index[&node] = -1;
-  for (const bNodeSocket &sock : node.inputs) {
-    const ResolvedSource src = resolve_producer(sock, depth + 1);
-    if (src.node != nullptr) {
-      collect_node(*src.node, depth + 1, ordered, index);
-    }
-  }
-  /* Post-order: producers precede consumers (not required by the planner, but deterministic). */
-  index[&node] = static_cast<int>(ordered.size());
-  ordered.push_back(&node);
-}
+}  // namespace
 
-CollectedGraph collect_graph(const Span<TexEvalTarget> targets)
+bool build_flat_graph(const bNodeTree &ntree,
+                      const Span<TexEvalTarget> targets,
+                      const bool allow_constant_targets,
+                      const Tex *root_tex,
+                      FlatGraph *r_graph)
 {
-  CollectedGraph graph;
+  FlatGraph graph;
+  if (r_graph == nullptr) {
+    return false;
+  }
   if (targets.is_empty()) {
     graph.ok = false;
+    graph.reason = TEX_EVAL_FALLBACK_EMPTY;
     graph.error = "no evaluation targets";
-    return graph;
+    *r_graph = std::move(graph);
+    return false;
   }
+  BKE_ntree_update_after_single_tree_change(*G.main, const_cast<bNodeTree &>(ntree));
+  const_cast<bNodeTree &>(ntree).ensure_topology_cache();
+
+  FlatGraphBuilder builder(ntree, graph, root_tex);
+  FlatCtx root;
+  root.tree = &ntree;
   for (const TexEvalTarget &spec : targets) {
     if (spec.node == nullptr) {
-      graph.ok = false;
-      graph.error = "target node is null";
-      return graph;
+      builder.fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "target node is null");
+      break;
     }
     const bNodeSocket *sock = input_socket_at(*spec.node, spec.color_input_index);
     if (sock == nullptr) {
-      graph.ok = false;
-      graph.error = "target has no input socket at the requested index";
-      return graph;
+      builder.fail(TEX_EVAL_FALLBACK_INVALID_TARGET,
+                   "target has no input socket at the requested index");
+      break;
     }
-    const ResolvedSource src = resolve_producer(*sock);
-    if (src.node == nullptr || src.socket == nullptr) {
-      graph.ok = false;
-      graph.error = "target input is not connected to a node";
-      return graph;
+    FlatBinding color = builder.resolve_in(root, *sock, 0);
+    if (!graph.ok) {
+      break;
     }
-    collect_node(*src.node, 0, graph.nodes, graph.index);
-    const int out_index = socket_index_in(src.node->outputs, src.socket);
-    if (out_index < 0) {
-      graph.ok = false;
-      graph.error = "resolved target output socket not found";
-      return graph;
+    if (!allow_constant_targets && color.kind == FlatBinding::Kind::Constant) {
+      builder.fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE,
+                   "target input is not connected to a node");
+      break;
     }
-    graph.targets.push_back({graph.index[src.node], out_index});
+    graph.targets.push_back(color);
+    const bool has_alpha = spec.alpha_input_index >= 0;
+    graph.target_has_alpha.push_back(has_alpha);
+    if (has_alpha) {
+      const bNodeSocket *alpha_sock = input_socket_at(*spec.node, spec.alpha_input_index);
+      if (alpha_sock == nullptr) {
+        builder.fail(TEX_EVAL_FALLBACK_INVALID_TARGET,
+                     "target has no alpha input socket at the requested index");
+        break;
+      }
+      FlatBinding alpha = builder.resolve_in(root, *alpha_sock, 0);
+      if (!graph.ok) {
+        break;
+      }
+      graph.target_alpha.push_back(alpha);
+    }
+    else {
+      graph.target_alpha.push_back(FlatBinding{});
+    }
   }
-  return graph;
+  if (!graph.ok) {
+    /* Keep partial targets consistent. */
+    graph.targets.clear();
+    graph.target_alpha.clear();
+    graph.target_has_alpha.clear();
+  }
+  *r_graph = std::move(graph);
+  return r_graph->ok;
 }
+
+namespace {
 
 static void add_socket_default_param(const bNodeSocket &sock,
                                      const std::string &prefix,
@@ -236,6 +504,11 @@ static void add_socket_default_param(const bNodeSocket &sock,
     case SOCK_STRING: {
       const auto *v = static_cast<const bNodeSocketValueString *>(value);
       params.push_back(tex_gpu_graph::Param::text(prefix + "string", v->value));
+      break;
+    }
+    case SOCK_MENU: {
+      const auto *v = static_cast<const bNodeSocketValueMenu *>(value);
+      params.push_back(tex_gpu_graph::Param::integer(prefix + "menu", v->value));
       break;
     }
     default:
@@ -358,33 +631,6 @@ struct StorageHasher {
   }
 };
 
-static void hash_group_tree_content(const bNodeTree &tree,
-                                    StorageHasher &h,
-                                    std::vector<const bNodeTree *> &stack);
-
-static void hash_param_list(StorageHasher &h, const std::vector<tex_gpu_graph::Param> &params)
-{
-  const size_t count = params.size();
-  h.value(count);
-  for (const tex_gpu_graph::Param &p : params) {
-    const size_t name_size = p.name.size();
-    h.value(name_size);
-    h.bytes(p.name.data(), name_size);
-    h.value(int(p.kind));
-    h.value(p.b);
-    h.value(p.i);
-    h.value(p.f);
-    const size_t text_size = p.s.size();
-    h.value(text_size);
-    h.bytes(p.s.data(), text_size);
-    const size_t vec_size = p.vec.size();
-    h.value(vec_size);
-    for (const float v : p.vec) {
-      h.value(v);
-    }
-  }
-}
-
 void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param> &params)
 {
   using tex_gpu_graph::Param;
@@ -474,7 +720,16 @@ void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param
         break;
       }
       default: {
-        if (node.type_legacy >= TEX_NODE_PROC && node.type_legacy < TEX_NODE_PROC_MAX) {
+        if (node.idname != nullptr && STREQ(node.idname, "NodeImplicitConversion") &&
+            node.storage != nullptr)
+        {
+          const NodeImplicitConversion &ic = *static_cast<const NodeImplicitConversion *>(
+              node.storage);
+          StorageHasher h;
+          h.bytes(ic.type_idname, sizeof(ic.type_idname));
+          params.push_back(Param::text("storage.implicit", h.str()));
+        }
+        else if (node.type_legacy >= TEX_NODE_PROC && node.type_legacy < TEX_NODE_PROC_MAX) {
           const Tex &tex = *static_cast<const Tex *>(node.storage);
           StorageHasher h;
           h.value(tex.type);
@@ -594,6 +849,24 @@ void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param
               /* Sin storage: la operacion seleccionada vive en node.custom1. */
               h.value(int(node.custom1));
               break;
+            case TEX_NODE_MODERN_SWITCH: {
+              const NodeSwitch *sw = static_cast<const NodeSwitch *>(node.storage);
+              h.value(sw != nullptr ? int(sw->input_type) : int(SOCK_FLOAT));
+              break;
+            }
+            case TEX_NODE_MODERN_MIX: {
+              const NodeShaderMix *mix = static_cast<const NodeShaderMix *>(node.storage);
+              if (mix == nullptr) {
+                h.value(-1);
+                break;
+              }
+              h.value(int(mix->data_type));
+              h.value(int(mix->factor_mode));
+              h.value(int(mix->blend_type));
+              h.value(int(mix->clamp_factor));
+              h.value(int(mix->clamp_result));
+              break;
+            }
             default:
               break;
           }
@@ -604,65 +877,6 @@ void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param
       }
     }
   }
-  if (node.is_group() && node.id != nullptr) {
-    params.push_back(Param::text("group.tree", std::string(node.id->name)));
-    const bNodeTree *group_tree = id_cast<const bNodeTree *>(node.id);
-    if (group_tree != nullptr) {
-      StorageHasher h;
-      std::vector<const bNodeTree *> stack;
-      for (const bNodeSocket &sock : node.outputs) {
-        h.value(int(sock.type));
-      }
-      hash_group_tree_content(*group_tree, h, stack);
-      params.push_back(Param::text("group.content", h.str()));
-    }
-  }
-}
-
-static void hash_group_tree_content(const bNodeTree &tree,
-                                    StorageHasher &h,
-                                    std::vector<const bNodeTree *> &stack)
-{
-  for (const bNodeTree *active : stack) {
-    if (active == &tree) {
-      return;
-    }
-  }
-  stack.push_back(&tree);
-  int node_count = 0;
-  for (const bNode &child : tree.nodes) {
-    (void)child;
-    node_count++;
-  }
-  h.value(node_count);
-  for (const bNode &child : tree.nodes) {
-    h.value(child.identifier);
-    h.value(child.type_legacy);
-    h.value(child.custom1);
-    h.value(child.custom2);
-    h.value(child.custom3);
-    h.value(child.custom4);
-    for (const bNodeSocket &sock : child.inputs) {
-      h.value(int(sock.type));
-      h.value(int(sock.flag));
-    }
-    for (const bNodeSocket &sock : child.outputs) {
-      h.value(int(sock.type));
-    }
-    std::vector<tex_gpu_graph::Param> tmp;
-    add_socket_params(child, tmp);
-    if (!child.is_group()) {
-      add_node_storage_params(child, tmp);
-    }
-    hash_param_list(h, tmp);
-    if (child.is_group()) {
-      const bNodeTree *sub = id_cast<const bNodeTree *>(child.id);
-      if (sub != nullptr) {
-        hash_group_tree_content(*sub, h, stack);
-      }
-    }
-  }
-  stack.pop_back();
 }
 
 }  // namespace
@@ -739,12 +953,8 @@ bool build_plan_request(const bNodeTree &ntree,
     }
     return false;
   }
-  /* Match the existing evaluator: refresh topology before walking links. */
-  BKE_ntree_update_after_single_tree_change(*G.main, const_cast<bNodeTree &>(ntree));
-  const_cast<bNodeTree &>(ntree).ensure_topology_cache();
-
-  const CollectedGraph graph = collect_graph(targets);
-  if (!graph.ok) {
+  FlatGraph graph;
+  if (!build_flat_graph(ntree, targets, false, nullptr, &graph)) {
     if (r_error) {
       *r_error = graph.error;
     }
@@ -753,72 +963,70 @@ bool build_plan_request(const bNodeTree &ntree,
 
   PlanRequest request;
   request.tileable = tileable;
-  request.nodes.reserve(graph.nodes.size());
+  request.nodes.reserve(graph.plan_nodes.size());
   if (r_node_keys != nullptr) {
     r_node_keys->clear();
-    r_node_keys->reserve(graph.nodes.size());
+    r_node_keys->reserve(graph.plan_nodes.size());
   }
-  for (const bNode *node : graph.nodes) {
+  std::vector<int> plan_index(graph.nodes.size(), -1);
+  for (const int flat : graph.plan_nodes) {
+    const FlatNode &fn = graph.nodes[flat];
     tex_gpu_graph::NodeDesc desc;
-    desc.key = node_key(ntree, *node);
-    desc.type_id = node->type_legacy;
-    if (node->idname != nullptr && STREQ(node->idname, "TextureNodeParameter")) {
-      /* TextureNodeParameter is a dynamic node without a TEX_NODE_* id. Its output is a
-       * constant (compute/preview) or shader parameter (materials), never a pixel pass. */
-      desc.class_override.cls = tex_gpu_graph::OpClass::Pointwise;
-    }
-    if (node->is_group()) {
-      /* Group nodes expand inline into their tree during compilation. They are planned as
-       * pointwise consumers of their inputs; invalid or non-pointwise groups are rejected by
-       * the compiler with an explicit fallback diagnostic. */
+    desc.key = graph.keys[flat];
+    desc.type_id = fn.node->type_legacy;
+    if (fn.node->idname != nullptr && STREQ(fn.node->idname, "NodeImplicitConversion")) {
       desc.class_override.cls = tex_gpu_graph::OpClass::Pointwise;
     }
     if (r_node_keys != nullptr) {
       r_node_keys->push_back(desc.key);
     }
+    plan_index[flat] = static_cast<int>(request.nodes.size());
     request.nodes.push_back(std::move(desc));
   }
 
-  for (size_t node_index = 0; node_index < graph.nodes.size(); node_index++) {
-    const bNode &node = *graph.nodes[node_index];
-    int in_socket = 0;
-    for (const bNodeSocket &sock : node.inputs) {
-      const ResolvedSource src = resolve_producer(sock);
-      /* TextureNodeParameter is resolved inline by the GPU builder (constant in compute mode,
-       * shader parameter in material mode); it never produces a pixel pass, so no plan edge
-       * must request its output. */
-      if (src.node != nullptr && (src.node->idname == nullptr ||
-                                  !STREQ(src.node->idname, "TextureNodeParameter")))
-      {
-        auto it = graph.index.find(src.node);
-        if (it != graph.index.end() && it->second >= 0) {
-          const int out_socket = socket_index_in(src.node->outputs, src.socket);
-          if (out_socket >= 0) {
-            tex_gpu_graph::Link link;
-            link.from_node = it->second;
-            link.from_socket = out_socket;
-            link.to_node = static_cast<int>(node_index);
-            link.to_socket = in_socket;
-            request.links.push_back(link);
-          }
-        }
+  for (const int flat : graph.plan_nodes) {
+    const int to_index = plan_index[flat];
+    const std::vector<FlatBinding> &inputs = graph.inputs[flat];
+    for (size_t in_socket = 0; in_socket < inputs.size(); in_socket++) {
+      const FlatBinding &binding = inputs[in_socket];
+      if (binding.kind != FlatBinding::Kind::Node) {
+        continue;
       }
-      in_socket++;
+      const int from_index = plan_index[binding.node];
+      if (from_index < 0) {
+        continue;
+      }
+      tex_gpu_graph::Link link;
+      link.from_node = from_index;
+      link.from_socket = binding.socket;
+      link.to_node = to_index;
+      link.to_socket = static_cast<int>(in_socket);
+      request.links.push_back(link);
     }
   }
 
   const ImageContract contract = target_contract_from_options(options);
-  for (const CollectedGraph::TargetRef &ref : graph.targets) {
+  for (const FlatBinding &binding : graph.targets) {
     tex_gpu_graph::OutputRequest output;
-    output.node = ref.node;
-    output.socket = ref.socket;
+    if (binding.kind != FlatBinding::Kind::Node || plan_index[binding.node] < 0) {
+      if (r_error) {
+        *r_error = "resolved target output socket not found";
+      }
+      return false;
+    }
+    output.node = plan_index[binding.node];
+    output.socket = binding.socket;
     output.contract = contract;
     request.outputs.push_back(std::move(output));
   }
 
   *r_request = std::move(request);
   if (r_nodes) {
-    *r_nodes = graph.nodes;
+    r_nodes->clear();
+    r_nodes->reserve(graph.plan_nodes.size());
+    for (const int flat : graph.plan_nodes) {
+      r_nodes->push_back(graph.nodes[flat].node);
+    }
   }
   return true;
 }
@@ -889,11 +1097,8 @@ bool build_cache_request(const bNodeTree &ntree,
     }
     return false;
   }
-  BKE_ntree_update_after_single_tree_change(*G.main, const_cast<bNodeTree &>(ntree));
-  const_cast<bNodeTree &>(ntree).ensure_topology_cache();
-
-  const CollectedGraph graph = collect_graph(targets);
-  if (!graph.ok) {
+  FlatGraph graph;
+  if (!build_flat_graph(ntree, targets, false, nullptr, &graph)) {
     if (r_error) {
       *r_error = graph.error;
     }
@@ -902,9 +1107,12 @@ bool build_cache_request(const bNodeTree &ntree,
 
   CacheRequest request;
   std::map<const Image *, std::string> image_ids;
-  for (const bNode *node : graph.nodes) {
+  std::vector<int> plan_index(graph.nodes.size(), -1);
+  for (const int flat : graph.plan_nodes) {
+    const FlatNode &fn = graph.nodes[flat];
+    const bNode *node = fn.node;
     tex_gpu_graph::CacheNode cn;
-    cn.key = node_key(ntree, *node);
+    cn.key = graph.keys[flat];
     cn.type_id = node->type_legacy;
     cn.type_tag = node->idname ? node->idname : "";
     cn.params.push_back(tex_gpu_graph::Param::integer("custom1", node->custom1));
@@ -933,33 +1141,28 @@ bool build_cache_request(const bNodeTree &ntree,
         cn.images.push_back(id);
       }
     }
+    plan_index[flat] = static_cast<int>(request.nodes.size());
     request.nodes.push_back(std::move(cn));
   }
 
-  for (size_t node_index = 0; node_index < graph.nodes.size(); node_index++) {
-    const bNode &node = *graph.nodes[node_index];
-    int in_socket = 0;
-    for (const bNodeSocket &sock : node.inputs) {
-      const ResolvedSource src = resolve_producer(sock);
-      /* TextureNodeParameter is resolved inline by the GPU builder (constant in compute mode,
-       * shader parameter in material mode) and never produces a pixel pass, but its output
-       * value still feeds the cache revision through this edge so editing it invalidates
-       * downstream cached results. */
-      if (src.node != nullptr) {
-        auto it = graph.index.find(src.node);
-        if (it != graph.index.end() && it->second >= 0) {
-          const int out_socket = socket_index_in(src.node->outputs, src.socket);
-          if (out_socket >= 0) {
-            tex_gpu_graph::Link link;
-            link.from_node = it->second;
-            link.from_socket = out_socket;
-            link.to_node = static_cast<int>(node_index);
-            link.to_socket = in_socket;
-            request.links.push_back(link);
-          }
-        }
+  for (const int flat : graph.plan_nodes) {
+    const int to_index = plan_index[flat];
+    const std::vector<FlatBinding> &inputs = graph.inputs[flat];
+    for (size_t in_socket = 0; in_socket < inputs.size(); in_socket++) {
+      const FlatBinding &binding = inputs[in_socket];
+      if (binding.kind != FlatBinding::Kind::Node) {
+        continue;
       }
-      in_socket++;
+      const int from_index = plan_index[binding.node];
+      if (from_index < 0) {
+        continue;
+      }
+      tex_gpu_graph::Link link;
+      link.from_node = from_index;
+      link.from_socket = binding.socket;
+      link.to_node = to_index;
+      link.to_socket = static_cast<int>(in_socket);
+      request.links.push_back(link);
     }
   }
 
@@ -967,7 +1170,8 @@ bool build_cache_request(const bNodeTree &ntree,
    * alpha input, use_alpha/color space flags) and their linked alpha/color inputs take part in
    * the revision of the cached target output. */
   std::map<const bNode *, int> target_index;
-  for (const TexEvalTarget &spec : targets) {
+  for (size_t ti = 0; ti < targets.size(); ti++) {
+    const TexEvalTarget &spec = targets[ti];
     if (spec.node == nullptr) {
       continue;
     }
@@ -991,24 +1195,23 @@ bool build_cache_request(const bNodeTree &ntree,
     }
     int sock_i = 0;
     for (const bNodeSocket &sock : spec.node->inputs) {
-      const ResolvedSource src = resolve_producer(sock);
-      /* TextureNodeParameter is resolved inline by the GPU builder (constant in compute mode,
-       * shader parameter in material mode); it never produces a pixel pass, so no plan edge
-       * must request its output. */
-      if (src.node != nullptr && (src.node->idname == nullptr ||
-                                  !STREQ(src.node->idname, "TextureNodeParameter")))
-      {
-        auto it = graph.index.find(src.node);
-        if (it != graph.index.end() && it->second >= 0) {
-          const int out_socket = socket_index_in(src.node->outputs, src.socket);
-          if (out_socket >= 0) {
-            tex_gpu_graph::Link link;
-            link.from_node = it->second;
-            link.from_socket = out_socket;
-            link.to_node = node_index;
-            link.to_socket = sock_i;
-            request.links.push_back(link);
-          }
+      (void)sock;
+      const FlatBinding *binding = nullptr;
+      if (sock_i == spec.color_input_index) {
+        binding = &graph.targets[ti];
+      }
+      else if (sock_i == spec.alpha_input_index) {
+        binding = &graph.target_alpha[ti];
+      }
+      if (binding != nullptr && binding->kind == FlatBinding::Kind::Node) {
+        const int from_index = plan_index[binding->node];
+        if (from_index >= 0) {
+          tex_gpu_graph::Link link;
+          link.from_node = from_index;
+          link.from_socket = binding->socket;
+          link.to_node = node_index;
+          link.to_socket = sock_i;
+          request.links.push_back(link);
         }
       }
       sock_i++;

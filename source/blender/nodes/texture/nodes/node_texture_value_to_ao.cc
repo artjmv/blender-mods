@@ -5,38 +5,36 @@
 /** \file
  * \ingroup texnodes
  *
- * Height to AO for the Texture Node Editor (task PBR03).
+ * Value to AO for the Texture Node Editor (task PBR03).
  *
- * Directional horizon sampling of the Height field. Per pixel a set of evenly spaced
- * directions is marched radially with bilinear Height taps; each tap contributes the tangent
- * of its elevation above the pixel, corrected by the local surface plane of the optional
- * Normal map. The per-direction horizon is reduced through the angle Bias into an occlusion
- * sine and averaged:
+ * Horizon-based ambient occlusion of a scalar Value height field. Per pixel the local
+ * surface tangent is reconstructed from central gradients, evenly spaced directions are
+ * marched radially with bilinear Value taps, and each direction contributes the horizon
+ * elevation above the local tangent plane (raised to a minimum of Bias), attenuated by the
+ * distance at which the horizon was reached:
  *
- *   AO = clamp(1 - Strength * mean(sin(max(0, atan(horizon) - Bias))), 0, 1)
+ *   tangent = dot(gradient(Value * Depth), direction)
+ *   base    = max(tangent, tan(Bias))
+ *   occl    = max(sin(atan(horizon)) - sin(atan(base)), 0) * (1 - horizon_distance / Radius)
+ *   AO      = clamp(1 - Strength * mean(occl), 0, 1)
  *
  * Sockets:
- * - Height (Float): scalar height field (red channel for Color/Vector links). Default 0.5.
- * - Normal (RGBA): optional encoded tangent-space normal of the Height field, in Normal Format
- *   (OpenGL +Y or DirectX -Y). Lifting the local plane removes self-occlusion from slopes that
- *   already carry their normal map. Default (0.5, 0.5, 1.0, 1.0) is the flat normal.
+ * - Value (Float): scalar value field (red channel for Color/Vector links). Default 0.5.
  * - Radius (Float): sampling radius in domain units (fraction of the image width, or meters
- *   when Use World Units is on). Clamped to [0, 64], default 1.
+ *   when Use World Units is on). Clamped to [0, 64], default 0.15.
  * - Strength (Float): occlusion intensity multiplier. 0 yields exactly 1. Clamped to
  *   [0, 100], non-finite values count as 1.
- * - Bias (Float): angle bias in degrees subtracted from every horizon angle before the
- *   occlusion sine. Clamped to [0, 89], non-finite values count as 30.
+ * - Bias (Float): minimum elevation angle in degrees above the local tangent plane that
+ *   counts as an occluder. Clamped to [0, 89], non-finite values count as 0.
  * - AO (Float): output ambient occlusion in [0, 1], 1 = unoccluded.
  *
  * Properties:
- * - quality: directions per pixel, 4/8/16/32/64/128 samples (default 8).
- * - height_depth: vertical extent of a full height unit in domain units (meters in world
- *   mode), default 0.1, clamped to [0.0001, 10].
+ * - quality: directions per pixel, 4/8/16/32/64/128 samples (default 16).
+ * - depth: vertical extent of a full Value unit in domain units (meters in world mode),
+ *   default 0.3, clamped to [0.0001, 10].
  * - non_square: sample a pixel-isotropic disc on non-square images (domain width = W pixels on
  *   both axes) instead of a UV circle.
- * - gpu_optimization: halve the radial taps per direction (2 instead of 4).
- * - use_world_units: interpret Radius and Height Depth in meters on a 1 m wide domain.
- * - normal_format: tangent space convention of the auxiliary Normal input.
+ * - use_world_units: interpret Radius and Depth in meters on a 1 m wide domain.
  * - tileable: wrap taps across the tile boundaries.
  *
  * Reuse:
@@ -44,13 +42,13 @@
  *   grid of PBR02 (`tex_eval_grid_get`).
  *
  * Backends:
- * - CPU (`evaluate`): shared reference in `node_texture_height_to_ao_math.hh`. Uses the real
+ * - CPU (`evaluate`): shared reference in `node_texture_value_to_ao_math.hh`. Uses the real
  *   pixel grid when the consumer provides a resolution (Image Output/Viewer), otherwise the
  *   shared 1024x1024 reference grid.
- * - GPU compute: classified `OpClass::Global`; the Height input is materialized whole and
+ * - GPU compute: classified `OpClass::Global`; the Value input is materialized whole and
  *   tapped bilinearly at pixel centers with the GPU04 border rules (Repeat when Tileable,
- *   Extend otherwise), while Normal/Radius/Strength/Bias are read at the current pixel. The
- *   emitted GLSL mirrors the CPU math.
+ *   Extend otherwise), while Radius/Strength/Bias are read at the current pixel. The emitted
+ *   GLSL mirrors the CPU math.
  * - Materials EEVEE/Cycles: no pixel grid, so the node is not supported there yet and the
  *   diagnostic fallback applies (AO is 1, Cycles fails explicitly in
  *   intern/cycles/blender/shader.cpp, same policy as PBR02/COM01-COM04).
@@ -65,25 +63,16 @@
 #include "UI_interface_layout.hh"
 
 #include "node_texture_blur_math.hh"
-#include "node_texture_height_to_ao_math.hh"
 #include "node_texture_util.hh"
+#include "node_texture_value_to_ao_math.hh"
 
 namespace blender {
-namespace texture_height_to_ao_node {
+namespace texture_value_to_ao_node {
 
-using namespace texture_height_to_ao;
+using namespace texture_value_to_ao;
 
 static bke::bNodeSocketTemplate inputs[] = {
-    {SOCK_FLOAT, N_("Height"), kDefaultHeight, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
-    {SOCK_RGBA,
-     N_("Normal"),
-     0.5f,
-     0.5f,
-     1.0f,
-     1.0f,
-     0.0f,
-     1.0f,
-     PROP_NONE},
+    {SOCK_FLOAT, N_("Value"), kDefaultValue, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
     {SOCK_FLOAT, N_("Radius"), kDefaultRadius, 0.0f, 0.0f, 0.0f, 0.0f, kMaxRadius, PROP_NONE},
     {SOCK_FLOAT, N_("Strength"), kDefaultStrength, 0.0f, 0.0f, 0.0f, 0.0f, kMaxStrength, PROP_NONE},
     {SOCK_FLOAT, N_("Bias"), kDefaultBiasDeg, 0.0f, 0.0f, 0.0f, 0.0f, kMaxBiasDeg, PROP_NONE},
@@ -95,9 +84,8 @@ static bke::bNodeSocketTemplate outputs[] = {
     {-1, ""},
 };
 
-/* `custom1` bit 0: Normal Format (0 OpenGL, 1 DirectX); bits 1..3: Quality index (0..5).
- * `custom2` bit 0: TEX_TILE_ON; bit 1: Non Square; bit 2: GPU Optimization; bit 3: Use World
- * Units. `custom3`: Height Depth. */
+/* `custom1` bits 0..2: Quality index (0..5). `custom2` bit 0: TEX_TILE_ON, bit 1: Non Square,
+ * bit 3: Use World Units. `custom3`: Depth. */
 
 static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
 {
@@ -106,17 +94,13 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
     return;
   }
 
-  const bool directx = (node->custom1 & 1) != 0;
   const bool tileable = (node->custom2 & TEX_TILE_ON) != 0;
   const bool non_square = (node->custom2 & NON_SQUARE_BIT) != 0;
   const int samples = node_samples(node);
-  const int ray_steps = node_ray_steps(node);
-  const float radius = sanitize_radius(tex_input_value(in[2], p, thread));
-  const float strength = sanitize_strength(tex_input_value(in[3], p, thread));
-  const float bias = sanitize_bias_deg(tex_input_value(in[4], p, thread));
-  const float height_depth = sanitize_height_depth(node->custom3);
-  float normal_rgba[4];
-  tex_input_rgba(normal_rgba, in[1], p, thread);
+  const float radius = sanitize_radius(tex_input_value(in[1], p, thread));
+  const float strength = sanitize_strength(tex_input_value(in[2], p, thread));
+  const float bias = sanitize_bias_deg(tex_input_value(in[3], p, thread));
+  const float depth = sanitize_depth(node->custom3);
 
   /* Zero strength leaves every pixel unoccluded. */
   if (strength <= 0.0f) {
@@ -189,7 +173,7 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
     tex_input_rgba(rgba, in[0], &np, thread);
   };
 
-  auto sample_height = [&](const float pixel_x, const float pixel_y) -> float {
+  auto sample_value = [&](const float pixel_x, const float pixel_y) -> float {
     const float ix0 = std::floor(pixel_x);
     const float iy0 = std::floor(pixel_y);
     const float fx = pixel_x - ix0;
@@ -214,36 +198,44 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int center_x = int(std::floor(px + 0.5f));
   const int center_y = int(std::floor(py + 0.5f));
 
-  const float center_h = sample_height(float(center_x), float(center_y));
-
-  float nx, ny, nz;
-  decode_normal(normal_rgba, directx, nx, ny, nz);
-  const float plane_gx = (nz > kMinNormalZ) ? -nx / nz : 0.0f;
-  const float plane_gy = (nz > kMinNormalZ) ? -ny / nz : 0.0f;
+  const float center_value = sample_value(float(center_x), float(center_y));
   const float tan_bias = std::tan(bias * (kPi / 180.0f));
 
   const float pixels_x = float(width);
   const float pixels_y = float(height);
   const float two_pi = 2.0f * kPi;
 
+  /* Local surface tangent reconstructed from central differences of the elevation field. */
+  const float gradient_x = (sample_value(float(center_x + 1), float(center_y)) -
+                            sample_value(float(center_x - 1), float(center_y))) *
+                           depth * pixels_x * 0.5f;
+  const float gradient_y = (sample_value(float(center_x), float(center_y + 1)) -
+                            sample_value(float(center_x), float(center_y - 1))) *
+                           depth * (non_square ? pixels_x : pixels_y) * 0.5f;
+
   float occ_sum = 0.0f;
   for (int k = 0; k < samples; ++k) {
     const float angle = two_pi * float(k) / float(samples);
     const float dir_x = std::cos(angle);
     const float dir_y = std::sin(angle);
-    float horizon = 0.0f;
-    for (int j = 1; j <= ray_steps; ++j) {
-      const float t = radius * float(j) / float(ray_steps);
+    const float tangent = gradient_x * dir_x + gradient_y * dir_y;
+    const float base = std::max(tangent, tan_bias);
+    float horizon = base;
+    float horizon_distance = 0.0f;
+    for (int j = 1; j <= kRaySteps; ++j) {
+      const float t = radius * float(j) / float(kRaySteps);
       float off_x, off_y;
       tap_pixel_offset(dir_x, dir_y, t, pixels_x, pixels_y, non_square, off_x, off_y);
-      const float h_tap = sample_height(float(center_x) + off_x, float(center_y) + off_y);
-      const float du = off_x / pixels_x;
-      const float dv = off_y / pixels_y;
-      const float dz = (h_tap - center_h) * height_depth - (plane_gx * du + plane_gy * dv);
-      const float tangent = (t > kMinDistance) ? (dz / t) : 0.0f;
-      horizon = std::max(horizon, tangent);
+      const float v_tap = sample_value(float(center_x) + off_x, float(center_y) + off_y);
+      const float dz = (v_tap - center_value) * depth;
+      const float slope = (t > kMinDistance) ? (dz / t) : base;
+      if (slope > horizon + kHorizonEpsilon) {
+        horizon = slope;
+        horizon_distance = t;
+      }
     }
-    occ_sum += horizon_occlusion(horizon, tan_bias);
+    occ_sum += horizon_occlusion(horizon, base) *
+               distance_attenuation(horizon_distance, radius);
   }
 
   out[0] = std::clamp(1.0f - strength * (occ_sum / float(samples)), 0.0f, 1.0f);
@@ -261,42 +253,32 @@ static void exec(void *data,
 
 static void init(bNodeTree * /*ntree*/, bNode *node)
 {
-  node->custom1 = int16_t((kQualityIndexDefault << QUALITY_SHIFT) | FORMAT_OPENGL);
+  node->custom1 = int16_t(kQualityIndexDefault << QUALITY_SHIFT);
   node->custom2 = int16_t(NON_SQUARE_BIT);
-  node->custom3 = kDefaultHeightDepth;
+  node->custom3 = kDefaultDepth;
   node->custom4 = 0.0f;
 }
 
 static void draw_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
 {
   layout.prop(ptr, "quality", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Quality"), 0);
-  layout.prop(ptr,
-              "normal_format",
-              ui::ITEM_R_SPLIT_EMPTY_NAME,
-              IFACE_("Normal Format"),
-              0);
   layout.prop(ptr, "use_world_units", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Use World Units"), 0);
-  layout.prop(ptr, "height_depth", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Height Depth"), 0);
+  layout.prop(ptr, "depth", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Depth"), 0);
   layout.prop(ptr, "non_square", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Non Square"), 0);
-  layout.prop(ptr,
-              "gpu_optimization",
-              ui::ITEM_R_SPLIT_EMPTY_NAME,
-              IFACE_("GPU Optimization"),
-              0);
   layout.prop(ptr, "tileable", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Tileable"), 0);
 }
 
-}  // namespace texture_height_to_ao_node
+}  // namespace texture_value_to_ao_node
 
-void register_node_type_tex_height_to_ao()
+void register_node_type_tex_value_to_ao()
 {
-  using namespace texture_height_to_ao_node;
+  using namespace texture_value_to_ao_node;
   static bke::bNodeType ntype;
 
-  tex_node_type_base(&ntype, "TextureNodeHeightToAO"_ustr, TEX_NODE_HEIGHT_TO_AO);
-  ntype.ui_name = "Height to AO";
+  tex_node_type_base(&ntype, "TextureNodeValueToAO"_ustr, TEX_NODE_VALUE_TO_AO);
+  ntype.ui_name = "Value to AO";
   ntype.ui_description =
-      "Estimate ambient occlusion from a height field with directional horizon sampling";
+      "Estimate ambient occlusion from a scalar value field with directional horizon sampling";
   ntype.nclass = NODE_CLASS_OP_FILTER;
   ntype.default_width = 200;
   ntype.draw_buttons = draw_buttons;

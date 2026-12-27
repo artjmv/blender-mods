@@ -552,6 +552,7 @@ static void node_register()
   static bke::bNodeType ntype;
 
   common_node_type_base(&ntype, "NodeEvaluateClosure"_ustr, NODE_EVALUATE_CLOSURE);
+  ntype.poll = common_or_texture_poll_default;
   ntype.ui_name = "Evaluate Closure";
   ntype.ui_description = "Execute a given closure";
   ntype.nclass = NODE_CLASS_CONVERTER;

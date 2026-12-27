@@ -371,10 +371,9 @@
 /* Value to Normal (PBR09): grayscale Value to unit tangent-space normal map. Shares the PBR02
  * Scharr kernel; supersedes the retired legacy VALUE_TO_NORMAL node 421. */
 #define TEX_NODE_VALUE_TO_NORMAL 474
-/* Height to AO (PBR03): directional horizon sampling of the height field into scalar ambient
- * occlusion, with Quality samples, Height Depth, Non Square, GPU Optimization and optional
- * auxiliary normals. */
-#define TEX_NODE_HEIGHT_TO_AO 471
+/* Value to AO (PBR03): directional horizon sampling of a scalar Value field into ambient
+ * occlusion, with Quality samples, Depth, Non Square, Use World Units and Tileable flags. */
+#define TEX_NODE_VALUE_TO_AO 471
 /* Normal to Height (PBR07): Poisson integration of tangent-space normal slopes into an
  * approximate float height field with Relief Balance bands. */
 #define TEX_NODE_NORMAL_TO_HEIGHT 472
@@ -387,13 +386,30 @@
 /* Normal to Curvature (AGE01): tangent-space normal map to scalar curvature via the divergence
  * of the normal XY components, with Smooth/Sobel algorithm, Normal Format and Tileable flags. */
 #define TEX_NODE_NORMAL_TO_CURVATURE 476
+/* Normal to AO (PBR10): directional horizon integration of a tangent-space normal map into
+ * scalar ambient occlusion, with Quality samples, Normal Format, Non Square and Tileable. */
+#define TEX_NODE_NORMAL_TO_AO 477
+/* UV Map: UV coordinates of the texture domain in [0, 1] with Z = 0, replacing the legacy
+ * Coordinates + manual remap chain. */
+#define TEX_NODE_UVMAP 478
+/* Constant inputs (Texture Editor): editable literal values without inputs, mirroring the
+ * Shader/Geometry Constant menu. */
+#define TEX_NODE_CONST_BOOLEAN 479
+#define TEX_NODE_CONST_COLOR 480
+#define TEX_NODE_CONST_INT 481
+#define TEX_NODE_CONST_MENU 482
+#define TEX_NODE_CONST_STRING 483
+#define TEX_NODE_CONST_VALUE 484
+#define TEX_NODE_CONST_VECTOR 485
+#define TEX_NODE_CONST_FIRST 479
+#define TEX_NODE_CONST_LAST 485
 
 /* 501-599 reserved. Use like this: TEX_NODE_PROC + TEX_CLOUDS, etc */
 #define TEX_NODE_PROC 500
 #define TEX_NODE_PROC_MAX 600
 
 /* Modern procedural texture nodes in the Texture Node Editor. They reuse the Shader Editor node
- * storage and CPU multi-functions (601..609). */
+ * storage and CPU multi-functions (601..612). */
 #define TEX_NODE_MODERN_NOISE 601
 #define TEX_NODE_MODERN_VORONOI 602
 #define TEX_NODE_MODERN_GABOR 603
@@ -404,8 +420,10 @@
 #define TEX_NODE_MODERN_BRICK 608
 #define TEX_NODE_MODERN_CHECKER 609
 #define TEX_NODE_MODERN_VECTORMATH 610
+#define TEX_NODE_MODERN_SWITCH 611
+#define TEX_NODE_MODERN_MIX 612
 #define TEX_NODE_MODERN_FIRST 601
-#define TEX_NODE_MODERN_MAX 611
+#define TEX_NODE_MODERN_MAX 613
 
 /** \} */
 

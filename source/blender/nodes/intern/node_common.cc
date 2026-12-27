@@ -64,6 +64,8 @@
 #include "node_common.h"
 #include "node_util.hh"
 
+#include "texture/node_texture_util.hh"
+
 namespace blender {
 
 namespace node_interface = bke::node_interface;
@@ -922,6 +924,32 @@ static bool node_implicit_conversion_poll_instance(const bNode *node,
   return true;
 }
 
+static void implicit_conversion_tex_value(float *out,
+                                          TexParams *params,
+                                          bNode *node,
+                                          bNodeStack **in,
+                                          short thread)
+{
+  const eNodeSocketDatatype target_type = node->outputs.first() ?
+                                              eNodeSocketDatatype(node->outputs.first()->type) :
+                                              SOCK_FLOAT;
+  if (!ELEM(target_type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA)) {
+    zero_v4(out);
+    return;
+  }
+  tex_input_channel(out, in[0], target_type, params, thread);
+}
+
+static void node_implicit_conversion_tex_exec(void *data,
+                                              int /*thread*/,
+                                              bNode *node,
+                                              bNodeExecData *execdata,
+                                              bNodeStack **in,
+                                              bNodeStack **out)
+{
+  tex_output(node, execdata, in, out[0], implicit_conversion_tex_value, static_cast<TexCallData *>(data));
+}
+
 static void node_implicit_conversion_geo_exec(nodes::GeoNodeExecParams params)
 {
   auto input_value = params.extract_input<bke::SocketValueVariant>("Value"_ustr);
@@ -971,6 +999,7 @@ void register_node_type_implicit_conversion()
                     node_free_standard_storage<NodeImplicitConversion>,
                     node_copy_standard_storage<NodeImplicitConversion>);
   ntype->poll_instance = node_implicit_conversion_poll_instance;
+  ntype->exec_fn = node_implicit_conversion_tex_exec;
   ntype->geometry_node_execute = node_implicit_conversion_geo_exec;
   ntype->get_compositor_operation = node_implicit_conversion_compositor_operation;
 

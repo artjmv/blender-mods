@@ -584,7 +584,6 @@ class NODE_MT_shader_node_all_base(node_add_menu.NodeMenu):
     # & Swap menus can share the same layout while each using their
     # corresponding menus
     def draw(self, context):
-        del context
         layout = self.layout
         self.draw_menu(layout, "Input")
         self.draw_menu(layout, "Output")
@@ -599,6 +598,8 @@ class NODE_MT_shader_node_all_base(node_add_menu.NodeMenu):
         layout.separator()
         self.draw_root_assets(layout)
         layout.separator()
+        if self.draw_group_categories(context, layout):
+            layout.separator()
         self.draw_menu(layout, "Group")
         self.draw_menu(layout, "Layout")
 

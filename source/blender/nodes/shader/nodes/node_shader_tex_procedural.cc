@@ -70,10 +70,13 @@ static void declare_node(NodeDeclarationBuilder &b)
   }
   auto declare_outputs = [&]() {
     DeclarationListBuilder *group = &b;
+    const bNode *current_output = nullptr;
     for (const TexPublishedSocket &socket : published) {
-      if (socket.output_node && !socket.alpha) {
+      if (socket.output_node && socket.output_node != current_output) {
+        current_output = socket.output_node;
         group = &b.add_panel(UString(output_node_display_name(socket.output_node)),
-                             socket.output_node->identifier);
+                             socket.output_node->identifier)
+                     .collapsible(false);
       }
       const UString name(socket.name);
       const UString id(socket.identifier);
@@ -96,7 +99,9 @@ static void declare_node(NodeDeclarationBuilder &b)
     declare_outputs();
     return;
   }
-  b.add_input<decl::Vector>("Vector"_ustr).hide_value();
+  b.add_input<decl::Vector>("Vector"_ustr)
+      .default_input_type(NODE_DEFAULT_INPUT_UV)
+      .hide_value();
   declare_outputs();
   if (!texture || !texture->use_nodes || !texture->nodetree) {
     return;
@@ -480,7 +485,11 @@ void tex_mat_uv_c(sampler2D ima, vec3 uv, out vec4 res) { res = texture(ima, uv.
     sampler_state.extend_yz = GPU_SAMPLER_EXTEND_MODE_EXTEND;
     sampler_state.filtering = GPU_SAMPLER_FILTERING_LINEAR;
     GPUNodeLink *coord = in[0].link;
-    node_shader_gpu_default_tex_coord(mat, node, &coord);
+    if (coord == nullptr) {
+      coord = GPU_attribute(mat, CD_AUTO_FROM_NAME, "");
+      GPU_node_graph_link(
+          GPU_material_node_graph(*mat), "differentiate_texco_float4", {coord}, {&coord});
+    }
     GPUNodeLink *links[2] = {
         GPU_image(mat, slot.materialized.image, slot.materialized.image_user, sampler_state), coord};
     target.link = GPU_link_generated(mat, fn_name, 2, kTypes, links, out_type);

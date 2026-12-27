@@ -63,6 +63,16 @@ static bool common_poll_default(const bke::bNodeType * /*ntype*/,
   return true;
 }
 
+bool common_or_texture_poll_default(const bke::bNodeType *ntype,
+                                    const bNodeTree *ntree,
+                                    const char **r_disabled_hint)
+{
+  if (ntree->type == NTREE_TEXTURE) {
+    return true;
+  }
+  return common_poll_default(ntype, ntree, r_disabled_hint);
+}
+
 void sh_node_type_base(bke::bNodeType *ntype,
                        UString idname,
                        const std::optional<int16_t> legacy_type)

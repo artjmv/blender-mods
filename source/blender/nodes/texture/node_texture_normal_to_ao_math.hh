@@ -5,43 +5,47 @@
 /** \file
  * \ingroup texnodes
  *
- * PBR03 · Height to AO shared constants and CPU kernel helpers.
+ * PBR10 · Normal to AO shared constants and CPU kernel helpers.
  *
- * Occlusion is estimated from the Height field with directional horizon sampling. At each
- * pixel `N` directions evenly spaced around the pixel are marched with `S` radial taps at
- * distances `t_j = Radius * j / S` (`j = 1..S`):
+ * Occlusion is estimated from a tangent-space Normal map by integrating its surface height
+ * along each horizon direction. Height 0 is the center pixel; the center gradient is the
+ * initial slope of the integral, so the profile is the real elevation profile of the surface
+ * around the pixel, not a deviation from the tangent plane. At each pixel `N` directions
+ * evenly spaced around the pixel are marched with `S` radial taps at distances
+ * `t_j = Radius * (j / S)^2` (`j = 1..S`):
  *
  *   point = center_pixel + direction * t_j * pixels_per_domain_unit
- *   h_tap = bilinear Height sample at point (Repeat when Tileable, Extend otherwise)
- *   dz    = (h_tap - h_center) * HeightDepth - plane(center_pixel -> tap)
- *   tan   = dz / t_j
+ *   gradient g = (-n.x / n.z, -n.y / n.z) decoded from the bilinear Normal sample
+ *   slope(t) = g(t) . direction
+ *   h(t_j) = trapezoid integral of slope(t) from 0 to t_j, starting at slope(0) = g_center . dir
+ *   tan = h(t_j) / t_j
  *   horizon(direction) = max_j(tan, 0)
  *   occlusion(direction) = sin(max(0, atan(horizon) - Bias))
  *   AO = clamp(1 - Strength * mean(occlusion), 0, 1)
+ *
+ * A flat, untilted plane has zero slope in every direction and yields AO = 1. A uniformly
+ * tilted plane occludes rays sent uphill: its horizon is the plane slope itself, and `Bias`
+ * is the angle below which slopes are ignored.
  *
  * Domain and units:
  * - The horizontal domain is always 1 domain unit wide. With Non Square off the domain is the
  *   UV square `[0, 1] x [0, 1]`, so Radius is a fraction of the image width in U and of the
  *   image height in V. With Non Square on the domain is `[0, 1] x [0, H/W]`, so one domain
- *   unit is W pixels on both axes and the sampling disc is isotropic in pixel space
- *   (0.5 Radius on a 1023x577 image covers the same pixel distance in X and Y).
- * - Use World Units reinterprets Radius and Height Depth as meters on a physical domain of
- *   width `kWorldDomainWidth = 1 m` and height `1 m * H/W`. Because the domain width is
- *   defined as 1 m the arithmetic is identical to the normalized mode; the switch only
- *   changes the unit interpretation and the UI hints.
- * - Height Depth is the vertical extent of a full height unit (Height 0..1) in domain units.
- *
- * Auxiliary normals:
- * - The optional Normal input holds an encoded tangent-space normal (`rgb = n * 0.5 + 0.5`)
- *   in OpenGL (+Y) or DirectX (-Y) convention. The decoded normal defines the local surface
- *   plane `z = -(n.x * du + n.y * dv) / n.z` subtracted from `dz`, so a sloped flat plane
- *   that already carries its matching normal map yields AO = 1. The plane offsets are in UV
- *   space, matching the tangent space of the PBR02 Height to Normal node.
+ *   unit is W pixels on both axes and the sampling disc is isotropic in pixel space.
+ * - The slope is dimensionless (height per domain unit), so the integrated elevations and the
+ *   horizon tangents are dimensionless; there is no Depth or World Units property.
  *
  * Quality:
  * - Quality selects the number of directions: 4, 8, 16, 32, 64 or 128 samples.
- * - GPU Optimization halves the radial taps per direction (2 instead of 4 evenly spaced taps)
- *   as a speed/quality trade-off.
+ * - The radial taps per direction are fixed at `kRaySteps = 8` at `t_j = Radius * (j/8)^2`.
+ *   The quadratic spacing puts the first tap at `Radius / 64` and clusters the remaining taps
+ *   near the center, so a cavity thinner than the radius still occludes its own center line
+ *   instead of leaving a bright seam where the AO should be strongest.
+ *
+ * Defaults are tuned against a stone normal map and its reference horizon AO: Radius 0.03
+ * (3% of the domain width), Strength 2, Bias 0 degrees, Quality 16 directions. A 30 degree
+ * bias, a domain-wide radius or linear radial taps hide most creases and leave bright center
+ * lines in narrow cavities.
  *
  * The GLSL emitter in node_texture_gpu.cc mirrors this kernel operation by operation.
  */
@@ -55,10 +59,10 @@
 #include "DNA_node_types.h"
 
 namespace blender {
-namespace texture_height_to_ao {
+namespace texture_normal_to_ao {
 
-/** Values stored in `bNode::custom1` bit 0 (Normal Format of the auxiliary Normal input). */
-enum eTexHeightToAoFormat : int {
+/** Values stored in `bNode::custom1` bit 0 (Normal Format of the Normal input). */
+enum eTexNormalToAoFormat : int {
   FORMAT_OPENGL = 0,
   FORMAT_DIRECTX = 1,
 };
@@ -66,33 +70,32 @@ enum eTexHeightToAoFormat : int {
 /** `custom1` bit layout: bit 0 Normal Format, bits 1..3 Quality index (0..5). */
 constexpr int QUALITY_SHIFT = 1;
 constexpr int QUALITY_MASK = 0x7 << QUALITY_SHIFT;
-/** `custom2` bit layout: bit 0 TEX_TILE_ON, bit 1 Non Square, bit 2 GPU Optimization,
- * bit 3 Use World Units. */
+/** `custom2` bit layout: bit 0 TEX_TILE_ON, bit 1 Non Square. */
 constexpr int NON_SQUARE_BIT = 1 << 1;
-constexpr int GPU_OPTIMIZATION_BIT = 1 << 2;
-constexpr int WORLD_UNITS_BIT = 1 << 3;
 
 constexpr int kQualityCount = 6;
-constexpr int kQualityIndexDefault = 1;
+constexpr int kQualityIndexDefault = 2;
 constexpr int kQualityIndexMax = kQualityCount - 1;
 constexpr int kQualitySamples[kQualityCount] = {4, 8, 16, 32, 64, 128};
 
-constexpr float kDefaultHeight = 0.5f;
-constexpr float kDefaultRadius = 1.0f;
+constexpr float kDefaultNormalChannel = 0.5f;
+constexpr float kDefaultNormalZ = 1.0f;
+constexpr float kDefaultRadius = 0.03f;
 constexpr float kMaxRadius = 64.0f;
-constexpr float kDefaultStrength = 1.0f;
+constexpr float kDefaultStrength = 2.0f;
 constexpr float kMaxStrength = 100.0f;
-constexpr float kDefaultBiasDeg = 30.0f;
+constexpr float kDefaultBiasDeg = 0.0f;
 constexpr float kMaxBiasDeg = 89.0f;
-constexpr float kDefaultHeightDepth = 0.1f;
-constexpr float kMinHeightDepth = 0.0001f;
-constexpr float kMaxHeightDepth = 10.0f;
-/** Physical width of the horizontal domain in Use World Units mode. */
-constexpr float kWorldDomainWidth = 1.0f;
 
-/** Radial taps per direction, normal and GPU Optimization modes. */
-constexpr int kRaySteps = 4;
-constexpr int kOptimizedRaySteps = 2;
+/** Radial taps per direction, quadratically spaced toward the center. */
+constexpr int kRaySteps = 8;
+
+/** Normalized radial distance of tap `step` (1..kRaySteps) in `[0, radius]`. */
+inline float ray_distance(const float radius, const int step)
+{
+  const float u = float(step) / float(kRaySteps);
+  return radius * u * u;
+}
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kMinDistance = 1.0e-6f;
@@ -113,11 +116,6 @@ inline int node_quality_index(const bNode *node)
 inline int node_samples(const bNode *node)
 {
   return quality_samples(node_quality_index(node));
-}
-
-inline int node_ray_steps(const bNode *node)
-{
-  return (node->custom2 & GPU_OPTIMIZATION_BIT) != 0 ? kOptimizedRaySteps : kRaySteps;
 }
 
 inline float sanitize_radius(const float value)
@@ -144,29 +142,21 @@ inline float sanitize_bias_deg(const float value)
   return std::clamp(value, 0.0f, kMaxBiasDeg);
 }
 
-inline float sanitize_height_depth(const float value)
-{
-  if (!std::isfinite(value)) {
-    return kDefaultHeightDepth;
-  }
-  return std::clamp(value, kMinHeightDepth, kMaxHeightDepth);
-}
-
-/** Decode an encoded tangent normal into a unit vector in [-1, 1], z >= 0 kept as stored.
- * Non-finite or zero-length inputs collapse to the flat normal (0, 0, 1). */
-inline void decode_normal(const float encoded[4],
-                          const bool directx,
-                          float &nx,
-                          float &ny,
-                          float &nz)
+/** Decode an encoded tangent normal (`rgb = n * 0.5 + 0.5`) into the surface gradient
+ * `g = (dh/du, dh/dv) = (-n.x / n.z, -n.y / n.z)`. The green channel is inverted for DirectX.
+ * Non-finite, zero-length or grazing (n.z <= kMinNormalZ) normals collapse to a zero
+ * gradient (flat surface). */
+inline void decode_normal_gradient(const float encoded[4],
+                                   const bool directx,
+                                   float &gx,
+                                   float &gy)
 {
   float x = encoded[0] * 2.0f - 1.0f;
   float y = encoded[1] * 2.0f - 1.0f;
   float z = encoded[2] * 2.0f - 1.0f;
   if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-    nx = 0.0f;
-    ny = 0.0f;
-    nz = 1.0f;
+    gx = 0.0f;
+    gy = 0.0f;
     return;
   }
   if (directx) {
@@ -174,14 +164,18 @@ inline void decode_normal(const float encoded[4],
   }
   const float len = std::sqrt(x * x + y * y + z * z);
   if (len < kMinDistance) {
-    nx = 0.0f;
-    ny = 0.0f;
-    nz = 1.0f;
+    gx = 0.0f;
+    gy = 0.0f;
     return;
   }
-  nx = x / len;
-  ny = y / len;
-  nz = z / len;
+  const float nz = z / len;
+  if (!(nz > kMinNormalZ)) {
+    gx = 0.0f;
+    gy = 0.0f;
+    return;
+  }
+  gx = -(x / len) / nz;
+  gy = -(y / len) / nz;
 }
 
 /** Sine of the occlusion angle for one direction horizon tangent and the tangent of the angle
@@ -215,5 +209,5 @@ inline void tap_pixel_offset(const float dir_x,
   off_y = dir_y * t * (non_square ? pixels_x : pixels_y);
 }
 
-}  // namespace texture_height_to_ao
+}  // namespace texture_normal_to_ao
 }  // namespace blender

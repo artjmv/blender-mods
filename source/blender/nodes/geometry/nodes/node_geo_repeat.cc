@@ -147,6 +147,7 @@ static void node_register()
 {
   static bke::bNodeType ntype;
   common_node_type_base(&ntype, "GeometryNodeRepeatInput"_ustr, GEO_NODE_REPEAT_INPUT);
+  ntype.poll = common_or_texture_poll_default;
   ntype.ui_name = "Repeat Input";
   ntype.ui_description = "Input data for the repeat zone";
   ntype.enum_name_legacy = "REPEAT_INPUT";
@@ -320,6 +321,7 @@ static void node_register()
 {
   static bke::bNodeType ntype;
   common_node_type_base(&ntype, "GeometryNodeRepeatOutput"_ustr, GEO_NODE_REPEAT_OUTPUT);
+  ntype.poll = common_or_texture_poll_default;
   ntype.ui_name = "Repeat Output";
   ntype.ui_description = "Output data from the repeat zone";
   ntype.enum_name_legacy = "REPEAT_OUTPUT";

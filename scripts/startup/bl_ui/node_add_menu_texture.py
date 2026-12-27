@@ -15,10 +15,27 @@ class NODE_MT_texture_node_input_base(Menu):
     def draw(self, _context):
         layout = self.layout
         self.node_operator(layout, "TextureNodeParameter")
-        self.node_operator(layout, "TextureNodeCoordinates")
+        self.draw_menu(layout, "Input/Constant")
+        self.node_operator(layout, "TextureNodeUVMap")
         self.node_operator(layout, "TextureNodeCurveTime")
         self.node_operator(layout, "TextureNodeImage")
         self.node_operator(layout, "TextureNodeTexture")
+
+
+class NODE_MT_texture_node_input_constant_base(Menu):
+    bl_label = "Constant"
+    menu_path = "Input/Constant"
+    bl_translation_context = i18n_contexts.id_nodetree
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "TextureNodeBoolean")
+        self.node_operator(layout, "TextureNodeColor")
+        self.node_operator(layout, "TextureNodeInteger")
+        self.node_operator(layout, "TextureNodeMenu")
+        self.node_operator(layout, "TextureNodeString")
+        self.node_operator(layout, "TextureNodeValue")
+        self.node_operator(layout, "TextureNodeVector")
 
 
 class NODE_MT_texture_node_output_base(Menu):
@@ -46,6 +63,7 @@ class NODE_MT_texture_node_color_base(Menu):
         self.node_operator(layout, "TextureNodeHueSaturation")
         self.node_operator(layout, "TextureNodeInvert")
         self.node_operator(layout, "TextureNodeMixRGB")
+        self.node_operator(layout, "TextureNodeMix")
         self.node_operator(layout, "TextureNodeHeightBlend")
         self.node_operator(layout, "TextureNodeCurveRGB")
         layout.separator()
@@ -106,7 +124,8 @@ class NODE_MT_texture_node_normal_base(Menu):
         self.node_operator(layout, "TextureNodeNormalFormatConvert")
         self.node_operator(layout, "TextureNodeHeightToNormal")
         self.node_operator(layout, "TextureNodeValueToNormal")
-        self.node_operator(layout, "TextureNodeHeightToAO")
+        self.node_operator(layout, "TextureNodeValueToAO")
+        self.node_operator(layout, "TextureNodeNormalToAO")
         self.node_operator(layout, "TextureNodeNormalToHeight")
 
 
@@ -124,11 +143,42 @@ class NODE_MT_texture_node_transform_base(Menu):
 class NODE_MT_texture_node_utilities_base(Menu):
     bl_label = "Utilities"
 
-    def draw(self, _context):
+    def draw(self, context):
         layout = self.layout
         self.draw_menu(layout, "Utilities/Math")
         self.draw_menu(layout, "Utilities/Vector")
         self.draw_menu(layout, "Utilities/Normal")
+        layout.separator()
+        self.draw_menu(layout, "Utilities/Bundle")
+        self.draw_menu(layout, "Utilities/Closure")
+        layout.separator()
+        self.node_operator(layout, "NodeImplicitConversion")
+        self.repeat_zone(layout, label="Repeat")
+        layout.separator()
+        self.node_operator(layout, "GeometryNodeIndexSwitch")
+        self.node_operator(layout, "GeometryNodeMenuSwitch")
+        self.node_operator(layout, "TextureNodeSwitch")
+
+
+class NODE_MT_texture_node_utilities_bundle_base(node_add_menu.NodeMenu):
+    bl_label = "Bundle"
+    menu_path = "Utilities/Bundle"
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "NodeCombineBundle")
+        self.node_operator(layout, "NodeJoinBundle")
+        self.node_operator(layout, "NodeSeparateBundle")
+
+
+class NODE_MT_texture_node_utilities_closure_base(node_add_menu.NodeMenu):
+    bl_label = "Closure"
+    menu_path = "Utilities/Closure"
+
+    def draw(self, context):
+        layout = self.layout
+        self.closure_zone(layout, label="Closure")
+        self.evaluate_closure_node(context, layout)
 
 
 class NODE_MT_texture_node_filter_blur_base(Menu):
@@ -229,7 +279,6 @@ class NODE_MT_texture_node_all_base(node_add_menu.NodeMenu):
     # & Swap menus can share the same layout while each using their
     # corresponding menus
     def draw(self, context):
-        del context
         layout = self.layout
         self.draw_menu(layout, "Input")
         self.draw_menu(layout, "Output")
@@ -244,6 +293,8 @@ class NODE_MT_texture_node_all_base(node_add_menu.NodeMenu):
         layout.separator()
         self.draw_root_assets(layout)
         layout.separator()
+        if self.draw_group_categories(context, layout):
+            layout.separator()
         self.draw_menu(layout, "Group")
         self.draw_menu(layout, "Layout")
 
@@ -251,6 +302,7 @@ class NODE_MT_texture_node_all_base(node_add_menu.NodeMenu):
 add_menus = {
     # menu `bl_idname`: base-class.
     "NODE_MT_category_texture_input": NODE_MT_texture_node_input_base,
+    "NODE_MT_category_texture_input_constant": NODE_MT_texture_node_input_constant_base,
     "NODE_MT_category_texture_output": NODE_MT_texture_node_output_base,
     "NODE_MT_category_texture_color": NODE_MT_texture_node_color_base,
     "NODE_MT_category_texture_math": NODE_MT_texture_node_math_base,
@@ -260,6 +312,8 @@ add_menus = {
     "NODE_MT_category_texture_filter": NODE_MT_texture_node_filter_base,
     "NODE_MT_category_texture_filter_blur": NODE_MT_texture_node_filter_blur_base,
     "NODE_MT_category_texture_utilities": NODE_MT_texture_node_utilities_base,
+    "NODE_MT_category_texture_utilities_bundle": NODE_MT_texture_node_utilities_bundle_base,
+    "NODE_MT_category_texture_utilities_closure": NODE_MT_texture_node_utilities_closure_base,
     "NODE_MT_category_texture_generator": NODE_MT_texture_node_generator_base,
     "NODE_MT_category_texture_texture": NODE_MT_texture_node_texture_base,
     "NODE_MT_category_texture_texture_legacy": NODE_MT_texture_node_texture_legacy_base,
@@ -275,6 +329,7 @@ add_menus = node_add_menu.generate_menus(
 swap_menus = {
     # menu `bl_idname`: base-class.
     "NODE_MT_texture_node_input_swap": NODE_MT_texture_node_input_base,
+    "NODE_MT_texture_node_input_constant_swap": NODE_MT_texture_node_input_constant_base,
     "NODE_MT_texture_node_output_swap": NODE_MT_texture_node_output_base,
     "NODE_MT_texture_node_color_swap": NODE_MT_texture_node_color_base,
     "NODE_MT_texture_node_math_swap": NODE_MT_texture_node_math_base,
@@ -284,6 +339,8 @@ swap_menus = {
     "NODE_MT_texture_node_filter_swap": NODE_MT_texture_node_filter_base,
     "NODE_MT_texture_node_filter_blur_swap": NODE_MT_texture_node_filter_blur_base,
     "NODE_MT_texture_node_utilities_swap": NODE_MT_texture_node_utilities_base,
+    "NODE_MT_texture_node_utilities_bundle_swap": NODE_MT_texture_node_utilities_bundle_base,
+    "NODE_MT_texture_node_utilities_closure_swap": NODE_MT_texture_node_utilities_closure_base,
     "NODE_MT_texture_node_generator_swap": NODE_MT_texture_node_generator_base,
     "NODE_MT_texture_node_texture_swap": NODE_MT_texture_node_texture_base,
     "NODE_MT_texture_node_texture_legacy_swap": NODE_MT_texture_node_texture_legacy_base,

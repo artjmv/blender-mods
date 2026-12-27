@@ -813,7 +813,7 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
   }
 
   int width = 512, height = 512;
-  ntreeTexOutputResolution(reference_output, width, height);
+  ntreeTexViewerResolution(target_kind == 2 ? target : nullptr, reference_output, width, height);
   const Scene *scene = CTX_data_scene(C);
   const int cfra = scene != nullptr ? scene->r.cfra : 1;
 

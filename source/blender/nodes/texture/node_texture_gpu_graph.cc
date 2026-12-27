@@ -30,6 +30,7 @@
 /* Mirror of the TEX_NODE_* ids used by #classify_node. Keep in sync with
  * `blender-mods/source/blender/blenkernel/BKE_node_legacy_types.hh`. */
 namespace {
+constexpr int SH_NODE_VALUE = 102;
 constexpr int TEX_NODE_OUTPUT = 401;
 constexpr int TEX_NODE_CHECKER = 402;
 constexpr int TEX_NODE_TEXTURE = 403;
@@ -95,10 +96,19 @@ constexpr int TEX_NODE_CURVATURE = 475;
 constexpr int TEX_NODE_NORMAL_TO_CURVATURE = 476;
 constexpr int TEX_NODE_PATTERN_MAKER = 469;
 constexpr int TEX_NODE_HEIGHT_TO_NORMAL = 470;
-constexpr int TEX_NODE_HEIGHT_TO_AO = 471;
+constexpr int TEX_NODE_VALUE_TO_AO = 471;
+constexpr int TEX_NODE_NORMAL_TO_AO = 477;
+constexpr int TEX_NODE_UVMAP = 478;
 constexpr int TEX_NODE_NORMAL_TO_HEIGHT = 472;
 constexpr int TEX_NODE_NORMAL_FORMAT_CONVERT = 473;
 constexpr int TEX_NODE_VALUE_TO_NORMAL = 474;
+constexpr int TEX_NODE_CONST_BOOLEAN = 479;
+constexpr int TEX_NODE_CONST_COLOR = 480;
+constexpr int TEX_NODE_CONST_INT = 481;
+constexpr int TEX_NODE_CONST_MENU = 482;
+constexpr int TEX_NODE_CONST_STRING = 483;
+constexpr int TEX_NODE_CONST_VALUE = 484;
+constexpr int TEX_NODE_CONST_VECTOR = 485;
 constexpr int TEX_NODE_DIRT = 467;
 constexpr int TEX_NODE_FLOOD_FILL_RANDOM_COLOR = 465;
 constexpr int TEX_NODE_FLOOD_FILL_GRADIENT = 466;
@@ -115,12 +125,15 @@ constexpr int TEX_NODE_MODERN_MAGIC = 607;
 constexpr int TEX_NODE_MODERN_BRICK = 608;
 constexpr int TEX_NODE_MODERN_CHECKER = 609;
 constexpr int TEX_NODE_MODERN_VECTORMATH = 610;
-constexpr int TEX_NODE_MODERN_MAX = 611;
+constexpr int TEX_NODE_MODERN_SWITCH = 611;
+constexpr int TEX_NODE_MODERN_MIX = 612;
+constexpr int TEX_NODE_MODERN_MAX = 613;
 }  // namespace
 #else
 #  include "BKE_node_legacy_types.hh"
 
 /* Guard the standalone mirror used by the GPU01 tests against drift. */
+static_assert(SH_NODE_VALUE == 102);
 static_assert(TEX_NODE_OUTPUT == 401);
 static_assert(TEX_NODE_CHECKER == 402);
 static_assert(TEX_NODE_TEXTURE == 403);
@@ -188,10 +201,19 @@ static_assert(TEX_NODE_FLOOD_FILL_RANDOM_COLOR == 465);
 static_assert(TEX_NODE_FLOOD_FILL_GRADIENT == 466);
 static_assert(TEX_NODE_PATTERN_MAKER == 469);
 static_assert(TEX_NODE_HEIGHT_TO_NORMAL == 470);
-static_assert(TEX_NODE_HEIGHT_TO_AO == 471);
+static_assert(TEX_NODE_VALUE_TO_AO == 471);
+static_assert(TEX_NODE_NORMAL_TO_AO == 477);
+static_assert(TEX_NODE_UVMAP == 478);
 static_assert(TEX_NODE_NORMAL_TO_HEIGHT == 472);
 static_assert(TEX_NODE_NORMAL_FORMAT_CONVERT == 473);
 static_assert(TEX_NODE_VALUE_TO_NORMAL == 474);
+static_assert(TEX_NODE_CONST_BOOLEAN == 479);
+static_assert(TEX_NODE_CONST_COLOR == 480);
+static_assert(TEX_NODE_CONST_INT == 481);
+static_assert(TEX_NODE_CONST_MENU == 482);
+static_assert(TEX_NODE_CONST_STRING == 483);
+static_assert(TEX_NODE_CONST_VALUE == 484);
+static_assert(TEX_NODE_CONST_VECTOR == 485);
 static_assert(TEX_NODE_PROC == 500);
 static_assert(TEX_NODE_PROC_MAX == 600);
 static_assert(TEX_NODE_MODERN_FIRST == 601);
@@ -205,7 +227,9 @@ static_assert(TEX_NODE_MODERN_MAGIC == 607);
 static_assert(TEX_NODE_MODERN_BRICK == 608);
 static_assert(TEX_NODE_MODERN_CHECKER == 609);
 static_assert(TEX_NODE_MODERN_VECTORMATH == 610);
-static_assert(TEX_NODE_MODERN_MAX == 611);
+static_assert(TEX_NODE_MODERN_SWITCH == 611);
+static_assert(TEX_NODE_MODERN_MIX == 612);
+static_assert(TEX_NODE_MODERN_MAX == 613);
 #endif
 
 namespace blender::tex_gpu_graph {
@@ -434,6 +458,7 @@ OpClassInfo classify_node(const int type_id)
   switch (type_id) {
     /* Procedural and coordinate sources: pure functions of the implicit coordinate. */
     case TEX_NODE_COORD:
+    case TEX_NODE_UVMAP:
     case TEX_NODE_CHECKER:
     case TEX_NODE_BRICKS:
     case TEX_NODE_TEXTURE:
@@ -445,6 +470,7 @@ OpClassInfo classify_node(const int type_id)
       return pointwise(true);
 
     /* Values computed pointwise from sockets only. */
+    case SH_NODE_VALUE:
     case TEX_NODE_MATH:
     case TEX_NODE_MIX_RGB:
     case TEX_NODE_RGBTOBW:
@@ -665,11 +691,16 @@ OpClassInfo classify_node(const int type_id)
       return info;
     }
 
-    /* Height to AO (PBR03): Radius is a socket value, so the Height image is materialized
+    /* Value to AO (PBR03): Radius is a socket value, so the Value image is materialized
      * whole and the directional horizon sampler taps it bilinearly with the GPU04 border rules
-     * (Repeat when Tileable, Extend otherwise). Normal/Radius/Strength/Bias are read at the
+     * (Repeat when Tileable, Extend otherwise). Radius/Strength/Bias are read at the
      * pixel center. */
-    case TEX_NODE_HEIGHT_TO_AO: {
+    case TEX_NODE_VALUE_TO_AO:
+    /* Normal to AO (PBR10): Radius is a socket value, so the Normal image is materialized
+     * whole and the directional horizon integrator taps it bilinearly with the GPU04 border
+     * rules (Repeat when Tileable, Extend otherwise). Radius/Strength/Bias are read at the
+     * pixel center. */
+    case TEX_NODE_NORMAL_TO_AO: {
       OpClassInfo info;
       info.cls = OpClass::Global;
       info.radius = RADIUS_NONE;
@@ -703,6 +734,23 @@ OpClassInfo classify_node(const int type_id)
       info.cls = OpClass::Global;
       info.radius = RADIUS_NONE;
       return info;
+    }
+
+    /* Switch only combines its explicit sockets, never the implicit coordinate. */
+    case TEX_NODE_MODERN_SWITCH:
+    case TEX_NODE_MODERN_MIX: {
+      return pointwise(false);
+    }
+
+    /* Constant inputs evaluate literal output values, independent of the implicit coordinate. */
+    case TEX_NODE_CONST_BOOLEAN:
+    case TEX_NODE_CONST_COLOR:
+    case TEX_NODE_CONST_INT:
+    case TEX_NODE_CONST_MENU:
+    case TEX_NODE_CONST_STRING:
+    case TEX_NODE_CONST_VALUE:
+    case TEX_NODE_CONST_VECTOR: {
+      return pointwise(false);
     }
 
     default:

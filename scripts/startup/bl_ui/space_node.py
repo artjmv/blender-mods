@@ -1191,6 +1191,7 @@ class NODE_PT_node_tree_properties(Panel):
 
         data = group.asset_data if group.asset_data else group
         col.textbox(data, "description", placeholder="Description")
+        col.prop(group, "add_menu_path", placeholder="Group")
 
         if not group.bl_use_group_interface:
             return

@@ -79,6 +79,7 @@ static void node_register()
 {
   static bke::bNodeType ntype;
   sh_geo_node_type_base(&ntype, "NodeJoinBundle"_ustr);
+  ntype.poll = common_or_texture_poll_default;
   ntype.ui_name = "Join Bundle";
   ntype.ui_description = "Join multiple bundles together";
   ntype.nclass = NODE_CLASS_CONVERTER;

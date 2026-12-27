@@ -163,7 +163,7 @@ void tex_profiler_node_begin(TexProfilerSession *session,
                              const char *name,
                              const char *type);
 /** End a node evaluation, accumulating self time and inclusive time (in milliseconds). */
-void tex_profiler_node_end(TexProfilerSession *session,
+double tex_profiler_node_end(TexProfilerSession *session,
                            const char *key,
                            double self_ms,
                            double inclusive_ms,
@@ -182,6 +182,14 @@ void tex_profiler_node_set_backend(TexProfilerSession *session,
                                    int backend,
                                    int fallback_reason,
                                    const char *fallback_text);
+/** Attribute time to a group node. All enclosing groups receive the cost of their inner
+ * node evaluations. */
+void tex_profiler_node_add_group_time(TexProfilerSession *session,
+                                      const char *key,
+                                      const char *name,
+                                      double ms,
+                                      int backend,
+                                      bool shared_cost);
 void tex_profiler_node_add_samples(TexProfilerSession *session,
                                    const char *key,
                                    int64_t samples,
@@ -238,7 +246,7 @@ void tex_profiler_flush_thread(TexProfilerSession *session);
 TexProfilerSession *tex_profiler_get_thread_session(void);
 /** Automatic per-thread CPU evaluation session (created on demand). */
 void tex_profiler_auto_node_begin(const char *key, const char *name, const char *type);
-void tex_profiler_auto_node_end(const char *key, int backend);
+double tex_profiler_auto_node_end(const char *key, int backend);
 
 /** Record a job (Viewer thumbnail, output materialization, Image Editor preview...). */
 void tex_profiler_job_event(TexProfilerSession *session,
@@ -266,6 +274,21 @@ typedef struct TexProfilerNodeScope {
 #include <string.h>
 
 namespace blender {
+
+struct TexProfilerGroup {
+  std::string key;
+  std::string name;
+};
+
+inline void tex_profiler_add_group_time(TexProfilerSession *session,
+                                        const TexProfilerGroup &group,
+                                        double ms,
+                                        int backend,
+                                        bool shared)
+{
+  tex_profiler_node_add_group_time(
+      session, group.key.c_str(), group.name.c_str(), ms, backend, shared);
+}
 
 /** High-resolution monotonic clock in milliseconds. */
 double tex_profiler_now_ms();
@@ -406,6 +429,12 @@ bool tex_profiler_node_lookup(const char *node_key,
                               TexProfilerNodeRow *r_row);
 /** Inclusive time of one node divided by the session total time, clamped to [0, 1]. */
 float tex_profiler_node_cost_ratio(const char *node_key, const char *tree_name);
+/** Fill the metrics for a group node from the rows recorded for its hierachical group key. */
+bool tex_profiler_group_node_lookup(int node_identifier,
+                                    const char *tree_name,
+                                    TexProfilerNodeRow *r_row);
+/** Inclusive time of a group node divided by the session total time, clamped to [0, 1]. */
+float tex_profiler_group_node_cost_ratio(int node_identifier, const char *tree_name);
 bool tex_profiler_export_json(const char *path, char *r_error, size_t error_size);
 bool tex_profiler_export_csv(const char *path, char *r_error, size_t error_size);
 /** Map a [0..1] cost ratio to a green->yellow->red UI color. */

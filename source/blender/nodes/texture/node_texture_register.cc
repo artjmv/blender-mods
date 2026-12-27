@@ -23,6 +23,7 @@ void register_texture_nodes()
   register_node_type_tex_checker();
   register_node_type_tex_combine_color();
   register_node_type_tex_coord();
+  register_node_type_tex_uvmap();
   register_node_type_tex_curve_rgb();
   register_node_type_tex_curve_time();
   register_node_type_tex_distance();
@@ -36,7 +37,7 @@ void register_texture_nodes()
   register_node_type_tex_height_blend();
   register_node_type_tex_height_to_normal();
   register_node_type_tex_value_to_normal();
-  register_node_type_tex_height_to_ao();
+  register_node_type_tex_value_to_ao();
   register_node_type_tex_normal_to_height();
   register_node_type_tex_pattern();
   register_node_type_tex_pattern_maker();
@@ -66,6 +67,15 @@ void register_texture_nodes()
   register_node_type_tex_modern_vector_math();
   register_node_type_tex_modern_wave();
   register_node_type_tex_modern_white_noise();
+  register_node_type_tex_switch();
+  register_node_type_tex_mix();
+  register_node_type_tex_const_boolean();
+  register_node_type_tex_const_color();
+  register_node_type_tex_const_int();
+  register_node_type_tex_const_menu();
+  register_node_type_tex_const_string();
+  register_node_type_tex_const_value();
+  register_node_type_tex_const_vector();
   register_node_type_tex_output();
   register_node_type_tex_proc_blend();
   register_node_type_tex_proc_clouds();
@@ -96,6 +106,7 @@ void register_texture_nodes()
   register_node_type_tex_edge_wear();
   register_node_type_tex_curvature();
   register_node_type_tex_normal_to_curvature();
+  register_node_type_tex_normal_to_ao();
   register_node_type_tex_flood_fill();
   register_node_type_tex_flood_fill_random_color();
   register_node_type_tex_flood_fill_gradient();

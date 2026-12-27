@@ -42,6 +42,7 @@ set(SRC
   nodes/node_texture_combine_color.cc
   nodes/node_texture_common.cc
   nodes/node_texture_coord.cc
+  nodes/node_texture_uvmap.cc
   nodes/node_texture_curves.cc
   nodes/node_texture_distance.cc
   nodes/node_texture_color_adjust.cc
@@ -52,7 +53,8 @@ set(SRC
   nodes/node_texture_value_range.cc
   nodes/node_texture_height_blend.cc
   nodes/node_texture_height_to_normal.cc
-  nodes/node_texture_height_to_ao.cc
+  nodes/node_texture_value_to_ao.cc
+  nodes/node_texture_normal_to_ao.cc
   nodes/node_texture_normal_to_height.cc
   nodes/node_texture_gpu_test.cc
   nodes/node_texture_curve_vector.cc
@@ -63,6 +65,8 @@ set(SRC
   nodes/node_texture_image_output.cc
   nodes/node_texture_invert.cc
   nodes/node_texture_math.cc
+  nodes/node_texture_mix.cc
+  nodes/node_texture_constants.cc
   nodes/node_texture_mixRgb.cc
   nodes/node_texture_modern.cc
   nodes/node_texture_normal_intensity.cc
@@ -79,6 +83,7 @@ set(SRC
   nodes/node_texture_separate_color.cc
   nodes/node_texture_shape.cc
   nodes/node_texture_random_transform.cc
+  nodes/node_texture_switch.cc
   nodes/node_texture_texture.cc
   nodes/node_texture_translate.cc
   nodes/node_texture_valToRgb.cc
@@ -131,7 +136,8 @@ set(SRC
   node_texture_flood_fill_random_color_math.hh
   node_texture_flood_fill_gradient_math.hh
   node_texture_height_to_normal_math.hh
-  node_texture_height_to_ao_math.hh
+  node_texture_value_to_ao_math.hh
+  node_texture_normal_to_ao_math.hh
   node_texture_normal_to_height_math.hh
   node_texture_normal_blend_math.hh
   node_texture_normal_combine_math.hh

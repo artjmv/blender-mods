@@ -7,6 +7,7 @@
  */
 
 #include "BLI_linear_allocator.hh"
+#include "BLI_string.hh"
 
 #include "BLT_translation.hh"
 
@@ -1346,6 +1347,32 @@ static void rna_NodeTree_bl_description_set(PointerRNA *ptr, const char *value)
   bNodeTree *node = ptr->data_as<bNodeTree>();
   bke::bNodeTreeType *ntype = node->typeinfo;
   ntype->ui_description = value;
+}
+
+/** Default Add/Swap menu category for node groups without a custom path. */
+static constexpr const char *DEFAULT_ADD_MENU_PATH = "Group";
+
+static void rna_NodeTree_add_menu_path_get(PointerRNA *ptr, char *value)
+{
+  const bNodeTree *ntree = ptr->data_as<bNodeTree>();
+  const char *path = ntree->add_menu_path[0] == '\0' ? DEFAULT_ADD_MENU_PATH :
+                                                       ntree->add_menu_path;
+  strcpy(value, path);
+}
+
+static int rna_NodeTree_add_menu_path_length(PointerRNA *ptr)
+{
+  const bNodeTree *ntree = ptr->data_as<bNodeTree>();
+  if (ntree->add_menu_path[0] == '\0') {
+    return strlen(DEFAULT_ADD_MENU_PATH);
+  }
+  return strlen(ntree->add_menu_path);
+}
+
+static void rna_NodeTree_add_menu_path_set(PointerRNA *ptr, const char *value)
+{
+  bNodeTree *ntree = ptr->data_as<bNodeTree>();
+  BLI_strncpy(ntree->add_menu_path, value, sizeof(ntree->add_menu_path));
 }
 
 static void rna_NodeTree_debug_lazy_function_graph(bNodeTree *tree,
@@ -4673,6 +4700,17 @@ static void rna_def_nodetree(BlenderRNA *brna)
       .label("Description")
       .description("Description of the node tree")
       .update(NC_NODE | ND_DISPLAY, "rna_NodeTree_update_asset");
+
+  srna.add_string("add_menu_path")
+      .sdna("add_menu_path")
+      .maxlength(sizeof(bNodeTree::add_menu_path))
+      .funcs("rna_NodeTree_add_menu_path_get",
+             "rna_NodeTree_add_menu_path_length",
+             "rna_NodeTree_add_menu_path_set")
+      .label("Add Menu Path")
+      .description(
+          "Category path of the node group in the Add and Swap node menus, with categories "
+          "separated by '/'. The default 'Group' keeps the group in the Group category");
 
   /* AnimData */
   rna_def_animdata_common(srna);

@@ -737,7 +737,8 @@ class NodeTreeMainUpdater {
         }
       }
       result.interface_changed |= (ntree.runtime->changed_flag &
-                                   (NTREE_CHANGED_REMOVED_NODE | NTREE_CHANGED_ANY)) != 0;
+                                   (NTREE_CHANGED_LINK | NTREE_CHANGED_REMOVED_NODE |
+                                    NTREE_CHANGED_ANY)) != 0;
       ntreeTexCheckCyclics(&ntree);
     }
 

@@ -325,6 +325,7 @@ static void node_register()
   static bke::bNodeType ntype;
 
   common_node_type_base(&ntype, "NodeSeparateBundle"_ustr, NODE_SEPARATE_BUNDLE);
+  ntype.poll = common_or_texture_poll_default;
   ntype.ui_name = "Separate Bundle";
   ntype.ui_description = "Split a bundle into multiple sockets.";
   ntype.nclass = NODE_CLASS_CONVERTER;

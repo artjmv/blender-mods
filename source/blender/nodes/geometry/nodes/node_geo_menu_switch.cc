@@ -6,6 +6,7 @@
 
 #include "node_geometry_util.hh"
 #include "shader/node_shader_util.hh"
+#include "texture/node_texture_util.hh"
 
 #include "DNA_node_types.h"
 
@@ -633,6 +634,63 @@ static Span<EnumPropertyItem> data_type_items_callback(bContext * /*C*/,
       r_items);
 }
 
+static int menu_socket_selected_identifier(const bNodeSocket &socket)
+{
+  const bNodeSocket *current = &socket;
+  int depth = 0;
+  while (current->link != nullptr && depth++ < 64) {
+    const bNodeSocket *from = current->link->fromsock;
+    if (from == nullptr || from->type != SOCK_MENU) {
+      break;
+    }
+    current = from;
+  }
+  const auto *value = static_cast<const bNodeSocketValueMenu *>(current->default_value);
+  return value != nullptr ? value->value : 0;
+}
+
+static void menu_switch_tex_value(float *out,
+                                  TexParams *params,
+                                  bNode *node,
+                                  bNodeStack **in,
+                                  short thread)
+{
+  const eNodeSocketDatatype out_type = node->outputs.first() ?
+                                           eNodeSocketDatatype(node->outputs.first()->type) :
+                                           SOCK_FLOAT;
+  const NodeMenuSwitch &storage = node_storage(*node);
+  if (!ELEM(out_type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA) ||
+      node->inputs.is_empty())
+  {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    return;
+  }
+  const int selected = menu_socket_selected_identifier(node->input_socket(0));
+  const Span<NodeEnumItem> items = storage.enum_definition.items();
+  for (const int i : items.index_range()) {
+    if (items[i].identifier == selected) {
+      tex_input_channel(out, in[1 + i], out_type, params, thread);
+      return;
+    }
+  }
+  out[0] = out[1] = out[2] = out[3] = 0.0f;
+}
+
+static void menu_switch_tex_exec(void *data,
+                                 int /*thread*/,
+                                 bNode *node,
+                                 bNodeExecData *execdata,
+                                 bNodeStack **in,
+                                 bNodeStack **out)
+{
+  tex_output(node,
+             execdata,
+             in,
+             out[0],
+             menu_switch_tex_value,
+             static_cast<TexCallData *>(data));
+}
+
 static void node_rna(StructRNA *srna)
 {
   RNA_def_node_enum(srna,
@@ -667,6 +725,8 @@ static void register_node()
   ntype.blend_data_read_storage_content = node_blend_read;
   ntype.internally_linked_input = node_internally_linked_input;
   ntype.get_compositor_operation = get_compositor_operation;
+  ntype.poll = common_or_texture_poll_default;
+  ntype.exec_fn = menu_switch_tex_exec;
   bke::node_register_type(ntype);
 
   node_rna(ntype.rna_ext.srna);

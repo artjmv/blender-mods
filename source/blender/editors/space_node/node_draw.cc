@@ -674,7 +674,7 @@ static void determine_visible_panels_impl_recursive(const bNode &node,
   }
   r_result[panel_decl.index] = true;
   const bNodePanelState &panel_state = node.panel_states_array[panel_decl.index];
-  if (panel_state.is_collapsed()) {
+  if (panel_decl.is_collapsible && panel_state.is_collapsed()) {
     /* The sub-panels can't be visible if this panel is collapsed. */
     return;
   }
@@ -772,7 +772,7 @@ static void add_flat_items_for_panel(bNode &node,
   r_items.append({header_item});
 
   const bNodePanelState &panel_state = node.panel_states_array[panel_decl.index];
-  if (panel_state.is_collapsed()) {
+  if (panel_decl.is_collapsible && panel_state.is_collapsed()) {
     return;
   }
   r_items.append({flat_item::PanelContentBegin{&panel_decl}});
@@ -1044,7 +1044,7 @@ static void update_collapsed_sockets_recursive(bNode &node,
                                                const nodes::PanelDeclaration &panel_decl)
 {
   const bNodePanelState &panel_state = node.panel_states_array[panel_decl.index];
-  if (panel_state.is_collapsed()) {
+  if (panel_decl.is_collapsible && panel_state.is_collapsed()) {
     mark_sockets_collapsed_recursive(node, node_left_x, panel_decl, panel_decl);
     return;
   }
@@ -2111,45 +2111,48 @@ static void node_draw_panels(bNodeTree &ntree, const bNode &node, ui::Block &blo
                               *panel_runtime.header_center_y + NODE_DYS};
     block_emboss_set(&block, ui::EmbossType::None);
 
-    /* Invisible button covering the entire header for collapsing/expanding. */
-    const int header_but_margin = NODE_MARGIN_X / 3;
-    ui::Button *toggle_action_but = uiDefIconBut(
-        &block,
-        ui::ButtonType::ButToggle,
-        ICON_NONE,
-        header_rect.xmin + header_but_margin,
-        header_rect.ymin,
-        std::max(int(header_rect.xmax - header_rect.xmin - 2 * header_but_margin), 0),
-        header_rect.ymax - header_rect.ymin,
-        nullptr,
-        0.0f,
-        0.0f,
-        panel_decl.description.c_str());
-    button_flag_disable(toggle_action_but, ui::BUT_UNDO);
-    button_func_pushed_state_set(toggle_action_but, [&panel_state](const ui::Button &) {
-      return panel_state.is_collapsed();
-    });
-    button_func_set(toggle_action_but,
-                    node_panel_toggle_button_cb,
-                    const_cast<bNodePanelState *>(&panel_state),
-                    &ntree);
-
-    /* Collapse/expand icon. */
-    const int but_size = U.widget_unit * 0.8f;
-    const int but_padding = NODE_MARGIN_X / 4;
+    const bool is_collapsible = panel_decl.is_collapsible;
     int offsetx = draw_bounds.xmin + (NODE_MARGIN_X / 3);
-    uiDefIconBut(&block,
-                 ui::ButtonType::Label,
-                 panel_state.is_collapsed() ? ICON_RIGHTARROW : ICON_DOWNARROW_HLT,
-                 offsetx,
-                 *panel_runtime.header_center_y - but_size / 2,
-                 but_size,
-                 but_size,
-                 nullptr,
-                 0.0f,
-                 0.0f,
-                 "");
-    offsetx += but_size + but_padding;
+    if (is_collapsible) {
+      /* Invisible button covering the entire header for collapsing/expanding. */
+      const int header_but_margin = NODE_MARGIN_X / 3;
+      ui::Button *toggle_action_but = uiDefIconBut(
+          &block,
+          ui::ButtonType::ButToggle,
+          ICON_NONE,
+          header_rect.xmin + header_but_margin,
+          header_rect.ymin,
+          std::max(int(header_rect.xmax - header_rect.xmin - 2 * header_but_margin), 0),
+          header_rect.ymax - header_rect.ymin,
+          nullptr,
+          0.0f,
+          0.0f,
+          panel_decl.description.c_str());
+      button_flag_disable(toggle_action_but, ui::BUT_UNDO);
+      button_func_pushed_state_set(toggle_action_but, [&panel_state](const ui::Button &) {
+        return panel_state.is_collapsed();
+      });
+      button_func_set(toggle_action_but,
+                      node_panel_toggle_button_cb,
+                      const_cast<bNodePanelState *>(&panel_state),
+                      &ntree);
+
+      /* Collapse/expand icon. */
+      const int but_size = U.widget_unit * 0.8f;
+      const int but_padding = NODE_MARGIN_X / 4;
+      uiDefIconBut(&block,
+                   ui::ButtonType::Label,
+                   panel_state.is_collapsed() ? ICON_RIGHTARROW : ICON_DOWNARROW_HLT,
+                   offsetx,
+                   *panel_runtime.header_center_y - but_size / 2,
+                   but_size,
+                   but_size,
+                   nullptr,
+                   0.0f,
+                   0.0f,
+                   "");
+      offsetx += but_size + but_padding;
+    }
 
     block_emboss_set(&block, ui::EmbossType::Emboss);
 
@@ -2635,14 +2638,27 @@ static Vector<NodeExtraInfoRow> node_get_extra_info(const bContext &C,
     {
       return rows;
     }
-    char key[32];
-    BLI_snprintf(key, sizeof(key), "node:%d", node.identifier);
     const char *tree_name = snode.edittree->id.name;
     TexProfilerNodeRow stats = {};
-    if (!tex_profiler_node_lookup(key, tree_name, &stats)) {
+    float ratio = 0.0f;
+    bool found;
+    if (node.is_group()) {
+      found = tex_profiler_group_node_lookup(node.identifier, tree_name, &stats);
+      if (found) {
+        ratio = tex_profiler_group_node_cost_ratio(node.identifier, tree_name);
+      }
+    }
+    else {
+      char key[32];
+      BLI_snprintf(key, sizeof(key), "node:%d", node.identifier);
+      found = tex_profiler_node_lookup(key, tree_name, &stats);
+      if (found) {
+        ratio = tex_profiler_node_cost_ratio(key, tree_name);
+      }
+    }
+    if (!found) {
       return rows;
     }
-    const float ratio = tex_profiler_node_cost_ratio(key, tree_name);
     std::array<unsigned char, 4> heat_color;
     if (show_heatmap) {
       tex_profiler_cost_color(ratio, heat_color.data());

@@ -32,6 +32,7 @@
 
 #include "NOD_texture.h"
 
+#include "node_texture_blur_math.hh"
 #include "node_texture_profiler.hh"
 #include "node_texture_util.hh"
 #include "node_util.hh"
@@ -131,6 +132,77 @@ std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get(TexEvalCache *cache,
   return buffer;
 }
 
+std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get_or_local(
+    const TexParams *params,
+    bNode *node,
+    const TexEvalGridKind kind,
+    const int width,
+    const int height,
+    const int channels,
+    const TexEvalGridFill &fill)
+{
+  if (auto cached = tex_eval_grid_get(params->eval_cache,
+                                     node,
+                                     kind,
+                                     width,
+                                     height,
+                                     params->resolution_x,
+                                     params->resolution_y,
+                                     params->cfra,
+                                     params->co[2],
+                                     fill,
+                                     channels))
+  {
+    return cached;
+  }
+  if (tex_eval_is_cancelled() || width <= 0 || height <= 0 || channels <= 0) {
+    return nullptr;
+  }
+  auto buffer = std::make_shared<TexEvalGridBuffer>();
+  buffer->width = width;
+  buffer->height = height;
+  buffer->channels = channels;
+  buffer->values.assign(size_t(width) * size_t(height) * size_t(channels), 0.0f);
+  if (!fill(buffer->values)) {
+    return nullptr;
+  }
+  return buffer;
+}
+
+std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_materialize_rgba(const TexParams *params,
+                                                                    bNode *node,
+                                                                    bNodeStack *in,
+                                                                    const short thread,
+                                                                    const int width,
+                                                                    const int height)
+{
+  const TexEvalGridFill fill = [&](std::vector<float> &values) -> bool {
+    for (int py = 0; py < height; py++) {
+      if (tex_eval_is_cancelled()) {
+        return false;
+      }
+      for (int px = 0; px < width; px++) {
+        float co[3];
+        co[0] = texture_blur::grid_coordinate(px, width);
+        co[1] = texture_blur::grid_coordinate(py, height);
+        co[2] = params->co[2];
+        TexParams np = *params;
+        np.co = co;
+        np.previewco = co;
+        float rgba[4];
+        tex_input_rgba(rgba, in, &np, thread);
+        const size_t base = (size_t(py) * size_t(width) + size_t(px)) * 4;
+        for (int c = 0; c < 4; c++) {
+          values[base + c] = rgba[c];
+        }
+      }
+    }
+    return true;
+  };
+  return tex_eval_grid_get_or_local(
+      params, node, TEX_EVAL_GRID_RGBA, width, height, 4, fill);
+}
+
 bool tex_node_poll_default(const bke::bNodeType * /*ntype*/,
                            const bNodeTree *ntree,
                            const char **r_disabled_hint)
@@ -152,6 +224,8 @@ void tex_node_type_base(bke::bNodeType *ntype,
   ntype->insert_link = node_insert_link_default;
 }
 
+thread_local std::vector<TexProfilerGroup> tex_profiler_cpu_groups;
+
 static void tex_call_delegate(TexDelegate *dg, float *out, TexParams *params, short thread)
 {
   if (tex_eval_is_cancelled()) {
@@ -171,7 +245,10 @@ static void tex_call_delegate(TexDelegate *dg, float *out, TexParams *params, sh
                                     params ? params->resolution_x : 0,
                                     params ? params->resolution_y : 0);
       dg->fn(out, params, dg->node, dg->in, thread);
-      tex_profiler_auto_node_end(key, TEX_PROF_BACKEND_CPU);
+      const double ms = tex_profiler_auto_node_end(key, TEX_PROF_BACKEND_CPU);
+      for (const auto &group : dg->profiler_groups) {
+        tex_profiler_add_group_time(prof_session, group, ms, TEX_PROF_BACKEND_CPU, false);
+      }
       return;
     }
     dg->fn(out, params, dg->node, dg->in, thread);
@@ -188,7 +265,7 @@ static void tex_input(float *out, int num, bNodeStack *in, TexParams *params, sh
   if (dg) {
     tex_call_delegate(dg, in->vec, params, thread);
 
-    if (in->hasoutput && in->sockettype == SOCK_FLOAT) {
+    if (in->hasoutput && ELEM(in->sockettype, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN)) {
       in->vec[1] = in->vec[2] = in->vec[0];
     }
   }
@@ -216,7 +293,7 @@ void tex_input_rgba(float *out, bNodeStack *in, TexParams *params, short thread)
 {
   tex_input(out, 4, in, params, thread);
 
-  if (in->hasoutput && in->sockettype == SOCK_FLOAT) {
+  if (in->hasoutput && ELEM(in->sockettype, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN)) {
     out[1] = out[2] = out[0];
     out[3] = 1;
   }
@@ -235,11 +312,18 @@ void tex_input_channel(float *out,
                        TexParams *params,
                        short thread)
 {
-  const eNodeSocketDatatype source_type = eNodeSocketDatatype(in->sockettype);
+  eNodeSocketDatatype source_type = eNodeSocketDatatype(in->sockettype);
+  if (ELEM(source_type, SOCK_INT, SOCK_BOOLEAN)) {
+    /* Integer and boolean sockets travel through the float stack as scalars. */
+    source_type = SOCK_FLOAT;
+  }
   float src[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   tex_input(src, 4, in, params, thread);
 
-  switch (target_type) {
+  const eNodeSocketDatatype normalized_target = ELEM(target_type, SOCK_INT, SOCK_BOOLEAN) ?
+                                                    SOCK_FLOAT :
+                                                    target_type;
+  switch (normalized_target) {
     case SOCK_FLOAT: {
       float value;
       if (source_type == SOCK_RGBA) {
@@ -247,6 +331,12 @@ void tex_input_channel(float *out,
       }
       else {
         value = src[0];
+      }
+      if (target_type == SOCK_INT) {
+        value = float(int(value));
+      }
+      else if (target_type == SOCK_BOOLEAN) {
+        value = (value != 0.0f) ? 1.0f : 0.0f;
       }
       out[0] = out[1] = out[2] = value;
       out[3] = 1.0f;
@@ -321,16 +411,21 @@ void tex_output(bNode *node,
     /* do not add a delegate if the node is muted */
     return;
   }
+  if (out == nullptr) {
+    /* Non-stack socket types (String, Menu). Their value lives on the socket default. */
+    return;
+  }
 
   if (!out->data) {
     /* Freed in tex_end_exec (node.cc) */
-    dg = MEM_new_zeroed<TexDelegate>("tex delegate");
+    dg = MEM_new<TexDelegate>("tex delegate");
     out->data = dg;
   }
   else {
     dg = static_cast<TexDelegate *>(out->data);
   }
 
+  dg->profiler_groups = tex_profiler_cpu_groups;
   dg->cdata = cdata;
   dg->fn = texfn;
   dg->node = node;

@@ -329,6 +329,20 @@ void blo_do_versions_504(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
     FOREACH_NODETREE_END;
   }
 
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 24)) {
+    /* Texture Viewer nodes gained their own preview resolution. Existing files keep inheriting the
+     * reference Output resolution, which is the zero-initialized storage default. */
+    FOREACH_NODETREE_BEGIN (bmain, ntree, id) {
+      for (bNode &node : ntree->nodes) {
+        if (node.type_legacy != TEX_NODE_VIEWER || node.storage != nullptr) {
+          continue;
+        }
+        node.storage = MEM_new<TexNodeViewer>(__func__);
+      }
+    }
+    FOREACH_NODETREE_END;
+  }
+
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 23)) {
     /* The selected classic output moved from each MTex consumer into the shared Tex resource and
      * is now stored as the persistent Output node identifier. Older files stored the execution

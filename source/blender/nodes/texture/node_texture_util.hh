@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "node_texture_profiler.hh"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -48,8 +50,11 @@ struct TexBevelField {
   int width = 0, height = 0;
   float threshold = 0;
   std::unique_ptr<std::once_flag[]> ready;
-  /* Signed horizontal offsets in pixels. Sign denotes foreground. */
-  std::vector<int> offsets;
+  /* Mask minus threshold per pixel (sign denotes foreground). */
+  std::vector<float> phi;
+  /* Distance in pixels from each pixel to the nearest horizontal contour crossing on its row;
+   * subpixel reconstruction of the mask/threshold isovalue. */
+  std::vector<float> row_dx;
 };
 
 /** One materialized intermediate grid (e.g. a filter node input or its edge field).
@@ -160,7 +165,32 @@ struct TexParams {
 
 using TexFn = void (*)(float *out, TexParams *params, bNode *node, bNodeStack **in, short thread);
 
+/** Same as #tex_eval_grid_get, but materializes a private grid when no shared evaluation cache
+ * is available (classic per-pixel callers). Returns null only when cancelled or the dimensions
+ * are invalid. */
+std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_get_or_local(
+    const TexParams *params,
+    bNode *node,
+    TexEvalGridKind kind,
+    int width,
+    int height,
+    int channels,
+    const TexEvalGridFill &fill);
+
+/** Materialize an RGBA input stack once per evaluation grid cell. Filter nodes that read the
+ * same upstream cells from many output pixels use this so the upstream graph is evaluated once
+ * per cell instead of once per tap. */
+std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_materialize_rgba(const TexParams *params,
+                                                                    bNode *node,
+                                                                    bNodeStack *in,
+                                                                    short thread,
+                                                                    int width,
+                                                                    int height);
+
+extern thread_local std::vector<TexProfilerGroup> tex_profiler_cpu_groups;
+
 struct TexDelegate {
+  std::vector<TexProfilerGroup> profiler_groups;
   TexCallData *cdata;
   TexFn fn;
   bNode *node;

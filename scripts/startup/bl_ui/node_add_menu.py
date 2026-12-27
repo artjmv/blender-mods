@@ -17,6 +17,22 @@ from bpy.app.translations import (
 )
 
 
+DEFAULT_GROUP_MENU_PATH = "Group"
+ROOT_MENU_PATH = "Root"
+
+# Child menus of custom node-group categories use a fixed pool of pre-registered
+# classes: menu classes cannot be registered while a menu is being drawn.
+CUSTOM_GROUP_MENU_POOL_SIZE = 128
+_custom_group_menu_classes = {}
+_custom_group_menu_pool = {"add": [], "swap": []}
+_custom_group_menu_free = {"add": [], "swap": []}
+
+
+def parse_group_menu_path(path):
+    """Splits a node group menu path such as 'Utilities/Logic' into its category names."""
+    return tuple(name for name in (part.strip() for part in path.split("/")) if name)
+
+
 def set_socket_default_value(settings, socket_identifier, socket_default_value):
     prop = settings.add()
     prop.name = "inputs[\"{:s}\"].default_value".format(socket_identifier)
@@ -342,6 +358,8 @@ class NodeMenu(Menu):
                 if group.library is not None:
                     has_non_local_groups = True
                     continue
+                if parse_group_menu_path(group.add_menu_path) != (DEFAULT_GROUP_MENU_PATH,):
+                    continue
                 local_groups.append(group)
 
             if has_non_local_groups:
@@ -352,6 +370,67 @@ class NodeMenu(Menu):
                 layout.separator()
                 for group in local_groups:
                     cls.draw_group(context, layout, group)
+
+    @classmethod
+    def draw_group_categories(cls, context, layout):
+        """Draws custom node group categories in the root Add/Swap menu."""
+        return cls.draw_group_category_entries(context, layout, ())
+
+    @classmethod
+    def draw_group_category_entries(cls, context, layout, path):
+        """Draws the node group sub-categories and node groups placed at `path`.
+
+        Returns True when at least one entry was drawn.
+        """
+        if context is None:
+            return False
+        node_tree = context.space_data.edit_tree
+        if node_tree is None:
+            return False
+
+        pathing_dict = group_menu_pathing_dict(cls, context)
+        show_hidden = context.preferences.show_hidden_ids
+
+        path_length = len(path)
+        groups = []
+        child_labels = []
+        for group in context.blend_data.node_groups:
+            if group.bl_idname != node_tree.bl_idname:
+                continue
+            if group.contains_tree(node_tree):
+                continue
+            if not show_hidden and group.name.startswith('.'):
+                continue
+            group_path = parse_group_menu_path(group.add_menu_path)
+            if group_path[:path_length] != path:
+                continue
+            if len(group_path) == path_length:
+                if path == (DEFAULT_GROUP_MENU_PATH,):
+                    # These groups are already listed by the default Group menu.
+                    continue
+                groups.append(group)
+                continue
+            child_label = group_path[path_length]
+            if child_label in child_labels:
+                continue
+            if "/".join((*path, child_label)) in pathing_dict:
+                # Built-in category: its own menu lists the matching groups and sub-categories.
+                continue
+            child_labels.append(child_label)
+
+        drew = bool(child_labels)
+        for child_label in child_labels:
+            menu_cls = custom_group_menu_class(cls, (*path, child_label))
+            if menu_cls is None:
+                continue
+            layout.menu(menu_cls.bl_idname, text=child_label)
+        if groups:
+            if drew:
+                layout.separator()
+            for group in groups:
+                cls.draw_group(context, layout, group)
+            drew = True
+        return drew
 
     @classmethod
     def draw_linked_groups(cls, context, layout):
@@ -480,6 +559,7 @@ class AddNodeMenu(NodeMenu):
 class SwapNodeMenu(NodeMenu):
     draw_assets = True
     # NOTE: Swap operators don't have a `use_transform` property, so defining it here has no effect.
+    use_transform = False
 
     main_operator_id = "node.swap_node"
     zone_operator_id = "node.swap_zone"
@@ -538,8 +618,81 @@ swap_base_pathing_dict = {
 }
 
 
+def group_menu_kind(menu_cls):
+    return "swap" if menu_cls.main_operator_id == SwapNodeMenu.main_operator_id else "add"
+
+
+def group_menu_pathing_dict(menu_cls, context):
+    """Returns the built-in menu path dictionary of the editor the menu is drawn in."""
+    pathing_dict = getattr(menu_cls, "pathing_dict", None)
+    if pathing_dict is not None:
+        return pathing_dict
+
+    tree_type = context.space_data.tree_type
+    if tree_type.endswith("NodeTree"):
+        prefix = tree_type[:-len("NodeTree")].lower()
+        root_idname = "NODE_MT_{:s}_node_{:s}_all".format(prefix, group_menu_kind(menu_cls))
+        root_cls = getattr(bpy.types, root_idname, None)
+        if root_cls is not None:
+            pathing_dict = getattr(root_cls, "pathing_dict", None)
+            if pathing_dict is not None:
+                return pathing_dict
+    return {}
+
+
+def make_custom_group_menu_pool():
+    """Creates the pre-registered menu classes reused for custom group categories."""
+    for kind, template in (("add", AddNodeMenu), ("swap", SwapNodeMenu)):
+        pool = []
+        free = []
+        for index in range(CUSTOM_GROUP_MENU_POOL_SIZE):
+            bl_idname = "NODE_MT_node_group_{:s}_dyn_{:03d}".format(kind, index)
+
+            def draw(self, context):
+                self.draw_group_category_entries(context, self.layout, self.group_menu_path)
+
+            menu_cls = type(bl_idname, (template,), {
+                "bl_idname": bl_idname,
+                "bl_label": "",
+                "group_menu_path": (),
+                "draw": draw,
+            })
+            pool.append(menu_cls)
+            free.append(index)
+        free.reverse()
+        _custom_group_menu_pool[kind] = pool
+        _custom_group_menu_free[kind] = free
+
+
+def custom_group_menu_class(menu_cls, segments):
+    """Returns a menu class drawing the custom node group categories of `segments`."""
+    kind = group_menu_kind(menu_cls)
+    key = (kind, segments)
+    custom_cls = _custom_group_menu_classes.get(key)
+    if custom_cls is not None:
+        return custom_cls
+
+    free = _custom_group_menu_free[kind]
+    if not free:
+        return None
+    custom_cls = _custom_group_menu_pool[kind][free.pop()]
+    custom_cls.group_menu_path = segments
+    custom_cls.bl_label = segments[-1]
+    _custom_group_menu_classes[key] = custom_cls
+    return custom_cls
+
+
 def generate_menu(bl_idname: str, template: Menu, layout_base: Menu, pathing_dict: dict = None):
-    return type(bl_idname, (template, layout_base), {"bl_idname": bl_idname, "pathing_dict": pathing_dict})
+    menu_cls = type(bl_idname, (template, layout_base), {"bl_idname": bl_idname, "pathing_dict": pathing_dict})
+
+    def draw(self, context):
+        layout_base.draw(self, context)
+        menu_path = menu_cls.menu_path if hasattr(menu_cls, "menu_path") else menu_cls.bl_label
+        if menu_path != ROOT_MENU_PATH:
+            menu_cls.draw_group_category_entries(context, self.layout, parse_group_menu_path(menu_path))
+
+    menu_cls.draw = draw
+    return menu_cls
 
 
 def generate_menus(menus: dict, template: Menu, base_dict: dict):
@@ -595,6 +748,9 @@ classes = (
         layout_base=NODE_MT_layout_base,
         pathing_dict=swap_base_pathing_dict),
 )
+
+make_custom_group_menu_pool()
+classes += tuple(_custom_group_menu_pool["add"]) + tuple(_custom_group_menu_pool["swap"])
 
 if __name__ == "__main__":  # only for live edit.
     from bpy.utils import register_class

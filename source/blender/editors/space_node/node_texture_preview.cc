@@ -99,6 +99,17 @@ static bool node_is_valid_viewer(const bNode *node, const int identifier)
          node->type_legacy == TEX_NODE_VIEWER;
 }
 
+static int active_selected_viewer_id(bNodeTree &ntree)
+{
+  const bNode *active = bke::node_get_active(ntree);
+  if (active == nullptr || active->type_legacy != TEX_NODE_VIEWER ||
+      !active->is_selected() || active->is_muted())
+  {
+    return 0;
+  }
+  return active->identifier;
+}
+
 void texture_viewer_previews_begin_draw(SpaceNode &snode, bNodeTree &ntree)
 {
   if (ntree.type != NTREE_TEXTURE) {
@@ -116,6 +127,8 @@ void texture_viewer_previews_begin_draw(SpaceNode &snode, bNodeTree &ntree)
     previews.entries.clear();
     previews.source_uid = source_uid;
     previews.reference_output_id = 0;
+    previews.active_viewer_id = 0;
+    previews.cancel_stale_job = false;
   }
 
   /* Drop previews of nodes that are gone or belong to another tree. */
@@ -137,14 +150,29 @@ void texture_viewer_previews_begin_draw(SpaceNode &snode, bNodeTree &ntree)
     }
     previews.entries.remove(identifier);
   }
+
+  const int active_viewer = active_selected_viewer_id(ntree);
+  if (previews.active_viewer_id != active_viewer) {
+    bool invalidated = false;
+    for (const auto &item : previews.entries.items()) {
+      if (item.key != active_viewer && item.value.pending_key != 0) {
+        if (TextureViewerPreviewEntry *entry = previews.entries.lookup_ptr(item.key)) {
+          entry->pending_key = 0;
+          entry->pending_token = 0;
+          invalidated = true;
+        }
+      }
+    }
+    previews.active_viewer_id = active_viewer;
+    if (invalidated) {
+      previews.cancel_stale_job = true;
+    }
+  }
   previews.requested_viewers.clear();
   previews.changed = false;
 }
 
-void texture_viewer_reference_resolution(const SpaceNode &snode,
-                                         bNodeTree &ntree,
-                                         int &width,
-                                         int &height)
+static const bNode *reference_output_resolve(const SpaceNode &snode, bNodeTree &ntree)
 {
   TextureViewerPreviews &previews = previews_ensure(snode);
   Tex *tex = texture_from_space_node(snode, &ntree);
@@ -171,9 +199,27 @@ void texture_viewer_reference_resolution(const SpaceNode &snode,
     reference_output = ntreeTexDefaultOutput(&ntree);
     previews.reference_output_id = reference_output != nullptr ? reference_output->identifier : 0;
   }
-  ntreeTexOutputResolution(reference_output, width, height);
+  return reference_output;
+}
+
+void texture_viewer_reference_resolution(const SpaceNode &snode,
+                                         bNodeTree &ntree,
+                                         int &width,
+                                         int &height)
+{
+  TextureViewerPreviews &previews = previews_ensure(snode);
+  ntreeTexOutputResolution(reference_output_resolve(snode, ntree), width, height);
   previews.reference_width = width;
   previews.reference_height = height;
+}
+
+void texture_viewer_node_resolution(const SpaceNode &snode,
+                                    bNodeTree &ntree,
+                                    const bNode &node,
+                                    int &width,
+                                    int &height)
+{
+  ntreeTexViewerResolution(&node, reference_output_resolve(snode, ntree), width, height);
 }
 
 static void preview_thumbnail_size(const int ref_width,
@@ -201,6 +247,13 @@ void texture_viewer_preview_request(const bContext &C,
   if (ntree.type != NTREE_TEXTURE || node.type_legacy != TEX_NODE_VIEWER || node.is_muted()) {
     return;
   }
+  if (!node.is_selected()) {
+    return;
+  }
+  const bNode *active = bke::node_get_active(ntree);
+  if (active != &node || active->type_legacy != TEX_NODE_VIEWER || !active->is_selected()) {
+    return;
+  }
   if (!(snode.overlay.flag & SN_OVERLAY_SHOW_OVERLAYS) ||
       !(snode.overlay.flag & SN_OVERLAY_SHOW_PREVIEWS))
   {
@@ -211,10 +264,18 @@ void texture_viewer_preview_request(const bContext &C,
     return;
   }
   TextureViewerPreviews &previews = previews_ensure(snode);
-  int ref_width, ref_height;
-  texture_viewer_reference_resolution(snode, ntree, ref_width, ref_height);
+  int node_width, node_height;
+  texture_viewer_node_resolution(snode, ntree, node, node_width, node_height);
   int width, height;
-  preview_thumbnail_size(ref_width, ref_height, node.width, width, height);
+  if (ntreeTexViewerResolutionPinned(&node)) {
+    /* A pinned Viewer evaluates its branch at exactly the selected resolution and the thumbnail
+     * draws that buffer scaled to fit the node. */
+    width = node_width;
+    height = node_height;
+  }
+  else {
+    preview_thumbnail_size(node_width, node_height, node.width, width, height);
+  }
 
   const Scene *scene = CTX_data_scene(&C);
   const int cfra = scene != nullptr ? scene->r.cfra : 1;
@@ -226,8 +287,6 @@ void texture_viewer_preview_request(const bContext &C,
   key = preview_mix(key, uint64_t(cfra));
   key = preview_mix(key, uint64_t(width));
   key = preview_mix(key, uint64_t(height));
-  key = preview_mix(key, uint64_t(ref_width));
-  key = preview_mix(key, uint64_t(ref_height));
   key = preview_mix(key, uint64_t(tex->flag & TEX_PRV_ALPHA));
 
   TextureViewerPreviewEntry *entry = previews.entries.lookup_ptr(node.identifier);
@@ -242,14 +301,17 @@ void texture_viewer_preview_request(const bContext &C,
     entry->ibuf = nullptr;
     entry->key = 0;
     entry->pending_key = 0;
+    entry->pending_token = 0;
     entry->tree_uid = tree_uid;
   }
   if (entry->key == key) {
     entry->pending_key = 0;
+    entry->pending_token = 0;
   }
   else {
     if (entry->pending_key != key) {
       entry->pending_key = key;
+      entry->pending_token = previews.next_request_token++;
       entry->request_width = width;
       entry->request_height = height;
       previews.changed = true;
@@ -273,16 +335,20 @@ struct InlinePreviewRequest {
   int width = 0;
   int height = 0;
   uint64_t key = 0;
+  uint64_t token = 0;
 };
 
 struct InlinePreviewResult {
   int node_id = 0;
   uint64_t key = 0;
+  uint64_t token = 0;
   ImBuf *ibuf = nullptr;
 };
 
 struct InlinePreviewJob {
   TextureViewerPreviews *previews = nullptr;
+  SpaceNode *snode = nullptr;
+  int tree_uid = 0;
   Tex *tex_copy = nullptr;
   Vector<Tex *> snapshot_copies;
   int cfra = 1;
@@ -397,8 +463,29 @@ static void inline_preview_startjob(void *customdata, wmJobWorkerStatus *worker_
     InlinePreviewResult &result = job->results.last();
     result.node_id = request.node_id;
     result.key = request.key;
+    result.token = request.token;
     result.ibuf = ibuf;
   }
+}
+
+static bool preview_target_is_active(const SpaceNode *snode,
+                                     const int tree_uid,
+                                     const int node_id)
+{
+  if (snode == nullptr || snode->runtime == nullptr) {
+    return false;
+  }
+  bNodeTree *ntree = snode->edittree;
+  if (ntree == nullptr || ntree->type != NTREE_TEXTURE ||
+      int(ntree->id.session_uid) != tree_uid)
+  {
+    return false;
+  }
+  const bNode *node = ntree->node_by_id(node_id);
+  const bNode *active = bke::node_get_active(*ntree);
+  return node != nullptr && node->type_legacy == TEX_NODE_VIEWER && node->is_selected() &&
+         !node->is_muted() && active == node && active->is_selected() &&
+         active->type_legacy == TEX_NODE_VIEWER;
 }
 
 static void inline_preview_completed(void *customdata)
@@ -409,7 +496,16 @@ static void inline_preview_completed(void *customdata)
   }
   for (InlinePreviewResult &result : job->results) {
     TextureViewerPreviewEntry *entry = job->previews->entries.lookup_ptr(result.node_id);
-    if (entry == nullptr || entry->pending_key != result.key) {
+    const bool is_active = preview_target_is_active(job->snode, job->tree_uid, result.node_id);
+    if (entry != nullptr && entry->pending_key == result.key &&
+        entry->pending_token == result.token && !is_active)
+    {
+      entry->pending_key = 0;
+      entry->pending_token = 0;
+    }
+    if (entry == nullptr || entry->tree_uid != job->tree_uid || !is_active ||
+        entry->pending_key != result.key || entry->pending_token != result.token)
+    {
       if (result.ibuf != nullptr) {
         IMB_freeImBuf(result.ibuf);
         result.ibuf = nullptr;
@@ -421,6 +517,8 @@ static void inline_preview_completed(void *customdata)
     }
     entry->ibuf = result.ibuf;
     entry->key = result.key;
+    entry->pending_key = 0;
+    entry->pending_token = 0;
     result.ibuf = nullptr;
   }
 }
@@ -439,8 +537,11 @@ static void inline_preview_canceled(void *customdata)
   }
   for (const InlinePreviewRequest &request : job->requests) {
     TextureViewerPreviewEntry *entry = job->previews->entries.lookup_ptr(request.node_id);
-    if (entry != nullptr && entry->pending_key == request.key) {
+    if (entry != nullptr && entry->pending_key == request.key &&
+        entry->pending_token == request.token)
+    {
       entry->pending_key = 0;
+      entry->pending_token = 0;
     }
   }
 }
@@ -457,6 +558,12 @@ void texture_viewer_previews_end_draw(const bContext &C,
     return;
   }
   wmWindowManager *wm = CTX_wm_manager(&C);
+  if (previews->cancel_stale_job) {
+    previews->cancel_stale_job = false;
+    if (wm != nullptr && WM_jobs_has_running(wm, &snode, WM_JOB_TYPE_TEXTURE_NODE_PREVIEW)) {
+      WM_jobs_stop_type(wm, &snode, WM_JOB_TYPE_TEXTURE_NODE_PREVIEW);
+    }
+  }
   if (previews->requested_viewers.is_empty()) {
     if (wm != nullptr && WM_jobs_has_running(wm, &snode, WM_JOB_TYPE_TEXTURE_NODE_PREVIEW)) {
       WM_jobs_stop_type(wm, &snode, WM_JOB_TYPE_TEXTURE_NODE_PREVIEW);
@@ -480,6 +587,7 @@ void texture_viewer_previews_end_draw(const bContext &C,
     request.width = entry->request_width;
     request.height = entry->request_height;
     request.key = entry->pending_key;
+    request.token = entry->pending_token;
   }
   previews->changed = false;
   if (requests.is_empty()) {
@@ -489,7 +597,10 @@ void texture_viewer_previews_end_draw(const bContext &C,
   if (tex == nullptr || !tex->use_nodes || tex->nodetree == nullptr || wm == nullptr) {
     for (const InlinePreviewRequest &request : requests) {
       if (TextureViewerPreviewEntry *entry = previews->entries.lookup_ptr(request.node_id)) {
-        entry->pending_key = 0;
+        if (entry->pending_key == request.key && entry->pending_token == request.token) {
+          entry->pending_key = 0;
+          entry->pending_token = 0;
+        }
       }
     }
     return;
@@ -499,7 +610,10 @@ void texture_viewer_previews_end_draw(const bContext &C,
   if (tex_copy == nullptr) {
     for (const InlinePreviewRequest &request : requests) {
       if (TextureViewerPreviewEntry *entry = previews->entries.lookup_ptr(request.node_id)) {
-        entry->pending_key = 0;
+        if (entry->pending_key == request.key && entry->pending_token == request.token) {
+          entry->pending_key = 0;
+          entry->pending_token = 0;
+        }
       }
     }
     return;
@@ -508,6 +622,8 @@ void texture_viewer_previews_end_draw(const bContext &C,
   tex_gpu_ensure_context();
   InlinePreviewJob *job = MEM_new<InlinePreviewJob>(__func__);
   job->previews = previews;
+  job->snode = &snode;
+  job->tree_uid = int(ntree.id.session_uid);
   job->tex_copy = tex_copy;
   job->snapshot_copies = std::move(snapshot_copies);
   job->cfra = scene != nullptr ? scene->r.cfra : 1;

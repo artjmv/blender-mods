@@ -919,27 +919,34 @@ static void node_texture_buts_viewer(ui::Layout &layout, bContext *C, PointerRNA
   {
     return;
   }
-  if (!(snode->overlay.flag & SN_OVERLAY_SHOW_OVERLAYS) ||
-      !(snode->overlay.flag & SN_OVERLAY_SHOW_PREVIEWS) || node->is_muted())
+  if ((snode->overlay.flag & SN_OVERLAY_SHOW_OVERLAYS) &&
+      (snode->overlay.flag & SN_OVERLAY_SHOW_PREVIEWS) && !node->is_muted())
   {
-    return;
-  }
-  int ref_width = 512, ref_height = 512;
-  ed::space_node::texture_viewer_reference_resolution(
-      *snode, *ntree, ref_width, ref_height);
-  float aspect = float(ref_width) / float(ref_height);
-  /* Keep the node compact for extreme output aspect ratios; the image is letterboxed. */
-  aspect = aspect < 0.5f ? 0.5f : (aspect > 2.0f ? 2.0f : aspect);
+    int preview_width = 512, preview_height = 512;
+    ed::space_node::texture_viewer_node_resolution(
+        *snode, *ntree, *node, preview_width, preview_height);
+    float aspect = float(preview_width) / float(preview_height);
+    /* Keep the node compact for extreme output aspect ratios; the image is letterboxed. */
+    aspect = aspect < 0.5f ? 0.5f : (aspect > 2.0f ? 2.0f : aspect);
 
-  const int tree_uid = int(ntree->id.session_uid);
-  const int node_id = node->identifier;
-  ui::Layout &col = layout.column(false);
-  col.preview(aspect, [tree_uid, node_id](const bContext *draw_ctx, rcti *rect) {
-    if (draw_ctx != nullptr && rect != nullptr) {
-      ed::space_node::texture_viewer_previews_draw(
-          *draw_ctx, *rect, tree_uid, node_id);
-    }
-  });
+    const int tree_uid = int(ntree->id.session_uid);
+    const int node_id = node->identifier;
+    ui::Layout &col = layout.column(false);
+    col.preview(aspect, [tree_uid, node_id](const bContext *draw_ctx, rcti *rect) {
+      if (draw_ctx != nullptr && rect != nullptr) {
+        ed::space_node::texture_viewer_previews_draw(
+            *draw_ctx, *rect, tree_uid, node_id);
+      }
+    });
+  }
+
+  layout.prop(ptr, "resolution", DEFAULT_FLAGS, "", ICON_NONE);
+  if (RNA_enum_get(ptr, "resolution") == -1) {
+    ui::Layout &col = layout.column(true);
+    col.prop(ptr, "resolution_x", DEFAULT_FLAGS, IFACE_("Width"), ICON_NONE);
+    col.prop(ptr, "resolution_y", DEFAULT_FLAGS, IFACE_("Height"), ICON_NONE);
+    col.prop(ptr, "resolution_lock", DEFAULT_FLAGS, IFACE_("Resolution Lock"), ICON_NONE);
+  }
 }
 
 static void node_texture_buts_combsep_color(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)

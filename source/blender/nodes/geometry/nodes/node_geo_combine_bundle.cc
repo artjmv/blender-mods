@@ -255,6 +255,7 @@ static void node_register()
   static bke::bNodeType ntype;
 
   common_node_type_base(&ntype, "NodeCombineBundle"_ustr, NODE_COMBINE_BUNDLE);
+  ntype.poll = common_or_texture_poll_default;
   ntype.ui_name = "Combine Bundle";
   ntype.ui_description = "Combine multiple socket values into one.";
   ntype.nclass = NODE_CLASS_CONVERTER;

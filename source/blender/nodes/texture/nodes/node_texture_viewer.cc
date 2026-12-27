@@ -34,6 +34,7 @@
 #include "node_exec.hh"
 #include "node_texture_profiler.hh"
 #include "node_texture_util.hh"
+#include "node_util.hh"
 
 namespace blender {
 
@@ -120,6 +121,10 @@ static void tex_state_collect_socket(const bNodeSocket &sock, uint64_t &hash)
       }
       break;
     }
+    case SOCK_MENU:
+      hash = tex_state_mix(hash, uint64_t(static_cast<const bNodeSocketValueMenu *>(
+                                      sock.default_value)->value));
+      break;
     default:
       break;
   }
@@ -173,7 +178,8 @@ static void tex_state_collect_storage(const bNode &node, uint64_t &hash)
   }
   /* Output node storage holds editor/output metadata (owned image pointer flags, names). Its
    * evaluated contract is hashed separately, and baking updates these fields without changing
-   * texture inputs. */
+   * texture inputs. A Viewer's own resolution only changes the preview buffer size, which is part
+   * of each consumer's cache key through its width and height. */
   if (STREQ(node.idname, "TextureNodeOutput") || STREQ(node.idname, "TextureNodeImageOutput") ||
       STREQ(node.idname, "TextureNodeViewer"))
   {
@@ -620,6 +626,40 @@ bool ntreeTexPreviewEval(Tex *tex,
   return true;
 }
 
+bool ntreeTexViewerResolutionPinned(const bNode *viewer)
+{
+  if (viewer == nullptr || viewer->type_legacy != TEX_NODE_VIEWER || viewer->storage == nullptr) {
+    return false;
+  }
+  return static_cast<const TexNodeViewer *>(viewer->storage)->resolution != 0;
+}
+
+void ntreeTexViewerResolution(const bNode *viewer,
+                              const bNode *reference_output,
+                              int &width,
+                              int &height)
+{
+  if (viewer != nullptr && viewer->type_legacy == TEX_NODE_VIEWER && viewer->storage != nullptr) {
+    const TexNodeViewer *storage = static_cast<const TexNodeViewer *>(viewer->storage);
+    if (storage->resolution != 0) {
+      ntreeTexResolveResolution(
+          storage->resolution, storage->custom_width, storage->custom_height, width, height);
+      return;
+    }
+  }
+  ntreeTexOutputResolution(reference_output, width, height);
+}
+
+static void init(bNodeTree * /*ntree*/, bNode *node)
+{
+  node->storage = MEM_new<TexNodeViewer>("TEX_viewer");
+}
+
+static void copy(bNodeTree *dest_ntree, bNode *dest_node, const bNode *src_node)
+{
+  node_copy_standard_storage<TexNodeViewer>(dest_ntree, dest_node, src_node);
+}
+
 void register_node_type_tex_viewer()
 {
   static bke::bNodeType ntype;
@@ -629,6 +669,9 @@ void register_node_type_tex_viewer()
   ntype.enum_name_legacy = "VIEWER";
   ntype.nclass = NODE_CLASS_OUTPUT;
   bke::node_type_socket_templates(&ntype, inputs, nullptr);
+  ntype.initfunc = init;
+  bke::node_type_storage(
+      ntype, "TexNodeViewer", node_free_standard_storage<TexNodeViewer>, copy);
   ntype.exec_fn = exec;
 
   ntype.no_muting = true;

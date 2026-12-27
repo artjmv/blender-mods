@@ -17,13 +17,17 @@
  * - GPU04 `node_texture_gpu_sampling.hh`: exposes the shared sampling GLSL library and the
  *   CPU reference sampler for GPU05 dispatch and validation.
  *
- * This is deliberately a bridge only: the existing `node_texture_gpu.cc` evaluator keeps its
- * current code path until GPU05 dispatch is implemented. No behavior of the current evaluator
- * changes because of this module.
+ * The module also owns `FlatGraph`: the single flattened view of the reachable node tree
+ * (groups expanded per instance, reroutes/muted nodes resolved, nested textures described).
+ * Both `build_plan_request` / `build_cache_request` and the `node_texture_gpu.cc`
+ * `ProgramBuilder` consume this flattened graph; there is no separate group/link walker.
  */
 
 #pragma once
 
+#include "node_texture_profiler.hh"
+
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -48,6 +52,81 @@ using tex_gpu_graph::ImageContract;
 using tex_gpu_graph::Plan;
 using tex_gpu_graph::PlanRequest;
 
+/** One resolved input of a flattened node, a target or a nested texture output.
+ *
+ * Groups are flattened into real nodes, reroutes/muted nodes are resolved to their real
+ * producer, and TextureNodeParameter nodes are kept as `Parameter` sources so the compiler can
+ * either emit a constant (compute/preview) or bind a shader parameter (material mode). */
+struct FlatBinding {
+  enum class Kind : uint8_t {
+    /** The constant default value of `const_socket`. */
+    Constant,
+    /** Output of the TextureNodeParameter node stored in `parameter`. */
+    Parameter,
+    /** Output `socket` of the flattened node `node`. */
+    Node,
+  };
+  Kind kind = Kind::Constant;
+  /** Node kind: index into FlatGraph::nodes. */
+  int node = -1;
+  /** Node/Parameter kind: output socket index on the producer node. */
+  int socket = -1;
+  /** Constant kind: socket supplying the type and default value. */
+  const bNodeSocket *const_socket = nullptr;
+  /** Parameter kind: the TextureNodeParameter node (not present in FlatGraph::nodes). */
+  const bNode *parameter = nullptr;
+};
+
+/** Node of the flattened graph. A group node tree used by two group nodes yields two
+ * FlatNode entries with different `instance` values and different resolved inputs. */
+struct FlatNode {
+  std::vector<TexProfilerGroup> profiler_groups;
+  const bNode *node = nullptr;
+  /** Unique group/nested-texture instance id; 0 for nodes in the root tree. */
+  int instance = 0;
+  /** True when the node lives inside a nested Tex datablock (TEX_NODE_TEXTURE). */
+  bool nested = false;
+};
+
+struct FlatNested {
+  bool valid = false;
+  /** TextureChannel of the selected nested output node. */
+  int channel = 0;
+  FlatBinding input;
+};
+
+/** Flattened evaluation graph for a set of targets. */
+struct FlatGraph {
+  std::vector<FlatNode> nodes;
+  /** Per flat node: stable plan/cache key, unique per group instance. */
+  std::vector<std::string> keys;
+  /** Per flat node: one binding per input socket of `node`. */
+  std::vector<std::vector<FlatBinding>> inputs;
+  /** Per flat node: nested texture resolution, only valid for TEX_NODE_TEXTURE nodes. */
+  std::vector<FlatNested> nested;
+  /** Per target: color input binding. */
+  std::vector<FlatBinding> targets;
+  /** Per target with an explicit alpha input: alpha input binding. */
+  std::vector<FlatBinding> target_alpha;
+  std::vector<bool> target_has_alpha;
+  /** Indices into `nodes` of the plan/cache nodes (excludes nested-texture content). */
+  std::vector<int> plan_nodes;
+  bool ok = true;
+  /** TexEvalFallback reason describing why the graph could not be built. */
+  int reason = 0;
+  std::string error;
+};
+
+/** Resolve the targets into a flattened graph.
+ *
+ * `allow_constant_targets` permits targets whose color/alpha input resolves to a constant;
+ * callers that require a connected producer (planner and cache) pass false. `root_tex` is the
+ * Tex datablock owning `ntree` when there is one (nested texture cycle detection). */
+bool build_flat_graph(const bNodeTree &ntree,
+                      Span<TexEvalTarget> targets,
+                      bool allow_constant_targets,
+                      const Tex *root_tex,
+                      FlatGraph *r_graph);
 /** Build the intermediate-image contract of a target from evaluator options.
  * The current compute evaluator writes straight-alpha linear RGBA32F output, matching
  * #derive_intermediate_contract. `sRGB` and premultiply conversions belong to storage and are
@@ -91,6 +170,10 @@ EvalContext eval_context_from_options(const TexEvalOptions &options,
  * prefixed with this scope so identical node identifiers in different trees never collide in
  * the global output cache. */
 std::string tree_scope_key(const bNodeTree &ntree);
+
+/** Stable cache key of a node in `ntree` (`<scope>:<identifier>` or `<scope>:node:<name>`).
+ * Group internals and nested trees qualify with their own tree scope. */
+std::string node_key(const bNodeTree &ntree, const bNode &node);
 
 /** GPU context identity string used in cache revisions (backend + device when available). */
 std::string current_gpu_context_key();

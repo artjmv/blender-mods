@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -307,8 +308,24 @@ struct PendingNode {
   int resolution_y = 0;
 };
 
+struct StringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view value) const noexcept
+  {
+    return std::hash<std::string_view>{}(value);
+  }
+};
+
+struct StringEqual {
+  using is_transparent = void;
+  bool operator()(std::string_view a, std::string_view b) const noexcept
+  {
+    return a == b;
+  }
+};
+
 struct PendingSession {
-  std::unordered_map<std::string, PendingNode> nodes;
+  std::unordered_map<std::string, PendingNode, StringHash, StringEqual> nodes;
   std::vector<std::string> order;
 };
 
@@ -316,18 +333,17 @@ thread_local std::unordered_map<TexProfilerSession *, PendingSession> tls_pendin
 thread_local int tls_pending_ops = 0;
 constexpr int kPendingFlushOps = 4096;
 
-PendingNode &pending_node(TexProfilerSession *api, const char *key)
+PendingNode &pending_node(TexProfilerSession *api, std::string_view key)
 {
   PendingSession &ps = tls_pending[api];
-  const std::string k = key ? key : "";
-  auto it = ps.nodes.find(k);
-  if (it == ps.nodes.end()) {
-    PendingNode p;
-    p.key = k;
-    ps.order.push_back(k);
-    it = ps.nodes.emplace(k, std::move(p)).first;
+  auto it = ps.nodes.find(key);
+  if (it != ps.nodes.end()) {
+    return it->second;
   }
-  return it->second;
+  PendingNode p;
+  p.key.assign(key);
+  ps.order.push_back(p.key);
+  return ps.nodes.emplace(p.key, std::move(p)).first->second;
 }
 
 void flush_session_pending(TexProfilerSession *api)
@@ -354,11 +370,8 @@ void flush_session_pending(TexProfilerSession *api)
     }
     else {
       stat.inclusive_available = false;
-      stat.shared_cost = stat.shared_cost || p.shared_cost;
     }
-    if (!p.inclusive_available && p.shared_cost) {
-      stat.shared_cost = true;
-    }
+    stat.shared_cost = stat.shared_cost || p.shared_cost;
     stat.evaluations += p.evaluations;
     stat.samples += p.samples;
     if (p.backend != TEX_PROF_BACKEND_UNKNOWN) {
@@ -559,7 +572,7 @@ void tex_profiler_node_begin(TexProfilerSession *api,
   maybe_flush_pending(api);
 }
 
-void tex_profiler_node_end(TexProfilerSession *api,
+double tex_profiler_node_end(TexProfilerSession *api,
                            const char *key,
                            double self_ms,
                            double inclusive_ms,
@@ -567,7 +580,7 @@ void tex_profiler_node_end(TexProfilerSession *api,
                            bool shared_cost)
 {
   if (api == nullptr || key == nullptr) {
-    return;
+    return 0.0;
   }
   const double end = now_ms();
   double final_self = 0.0;
@@ -592,17 +605,18 @@ void tex_profiler_node_end(TexProfilerSession *api,
   }
   PendingNode &p = pending_node(api, key);
   p.self_ms += final_self;
+  p.shared_cost = p.shared_cost || shared_cost;
   if (inclusive_available) {
     p.inclusive_ms += final_inclusive;
   }
   else {
     p.inclusive_available = false;
-    p.shared_cost = p.shared_cost || shared_cost;
   }
   if (p.status == TEX_PROF_STATUS_RUNNING || p.status < 0) {
     p.status = TEX_PROF_STATUS_COMPLETED;
   }
   maybe_flush_pending(api);
+  return final_self;
 }
 
 void tex_profiler_node_set_backend(TexProfilerSession *api,
@@ -614,14 +628,46 @@ void tex_profiler_node_set_backend(TexProfilerSession *api,
   if (api == nullptr || key == nullptr) {
     return;
   }
-  flush_session_pending(api);
-  std::lock_guard lock(api->session->mutex);
-  NodeStat &stat = ensure_node(*api->session, key, nullptr, nullptr);
-  stat.backend = backend;
-  stat.fallback_reason = fallback_reason;
-  if (fallback_text) {
+  if (fallback_text != nullptr) {
+    flush_session_pending(api);
+    std::lock_guard lock(api->session->mutex);
+    NodeStat &stat = ensure_node(*api->session, key, nullptr, nullptr);
+    stat.backend = backend;
+    stat.fallback_reason = fallback_reason;
     stat.fallback_text = fallback_text;
+    return;
   }
+  PendingNode &p = pending_node(api, key);
+  p.backend = backend;
+  p.fallback_reason = fallback_reason;
+  maybe_flush_pending(api);
+}
+
+void tex_profiler_node_add_group_time(TexProfilerSession *api,
+                                      const char *key,
+                                      const char *name,
+                                      double ms,
+                                      int backend,
+                                      bool shared_cost)
+{
+  if (api == nullptr || key == nullptr) {
+    return;
+  }
+  PendingNode &p = pending_node(api, key);
+  if (p.name.empty() && name != nullptr) {
+    p.name = name;
+  }
+  if (p.type.empty()) {
+    p.type = "TextureNodeGroup";
+  }
+  p.backend = backend;
+  p.fallback_reason = 0;
+  p.inclusive_ms += ms;
+  p.shared_cost = p.shared_cost || shared_cost;
+  if (p.status < 0 || p.status == TEX_PROF_STATUS_RUNNING) {
+    p.status = TEX_PROF_STATUS_COMPLETED;
+  }
+  maybe_flush_pending(api);
 }
 
 void tex_profiler_node_add_samples(TexProfilerSession *api,
@@ -673,9 +719,14 @@ void tex_profiler_node_set_info(TexProfilerSession *api,
   if (api == nullptr || key == nullptr) {
     return;
   }
-  flush_session_pending(api);
-  std::lock_guard lock(api->session->mutex);
-  ensure_node(*api->session, key, name, type);
+  PendingNode &p = pending_node(api, key);
+  if (p.name.empty() && name != nullptr) {
+    p.name = name;
+  }
+  if (p.type.empty() && type != nullptr) {
+    p.type = type;
+  }
+  maybe_flush_pending(api);
 }
 
 void tex_profiler_node_add_cache(TexProfilerSession *api,
@@ -890,17 +941,17 @@ void tex_profiler_auto_node_begin(const char *key, const char *name, const char 
   tex_profiler_node_begin(tls_session, key, name, type);
 }
 
-void tex_profiler_auto_node_end(const char *key, int backend)
+double tex_profiler_auto_node_end(const char *key, int backend)
 {
   if (tls_session == nullptr) {
-    return;
+    return 0.0;
   }
   if (backend != TEX_PROF_BACKEND_UNKNOWN && key != nullptr) {
     PendingNode &p = pending_node(tls_session, key);
     p.backend = backend;
     p.fallback_reason = 0;
   }
-  tex_profiler_node_end(tls_session, key, 0.0, 0.0, true, false);
+  return tex_profiler_node_end(tls_session, key, 0.0, 0.0, true, false);
 }
 
 }  /* extern "C" */
@@ -1054,6 +1105,84 @@ void tex_profiler_snapshot_free(TexProfilerSnapshot *snapshot)
   }
 }
 
+namespace {
+
+void merge_group_stat(NodeStat &dst, bool &has, const NodeStat &src)
+{
+  if (!has) {
+    dst = src;
+    has = true;
+    return;
+  }
+  dst.self_ms += src.self_ms;
+  dst.inclusive_ms += src.inclusive_ms;
+  dst.inclusive_available = dst.inclusive_available && src.inclusive_available;
+  dst.shared_cost = dst.shared_cost || src.shared_cost;
+  dst.evaluations += src.evaluations;
+  dst.samples += src.samples;
+  dst.recalculations += src.recalculations;
+  dst.cache_hits += src.cache_hits;
+  dst.cache_misses += src.cache_misses;
+  dst.materializations += src.materializations;
+  dst.shader_compile_ms += src.shader_compile_ms;
+  dst.transfer_ms += src.transfer_ms;
+  dst.buffer_mb = std::max(dst.buffer_mb, src.buffer_mb);
+  dst.shader_reused = dst.shader_reused || src.shader_reused;
+  if (dst.backend != src.backend) {
+    dst.backend = TEX_PROF_BACKEND_UNKNOWN;
+  }
+  if (dst.fallback_text.empty()) {
+    dst.fallback_text = src.fallback_text;
+  }
+  if (dst.fallback_reason == 0) {
+    dst.fallback_reason = src.fallback_reason;
+  }
+  if (dst.resolution_x == 0 && dst.resolution_y == 0) {
+    dst.resolution_x = src.resolution_x;
+    dst.resolution_y = src.resolution_y;
+  }
+}
+
+/* Group rows are keyed by their instance path, "group:<scope>:<id>" for a top-level
+ * group and "group:<scope>:<outer>:<inner>" for nested groups. A group node shown in
+ * the editor identifies its rows by the trailing node identifier. */
+bool find_group_stat(const Session &session, int node_identifier, NodeStat &r_stat)
+{
+  if (node_identifier <= 0) {
+    return false;
+  }
+  const std::string suffix = ":" + std::to_string(node_identifier);
+  NodeStat top_level;
+  NodeStat all_matches;
+  bool has_top_level = false;
+  bool has_match = false;
+  for (const auto &item : session.nodes) {
+    const std::string &key = item.first;
+    if (key.size() <= 6 + suffix.size() || key.compare(0, 6, "group:") != 0) {
+      continue;
+    }
+    if (key.compare(key.size() - suffix.size(), suffix.size(), suffix) != 0) {
+      continue;
+    }
+    merge_group_stat(all_matches, has_match, item.second);
+    const std::string prefix = key.substr(6, key.size() - 6 - suffix.size());
+    if (!prefix.empty() && prefix.find(':') == std::string::npos) {
+      merge_group_stat(top_level, has_top_level, item.second);
+    }
+  }
+  if (has_top_level) {
+    r_stat = std::move(top_level);
+    return true;
+  }
+  if (has_match) {
+    r_stat = std::move(all_matches);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 bool tex_profiler_node_lookup(const char *node_key, const char *tree_name, TexProfilerNodeRow *r_row)
 {
   if (!g_enabled.load() || node_key == nullptr) {
@@ -1093,6 +1222,49 @@ float tex_profiler_node_cost_ratio(const char *node_key, const char *tree_name)
     return 0.0f;
   }
   return static_cast<float>(std::clamp(it->second.inclusive_ms / session->total_ms, 0.0, 1.0));
+}
+
+bool tex_profiler_group_node_lookup(int node_identifier,
+                                    const char *tree_name,
+                                    TexProfilerNodeRow *r_row)
+{
+  if (!g_enabled.load() || r_row == nullptr || node_identifier <= 0) {
+    return false;
+  }
+  const std::shared_ptr<Session> session = latest_completed_session();
+  if (!session) {
+    return false;
+  }
+  std::lock_guard lock(session->mutex);
+  if (tree_name && !session->tree.empty() && session->tree != tree_name) {
+    return false;
+  }
+  NodeStat stat;
+  if (!find_group_stat(*session, node_identifier, stat)) {
+    return false;
+  }
+  node_row_from_stat(stat, *r_row);
+  return node_has_data(*r_row);
+}
+
+float tex_profiler_group_node_cost_ratio(int node_identifier, const char *tree_name)
+{
+  if (!g_enabled.load() || node_identifier <= 0) {
+    return 0.0f;
+  }
+  const std::shared_ptr<Session> session = latest_completed_session();
+  if (!session) {
+    return 0.0f;
+  }
+  std::lock_guard lock(session->mutex);
+  if (tree_name && !session->tree.empty() && session->tree != tree_name) {
+    return 0.0f;
+  }
+  NodeStat stat;
+  if (!find_group_stat(*session, node_identifier, stat) || session->total_ms <= 0.0) {
+    return 0.0f;
+  }
+  return static_cast<float>(std::clamp(stat.inclusive_ms / session->total_ms, 0.0, 1.0));
 }
 
 void tex_profiler_cost_color(double ratio, unsigned char r_color[4])

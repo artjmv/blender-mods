@@ -100,23 +100,27 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int center_x = texture_blur::grid_index(p->co[0], width);
   const int center_y = texture_blur::grid_index(p->co[1], height);
 
+  /* The kernel probes the same discrete input cells from many output pixels. Materialize the
+   * input grid once per evaluation so the upstream graph runs once per grid cell instead of
+   * once per tap. */
+  const std::shared_ptr<const TexEvalGridBuffer> input_grid =
+      tex_eval_grid_materialize_rgba(p, node, in[0], thread, width, height);
+  if (!input_grid) {
+    for (int c = 0; c < 4; c++) {
+      out[c] = 0.0f;
+    }
+    return;
+  }
+
   auto tap = [&](const int dx,
                  const int dy,
                  const float weight,
                  float acc[4]) {
-    float co[3];
-    co[0] = texture_blur::grid_coordinate(
-        texture_blur::grid_resolve(center_x + dx, width, tileable), width);
-    co[1] = texture_blur::grid_coordinate(
-        texture_blur::grid_resolve(center_y + dy, height, tileable), height);
-    co[2] = p->co[2];
-    TexParams np = *p;
-    np.co = co;
-    np.previewco = co;
-    float rgba[4];
-    tex_input_rgba(rgba, in[0], &np, thread);
+    const int px = texture_blur::grid_resolve(center_x + dx, width, tileable);
+    const int py = texture_blur::grid_resolve(center_y + dy, height, tileable);
+    const size_t base = (size_t(py) * size_t(width) + size_t(px)) * 4;
     for (int c = 0; c < 4; c++) {
-      acc[c] += weight * rgba[c];
+      acc[c] += weight * input_grid->values[base + c];
     }
   };
 

@@ -217,18 +217,32 @@ const bNode *ntreeTexDefaultOutput(const bNodeTree *ntree)
   return first;
 }
 
-static int tex_node_output_preset_size(const int resolution)
+void ntreeTexResolveResolution(const int resolution,
+                               const int custom_width,
+                               const int custom_height,
+                               int &width,
+                               int &height)
 {
+  if (resolution == -1) {
+    const int width_clamped = custom_width > 0 ? custom_width : 512;
+    const int height_clamped = custom_height > 0 ? custom_height : 512;
+    width = std::clamp(width_clamped, 1, TEX_NODE_OUTPUT_RESOLUTION_MAX);
+    height = std::clamp(height_clamped, 1, TEX_NODE_OUTPUT_RESOLUTION_MAX);
+    return;
+  }
   switch (resolution) {
     case 128:
     case 256:
+    case 512:
     case 1024:
     case 2048:
     case 4096:
-      return resolution;
+      width = height = resolution;
+      return;
     default:
       /* Zero is the legacy/default 512 preset. */
-      return 512;
+      width = height = 512;
+      return;
   }
 }
 
@@ -241,15 +255,8 @@ void ntreeTexOutputResolution(const bNode *output, int &width, int &height)
     return;
   }
   const TexNodeOutput *storage = static_cast<const TexNodeOutput *>(output->storage);
-  if (storage->resolution == -1) {
-    const int custom_width = storage->custom_width > 0 ? storage->custom_width : 512;
-    const int custom_height = storage->custom_height > 0 ? storage->custom_height : 512;
-    width = std::clamp(custom_width, 1, TEX_NODE_OUTPUT_RESOLUTION_MAX);
-    height = std::clamp(custom_height, 1, TEX_NODE_OUTPUT_RESOLUTION_MAX);
-  }
-  else {
-    width = height = tex_node_output_preset_size(storage->resolution);
-  }
+  ntreeTexResolveResolution(
+      storage->resolution, storage->custom_width, storage->custom_height, width, height);
 }
 
 void ntreeTexTreeResolution(const bNodeTree *ntree,

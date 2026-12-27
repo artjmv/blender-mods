@@ -132,7 +132,17 @@ static void group_execute(void *data,
   nts = ntreeGetThreadStack(exec, thread);
 
   group_copy_inputs(node, in, nts->stack);
+  const bool profiling = tex_profiler_get_thread_session() != nullptr;
+  if (profiling) {
+    auto &groups = tex_profiler_cpu_groups;
+    std::string key = groups.empty() ? "group:cpu" : groups.back().key;
+    key += ":" + std::to_string(node->identifier);
+    groups.push_back({std::move(key), node->name});
+  }
   ntreeExecThreadNodes(exec, nts, data, thread);
+  if (profiling) {
+    tex_profiler_cpu_groups.pop_back();
+  }
   group_copy_outputs(node, out, nts->stack);
 
   ntreeReleaseThreadStack(nts);

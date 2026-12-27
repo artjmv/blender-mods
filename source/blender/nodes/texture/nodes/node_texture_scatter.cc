@@ -216,6 +216,17 @@ static ScatterResult evaluate(TexParams *p,
   grid.order_random = tex_input_value(in[22], p, thread);
   const bool vector_active = socket_is_linked(input_socket(node, 17)) ||
                              in[17]->vec[0] != 0.5f || in[17]->vec[1] != 0.5f;
+  /* A rotated square reaches at most sqrt(2) times its half-size. Allow slack for
+   * rounding. Ring r starts at 2*r-1 local units. Removing full outer rings shifts
+   * all order priorities equally and preserves row-major tie breaking. */
+  if (!vector_active && !in[13]->data && !in[15]->data && !in[16]->data) {
+    const auto tile = texture_tile_sampler::ts_tile_params(grid);
+    const float reach = tile.position_random + 2.0f * std::abs(in[15]->vec[0] * in[16]->vec[0]) +
+                        1.415f * tile.size * std::max(0.0f, in[13]->vec[0]) + 1.0e-5f;
+    while (grid.overlap > 0 && reach < 2 * grid.overlap - 1) {
+      grid.overlap--;
+    }
+  }
   auto place = [&](auto &cell, const auto &params, float cx, float cy) {
     float co[3] = {0, 0, p->co[2]};
     TexParams local = *p;
@@ -242,7 +253,11 @@ static ScatterResult evaluate(TexParams *p,
     };
     return map_cell(cell, params, cx, cy, tileable, vector_active, field, vector_at);
   };
-  const auto layer = texture_tile_sampler::ts_evaluate(p->co[0], p->co[1], grid, sample, place);
+  /* An empty layer still needs normal background compositing below. */
+  ScatterResult layer{};
+  if (in[9]->data || in[10]->data || !(in[9]->vec[0] * in[10]->vec[0] <= 0.0f)) {
+    layer = texture_tile_sampler::ts_evaluate(p->co[0], p->co[1], grid, sample, place);
+  }
   if (tex_eval_is_cancelled()) {
     out_color[0] = out_color[1] = out_color[2] = out_color[3] = 0.0f;
     out_mask = 0.0f;

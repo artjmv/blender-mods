@@ -1264,8 +1264,8 @@ static ShaderInput *node_find_input_by_name(const blender::bNode &b_node,
       string_replace(name, "Shader", "Closure");
     }
 
-    /* Map mix node internal name for shader. */
-    if (b_node.is_type("ShaderNodeMix"_ustr)) {
+    /* Map mix node internal name for shader and procedural texture mix. */
+    if (b_node.is_type("ShaderNodeMix"_ustr) || b_node.is_type("TextureNodeMix"_ustr)) {
       if (string_endswith(name, "Factor_Float")) {
         string_replace(name, "Factor_Float", "Factor");
       }
@@ -1335,8 +1335,8 @@ static ShaderOutput *node_find_output_by_name(blender::bNode &b_node,
       name = "Closure";
       output = node->output(name.c_str());
     }
-    /* Map internal name for shader. */
-    if (b_node.is_type("ShaderNodeMix"_ustr)) {
+    /* Map internal name for shader and procedural texture mix. */
+    if (b_node.is_type("ShaderNodeMix"_ustr) || b_node.is_type("TextureNodeMix"_ustr)) {
       if (string_endswith(name, "Result_Float")) {
         string_replace(name, "Result_Float", "Result");
         output = node->output(name.c_str());
@@ -1692,7 +1692,7 @@ class TexTreeLower {
       }
     }
     TextureCoordinateNode *tc = graph_->create_node<TextureCoordinateNode>();
-    return tc->output("Generated");
+    return tc->output("UV");
   }
 
   TVal resolve_input(const blender::bNode &owner,
@@ -2007,6 +2007,35 @@ class TexTreeLower {
           VectorMathNode *vm = graph_->create_node<VectorMathNode>();
           vm->set_math_type((NodeVectorMathType)node.custom1);
           cnode = vm;
+          break;
+        }
+        case TEX_NODE_MODERN_MIX: {
+          const auto &storage = *static_cast<const NodeShaderMix *>(node.storage);
+          if (storage.data_type == SOCK_VECTOR) {
+            if (storage.factor_mode == NODE_MIX_MODE_UNIFORM) {
+              MixVectorNode *mix = graph_->create_node<MixVectorNode>();
+              mix->set_use_clamp(storage.clamp_factor);
+              cnode = mix;
+            }
+            else {
+              MixVectorNonUniformNode *mix =
+                  graph_->create_node<MixVectorNonUniformNode>();
+              mix->set_use_clamp(storage.clamp_factor);
+              cnode = mix;
+            }
+          }
+          else if (storage.data_type == SOCK_RGBA) {
+            MixColorNode *mix = graph_->create_node<MixColorNode>();
+            mix->set_blend_type((NodeMix)storage.blend_type);
+            mix->set_use_clamp(storage.clamp_factor);
+            mix->set_use_clamp_result(storage.clamp_result);
+            cnode = mix;
+          }
+          else {
+            MixFloatNode *mix = graph_->create_node<MixFloatNode>();
+            mix->set_use_clamp(storage.clamp_factor);
+            cnode = mix;
+          }
           break;
         }
         default:
@@ -3316,11 +3345,18 @@ class TexTreeLower {
         fail("Value to Normal (TextureNodeValueToNormal) is not supported in Cycles materials");
         return zero_outs();
       }
-      case TEX_NODE_HEIGHT_TO_AO: {
-        /* PBR03 Height to AO needs a pixel grid (directional horizon sampling over the height
+      case TEX_NODE_VALUE_TO_AO: {
+        /* PBR03 Value to AO needs a pixel grid (directional horizon sampling over the value
          * field); the SVM graph is evaluated per shading point without one. Fail explicitly
          * until GPU06 materialization. */
-        fail("Height to AO (TextureNodeHeightToAO) is not supported in Cycles materials");
+        fail("Value to AO (TextureNodeValueToAO) is not supported in Cycles materials");
+        return zero_outs();
+      }
+      case TEX_NODE_NORMAL_TO_AO: {
+        /* PBR10 Normal to AO needs a pixel grid (directional horizon integration of the
+         * normal field); the SVM graph is evaluated per shading point without one. Fail
+         * explicitly until GPU06 materialization. */
+        fail("Normal to AO (TextureNodeNormalToAO) is not supported in Cycles materials");
         return zero_outs();
       }
       case TEX_NODE_BLUR: {

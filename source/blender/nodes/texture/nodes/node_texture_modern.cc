@@ -316,6 +316,10 @@ static void modern_eval_output_index(float *out,
             if (link->fromsock != nullptr) {
               source_type = short(link->fromsock->type);
             }
+            if (ELEM(source_type, SOCK_INT, SOCK_BOOLEAN)) {
+              /* Integer and boolean sockets carry a scalar value. */
+              source_type = short(SOCK_FLOAT);
+            }
           }
           else {
             for (int k = 0; k < 4; k++) {

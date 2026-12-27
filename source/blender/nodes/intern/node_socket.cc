@@ -323,6 +323,10 @@ static void refresh_node_panel(const PanelDeclaration &panel_decl,
       panel_decl.update_or_build(*old_panel_with_same_identifier, new_panel);
     }
 
+    if (!panel_decl.is_collapsible) {
+      new_panel.flag &= ~NODE_PANEL_COLLAPSED;
+    }
+
     /* Remove from old panels. */
     const int64_t old_panel_index = old_panel_with_same_identifier - old_panels.begin();
     old_panels.remove_and_reorder(old_panel_index);

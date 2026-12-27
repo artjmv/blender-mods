@@ -41,7 +41,8 @@
 #include "node_texture_curvature_math.hh"
 #include "node_texture_normal_to_curvature_math.hh"
 #include "node_texture_dirt_math.hh"
-#include "node_texture_height_to_ao_math.hh"
+#include "node_texture_value_to_ao_math.hh"
+#include "node_texture_normal_to_ao_math.hh"
 #include "node_texture_normal_blend_math.hh"
 #include "node_texture_normal_combine_math.hh"
 #include "node_texture_normal_intensity_math.hh"
@@ -198,6 +199,8 @@ static bool vtype_from_socket(const eNodeSocketDatatype type, VType &r_type)
 {
   switch (type) {
     case SOCK_FLOAT:
+    case SOCK_INT:
+    case SOCK_BOOLEAN:
       r_type = VType::Float;
       return true;
     case SOCK_VECTOR:
@@ -1252,6 +1255,7 @@ static bool gpu_node_is_modern_procedural(const bNode *node)
 }
 
 struct CNode {
+  std::vector<TexProfilerGroup> profiler_groups;
   const bNode *node = nullptr;
   Vector<CInput> inputs;
   Vector<VType> outputs;
@@ -1277,12 +1281,6 @@ struct GParamSource {
   int consumer_input = 0;
   short socket_type = 0;
   VType type = VType::Float;
-};
-
-struct GGroupCtx {
-  const bNode *group_node = nullptr;
-  const bNodeTree *tree = nullptr;
-  Vector<CInput> inputs;
 };
 
 struct CTarget {
@@ -1327,46 +1325,72 @@ class ProgramBuilder {
   const tex_gpu_graph::Plan *pass_plan_ = nullptr;
   int pass_index_ = -1;
   const std::vector<const bNode *> *pass_plan_nodes_ = nullptr;
-  std::map<const bNode *, int> pass_node_request_;
-  std::unordered_set<const bNode *> pass_members_;
+  tex_gpu_integration::FlatGraph flat_;
+  std::vector<int> plan_index_to_flat_;
+  std::vector<int> flat_to_plan_index_;
+  std::unordered_map<int, int> compiled_index_;
+  std::unordered_set<int> pass_members_flat_;
   Vector<GPassInput> pass_inputs;
   int pass_contract_width_ = 1;
   int pass_contract_height_ = 1;
 
-  void setup_pass_compile(const tex_gpu_graph::Plan &plan,
+  bool prepare_flat_graph(const Span<TexEvalTarget> target_specs)
+  {
+    flat_ = tex_gpu_integration::FlatGraph{};
+    if (!tex_gpu_integration::build_flat_graph(ntree_, target_specs, true, root_tex_, &flat_)) {
+      fail(flat_.reason != 0 ? flat_.reason : int(TEX_EVAL_FALLBACK_INVALID_TARGET),
+           flat_.error.empty() ? "Flat graph failed" : flat_.error);
+      return false;
+    }
+    compiled_index_.clear();
+    states_.assign(flat_.nodes.size() * 2, 0);
+    return true;
+  }
+
+  bool setup_pass_compile(const tex_gpu_graph::Plan &plan,
                           const int pass_index,
                           const std::vector<const bNode *> &plan_nodes)
   {
     pass_plan_ = &plan;
     pass_index_ = pass_index;
     pass_plan_nodes_ = &plan_nodes;
-    pass_node_request_.clear();
-    pass_members_.clear();
+    pass_members_flat_.clear();
+    pass_inputs.clear();
+    if (flat_.plan_nodes.size() != plan_nodes.size()) {
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Node tree changed during evaluation");
+      return false;
+    }
+    plan_index_to_flat_.resize(plan_nodes.size());
+    flat_to_plan_index_.assign(flat_.nodes.size(), -1);
     for (size_t i = 0; i < plan_nodes.size(); i++) {
-      pass_node_request_[plan_nodes[i]] = int(i);
+      const int flat = flat_.plan_nodes[i];
+      if (flat < 0 || flat >= int(flat_.nodes.size()) ||
+          flat_.nodes[size_t(flat)].node != plan_nodes[i])
+      {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Node tree changed during evaluation");
+        return false;
+      }
+      plan_index_to_flat_[i] = flat;
+      flat_to_plan_index_[size_t(flat)] = int(i);
     }
     for (const int node_i : plan.passes[pass_index].nodes) {
       if (node_i >= 0 && node_i < int(plan_nodes.size())) {
-        pass_members_.insert(plan_nodes[node_i]);
+        pass_members_flat_.insert(plan_index_to_flat_[size_t(node_i)]);
       }
     }
-    pass_inputs.clear();
+    return true;
   }
 
   int local_node_index_for_plan_request(const int request_index) const
   {
-    if (pass_plan_nodes_ == nullptr || request_index < 0 ||
-        request_index >= int(pass_plan_nodes_->size()))
+    if (pass_plan_ == nullptr || request_index < 0 ||
+        request_index >= int(plan_index_to_flat_.size()))
     {
       return -1;
     }
-    const bNode *target = (*pass_plan_nodes_)[request_index];
-    for (int i = 0; i < nodes.size(); i++) {
-      if (nodes[i].node == target) {
-        return i;
-      }
-    }
-    return -1;
+    const int flat = plan_index_to_flat_[size_t(request_index)];
+    auto it = compiled_index_.find(flat * 2);
+    return it == compiled_index_.end() ? -1 : it->second;
   }
 
   void set_pass_contract_size(const int width, const int height)
@@ -1377,12 +1401,9 @@ class ProgramBuilder {
 
   bool build_pass(const tex_gpu_graph::Plan &plan,
                   const int pass_index,
-                  const std::vector<const bNode *> &plan_nodes)
+                  const std::vector<const bNode *> &plan_nodes,
+                  const Span<TexEvalTarget> targets)
   {
-    setup_pass_compile(plan, pass_index, plan_nodes);
-    if (!ok) {
-      return false;
-    }
     if (pass_index < 0 || pass_index >= int(plan.passes.size())) {
       fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Invalid pass index");
       return false;
@@ -1393,6 +1414,12 @@ class ProgramBuilder {
     }
     BKE_ntree_update_after_single_tree_change(*G.main, ntree_);
     ntree_.ensure_topology_cache();
+    if (!prepare_flat_graph(targets)) {
+      return false;
+    }
+    if (!setup_pass_compile(plan, pass_index, plan_nodes)) {
+      return false;
+    }
     for (const int node_i : plan.passes[pass_index].nodes) {
       if (node_i < 0 || node_i >= int(plan_nodes.size())) {
         fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Pass references an unknown node");
@@ -1403,7 +1430,7 @@ class ProgramBuilder {
         fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Pass node is missing");
         return false;
       }
-      compile_node(node, 0, false);
+      compile_node(plan_index_to_flat_[size_t(node_i)], 0, false);
       if (!ok) {
         return false;
       }
@@ -1427,11 +1454,15 @@ class ProgramBuilder {
     }
     BKE_ntree_update_after_single_tree_change(*G.main, ntree_);
     ntree_.ensure_topology_cache();
+    if (!prepare_flat_graph(target_specs)) {
+      return false;
+    }
 
-    for (const TexEvalTarget &spec : target_specs) {
+    for (int i = 0; i < int(target_specs.size()); i++) {
       if (!ok) {
         break;
       }
+      const TexEvalTarget &spec = target_specs[i];
       if (spec.node == nullptr) {
         fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Missing target node");
         break;
@@ -1457,7 +1488,7 @@ class ProgramBuilder {
           ct.channel_type = VType::Color;
         }
       }
-      ct.color = resolve_input(*spec.node, color_sock, 0, true);
+      ct.color = resolve_binding(flat_.targets[size_t(i)], 0, true, *spec.node);
       if (!ok) {
         break;
       }
@@ -1467,7 +1498,7 @@ class ProgramBuilder {
           fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Missing target alpha socket");
           break;
         }
-        ct.alpha = resolve_input(*spec.node, alpha_sock, 0, true);
+        ct.alpha = resolve_binding(flat_.target_alpha[size_t(i)], 0, true, *spec.node);
         ct.has_alpha = true;
       }
       targets.append(ct);
@@ -1477,12 +1508,7 @@ class ProgramBuilder {
   }
 
  private:
-  std::map<std::pair<const bNode *, int>, int> node_index_;
-  std::vector<int> states_; /* 1: compiling, 2: done. */
-  Vector<const Tex *> nested_stack_;
-  Vector<GGroupCtx> group_stack_;
-  int context_id_ = 0;
-  int next_context_id_ = 1;
+  std::vector<int> states_; /* 1: compiling, 2: done, indexed by flat * 2 + allow_params. */
 
   void fail(int reason, const std::string &msg)
   {
@@ -1533,6 +1559,15 @@ class ProgramBuilder {
       if (type == VType::Float && sock->type == SOCK_FLOAT) {
         vals[0] = static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value;
       }
+      else if (type == VType::Float && sock->type == SOCK_INT) {
+        vals[0] = float(
+            static_cast<const bNodeSocketValueInt *>(sock->default_value)->value);
+      }
+      else if (type == VType::Float && sock->type == SOCK_BOOLEAN) {
+        vals[0] = static_cast<const bNodeSocketValueBoolean *>(sock->default_value)->value ?
+                      1.0f :
+                      0.0f;
+      }
       else if (type == VType::Vector && sock->type == SOCK_VECTOR) {
         const bNodeSocketValueVector *v = static_cast<const bNodeSocketValueVector *>(
             sock->default_value);
@@ -1550,6 +1585,15 @@ class ProgramBuilder {
       }
       else if (sock->type == SOCK_FLOAT) {
         const float f = static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value;
+        vals[0] = vals[1] = vals[2] = f;
+      }
+      else if (sock->type == SOCK_INT) {
+        const float f = float(static_cast<const bNodeSocketValueInt *>(sock->default_value)->value);
+        vals[0] = vals[1] = vals[2] = f;
+      }
+      else if (sock->type == SOCK_BOOLEAN) {
+        const float f =
+            static_cast<const bNodeSocketValueBoolean *>(sock->default_value)->value ? 1.0f : 0.0f;
         vals[0] = vals[1] = vals[2] = f;
       }
       else if (sock->type == SOCK_VECTOR) {
@@ -1581,60 +1625,34 @@ class ProgramBuilder {
     return in;
   }
 
-  static bool resolve_passthrough_source(const bNode *node,
-                                         const bNodeSocket *sock,
-                                         const bNode **r_node,
-                                         const bNodeSocket **r_sock)
+  static const bNodeSocket *output_socket_at(const bNode &node, const int index)
   {
-    const bNode *n = node;
-    const bNodeSocket *s = sock;
-    for (int depth = 0; depth < 512; depth++) {
-      if (n == nullptr || s == nullptr) {
-        return false;
+    int i = 0;
+    for (const bNodeSocket &sock : node.outputs) {
+      if (i == index) {
+        return &sock;
       }
-      if (!n->is_reroute() && !n->is_muted()) {
-        *r_node = n;
-        *r_sock = s;
-        return true;
-      }
-      const bNodeSocket *internal = nullptr;
-      if (n->is_muted()) {
-        internal = s->runtime ? s->runtime->internal_link_input : nullptr;
-      }
-      if (internal == nullptr) {
-        internal = static_cast<const bNodeSocket *>(n->inputs.first());
-      }
-      if (internal == nullptr || internal->link == nullptr || internal->link->fromnode == nullptr ||
-          internal->link->fromsock == nullptr)
-      {
-        return false;
-      }
-      n = internal->link->fromnode;
-      s = internal->link->fromsock;
+      i++;
     }
-    return false;
+    return nullptr;
   }
 
   int register_pass_input(const bNode &consumer,
-                          const bNode *resolved_node,
-                          const bNodeSocket *resolved_sock)
+                          const int producer_flat,
+                          const int out_socket)
   {
-    auto req_it = pass_node_request_.find(resolved_node);
-    if (req_it == pass_node_request_.end() || pass_plan_nodes_ == nullptr) {
+    const int req_idx = (producer_flat >= 0 && producer_flat < int(flat_to_plan_index_.size())) ?
+                            flat_to_plan_index_[size_t(producer_flat)] :
+                            -1;
+    if (pass_plan_nodes_ == nullptr || req_idx < 0) {
       fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Pass input source is outside the planned graph");
       return -1;
     }
-    const int req_idx = req_it->second;
-    int out_index = 0;
-    int out_socket = -1;
-    for (const bNodeSocket &os : resolved_node->outputs) {
-      if (&os == resolved_sock) {
-        out_socket = out_index;
-        break;
-      }
-      out_index++;
-    }
-    if (out_socket < 0) {
+    const bNode *resolved_node = flat_.nodes[size_t(producer_flat)].node;
+    const bNodeSocket *resolved_sock = (resolved_node != nullptr) ?
+                                           output_socket_at(*resolved_node, out_socket) :
+                                           nullptr;
+    if (resolved_node == nullptr || resolved_sock == nullptr) {
       fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Pass input source socket not found");
       return -1;
     }
@@ -1708,65 +1726,6 @@ class ProgramBuilder {
     return int(pass_inputs.size()) - 1;
   }
 
-  CInput resolve_input(const bNode &owner,
-                       const bNodeSocket *sock,
-                       const int recursion,
-                       const bool allow_params)
-  {
-    CInput in;
-    if (recursion > 512) {
-      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
-      return in;
-    }
-    const bNodeLink *link = sock->link;
-    if (link != nullptr && !(link->flag & NODE_LINK_MUTED) && link->fromnode != nullptr &&
-        link->fromsock != nullptr)
-    {
-      if (!(link->flag & NODE_LINK_VALID)) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Invalid node link");
-        return in;
-      }
-      if (pass_plan_ != nullptr) {
-        const bNode *src_node = link->fromnode;
-        const bNodeSocket *src_sock = link->fromsock;
-        const bNode *resolved_node = nullptr;
-        const bNodeSocket *resolved_sock = nullptr;
-        if (resolve_passthrough_source(src_node, src_sock, &resolved_node, &resolved_sock)) {
-          const bool is_parameter = resolved_node->idname != nullptr &&
-                                    STREQ(resolved_node->idname, "TextureNodeParameter");
-          const bool is_group_inline = resolved_node->is_group() || resolved_node->is_group_input();
-          /* TextureNodeParameter and texture groups are not pixel passes: resolve_output()
-           * inlines them directly into the consumer pass. */
-          if (is_parameter || is_group_inline) {
-            return resolve_output(*resolved_node, resolved_sock, recursion + 1, allow_params);
-          }
-          if (!pass_members_.count(resolved_node)) {
-            const int ext_index = register_pass_input(owner, resolved_node, resolved_sock);
-            if (!ok || ext_index < 0) {
-              return in;
-            }
-            VType st;
-            if (!vtype_from_socket(resolved_sock->type, st)) {
-              st = VType::Color;
-            }
-            in.is_const = false;
-            in.is_pass_input = true;
-            in.pass_input_index = ext_index;
-            in.type = st;
-            return in;
-          }
-        }
-      }
-      return resolve_output(*link->fromnode, link->fromsock, recursion + 1, allow_params);
-    }
-    VType t;
-    if (!vtype_from_socket(sock->type, t)) {
-      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported constant socket type");
-      return in;
-    }
-    return make_const(sock, t);
-  }
-
   bool find_consumer_parameter(const int identifier,
                                int &r_consumer_input,
                                short &r_socket_type) const
@@ -1786,155 +1745,122 @@ class ProgramBuilder {
     return false;
   }
 
-  CInput resolve_output(const bNode &src,
-                        const bNodeSocket *outsock,
-                        const int recursion,
-                        const bool allow_params)
+  CInput resolve_binding(const tex_gpu_integration::FlatBinding &binding,
+                         const int recursion,
+                         const bool allow_params,
+                         const bNode &owner)
   {
     CInput in;
     if (recursion > 512) {
       fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
       return in;
     }
-    if (src.is_muted() || src.is_reroute()) {
-      const bNodeSocket *internal = outsock->runtime ? outsock->runtime->internal_link_input :
-                                                       nullptr;
-      if (internal == nullptr && src.is_reroute()) {
-        internal = static_cast<const bNodeSocket *>(src.inputs.first());
-      }
-      if (internal != nullptr) {
-        return resolve_input(src, internal, recursion + 1, allow_params);
-      }
-      VType t;
-      if (!vtype_from_socket(outsock->type, t)) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported muted output socket type");
-        return in;
-      }
-      return make_const(outsock, t);
-    }
-
-    VType t;
-    if (!vtype_from_socket(outsock->type, t)) {
-      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported output socket type");
-      return in;
-    }
-    if (STREQ(src.idname, "TextureNodeParameter")) {
-      if (material_mode_ && allow_params) {
-        int consumer_index = 0;
-        short socket_type = 0;
-        if (!find_consumer_parameter(src.identifier, consumer_index, socket_type)) {
-          char msg[256];
-          SNPRINTF(msg,
-                   "Parameter '%s' is not exposed on the shader node",
-                   src.label[0] ? src.label : src.name);
-          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, msg);
+    switch (binding.kind) {
+      case tex_gpu_integration::FlatBinding::Kind::Constant: {
+        const bNodeSocket *sock = binding.const_socket;
+        VType t;
+        if (sock == nullptr || !vtype_from_socket(sock->type, t)) {
+          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported constant socket type");
           return in;
         }
-        if (!vtype_from_socket(static_cast<eNodeSocketDatatype>(socket_type), t)) {
-          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported parameter socket type");
+        return make_const(sock, t);
+      }
+      case tex_gpu_integration::FlatBinding::Kind::Parameter: {
+        const bNode &src = *binding.parameter;
+        const bNodeSocket *outsock = output_socket_at(src, binding.socket);
+        if (outsock == nullptr) {
+          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Output socket not found in node");
           return in;
         }
-        int pindex = -1;
-        for (int i = 0; i < param_sources.size(); i++) {
-          if (param_sources[i].identifier == src.identifier &&
-              param_sources[i].consumer_input == consumer_index)
-          {
-            pindex = i;
-            break;
+        if (material_mode_ && allow_params) {
+          int consumer_index = 0;
+          short socket_type = 0;
+          if (!find_consumer_parameter(src.identifier, consumer_index, socket_type)) {
+            char msg[256];
+            SNPRINTF(msg,
+                     "Parameter '%s' is not exposed on the shader node",
+                     src.label[0] ? src.label : src.name);
+            fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, msg);
+            return in;
           }
-        }
-        if (pindex < 0) {
-          GParamSource ps;
-          ps.identifier = src.identifier;
-          ps.consumer_input = consumer_index;
-          ps.socket_type = socket_type;
-          ps.type = t;
-          pindex = int(param_sources.size());
-          param_sources.append(ps);
-        }
-        in.is_const = false;
-        in.is_param = true;
-        in.type = t;
-        in.param_index = pindex;
-        return in;
-      }
-      return make_const(outsock, t);
-    }
-    if (src.is_group_input()) {
-      if (!group_stack_.is_empty()) {
-        const GGroupCtx &ctx = group_stack_.last();
-        const int out_index = output_index_of(src, outsock);
-        if (out_index >= 0 && out_index < ctx.inputs.size()) {
-          return ctx.inputs[out_index];
-        }
-      }
-      return make_const(outsock, t);
-    }
-    if (src.is_group()) {
-      const bNodeTree *ngroup = id_cast<const bNodeTree *>(src.id);
-      if (ngroup == nullptr) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group node has no node tree");
-        return in;
-      }
-      for (const GGroupCtx &ctx : group_stack_) {
-        if (ctx.tree == ngroup) {
-          fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency (group)");
+          VType t;
+          if (!vtype_from_socket(static_cast<eNodeSocketDatatype>(socket_type), t)) {
+            fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported parameter socket type");
+            return in;
+          }
+          int pindex = -1;
+          for (int i = 0; i < param_sources.size(); i++) {
+            if (param_sources[i].identifier == src.identifier &&
+                param_sources[i].consumer_input == consumer_index)
+            {
+              pindex = i;
+              break;
+            }
+          }
+          if (pindex < 0) {
+            GParamSource ps;
+            ps.identifier = src.identifier;
+            ps.consumer_input = consumer_index;
+            ps.socket_type = socket_type;
+            ps.type = t;
+            pindex = int(param_sources.size());
+            param_sources.append(ps);
+          }
+          in.is_const = false;
+          in.is_param = true;
+          in.type = t;
+          in.param_index = pindex;
           return in;
         }
-      }
-      BKE_ntree_update_after_single_tree_change(*G.main, const_cast<bNodeTree &>(*ngroup));
-      const_cast<bNodeTree *>(ngroup)->ensure_topology_cache();
-      if (ngroup->group_output_node() == nullptr) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group has no output node");
-        return in;
-      }
-      {
-        std::vector<const bNodeTree *> validation_stack;
-        if (!validate_group_tree(*ngroup, validation_stack, 0)) {
+        VType t;
+        if (!vtype_from_socket(outsock->type, t)) {
+          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported output socket type");
           return in;
         }
+        return make_const(outsock, t);
       }
-      GGroupCtx ctx;
-      ctx.group_node = &src;
-      ctx.tree = ngroup;
-      for (const bNodeSocket &sock : src.inputs) {
-        ctx.inputs.append(resolve_input(src, &sock, recursion + 1, allow_params));
+      case tex_gpu_integration::FlatBinding::Kind::Node: {
+        const int producer_flat = binding.node;
+        if (producer_flat < 0 || producer_flat >= int(flat_.nodes.size())) {
+          fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Output socket not found in node");
+          return in;
+        }
+        const tex_gpu_integration::FlatNode &flat_node = flat_.nodes[size_t(producer_flat)];
+        const bNode &src = *flat_node.node;
+        const bNodeSocket *outsock = output_socket_at(src, binding.socket);
+        if (outsock == nullptr) {
+          fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Output socket not found in node");
+          return in;
+        }
+        VType t;
+        if (!vtype_from_socket(outsock->type, t)) {
+          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Unsupported output socket type");
+          return in;
+        }
+        if (pass_plan_ != nullptr && !flat_node.nested &&
+            pass_members_flat_.count(producer_flat) == 0)
+        {
+          const int ext_index = register_pass_input(owner, producer_flat, binding.socket);
+          if (!ok || ext_index < 0) {
+            return in;
+          }
+          in.is_const = false;
+          in.is_pass_input = true;
+          in.pass_input_index = ext_index;
+          in.type = t;
+          return in;
+        }
+        const int idx = compile_node(producer_flat, recursion + 1, allow_params);
         if (!ok) {
           return in;
         }
-      }
-      const bNode *gout = ngroup->group_output_node();
-      if (gout == nullptr) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group has no output node");
+        in.is_const = false;
+        in.type = t;
+        in.src_node = idx;
+        in.src_out = binding.socket;
         return in;
       }
-      const int out_index = output_index_of(src, outsock);
-      const bNodeSocket *gout_sock = input_socket_at(*gout, out_index);
-      if (gout_sock == nullptr) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group output socket not found");
-        return in;
-      }
-      const int prev_context = context_id_;
-      context_id_ = next_context_id_++;
-      group_stack_.append(ctx);
-      in = resolve_input(*gout, gout_sock, recursion + 1, allow_params);
-      group_stack_.pop_last();
-      context_id_ = prev_context;
-      return in;
     }
-    const int idx = compile_node(&src, recursion + 1, allow_params);
-    if (!ok) {
-      return in;
-    }
-    const int out_index = output_index_of(src, outsock);
-    if (out_index < 0) {
-      fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Output socket not found in node");
-      return in;
-    }
-    in.is_const = false;
-    in.type = t;
-    in.src_node = idx;
-    in.src_out = out_index;
     return in;
   }
 
@@ -1977,10 +1903,20 @@ class ProgramBuilder {
 
   bool node_supported(const bNode *node)
   {
-    /* TextureNodeParameter is resolved directly by resolve_input(): as a constant in
+    /* TextureNodeParameter is resolved directly by resolve_binding(): as a constant in
      * compute/preview graphs and as a shader input parameter in material mode. */
     if (node->idname != nullptr && STREQ(node->idname, "TextureNodeParameter")) {
       return true;
+    }
+    if (node->idname != nullptr && STREQ(node->idname, "NodeImplicitConversion")) {
+      const bNodeSocket *out = node->outputs.first();
+      return out != nullptr &&
+             ELEM(eNodeSocketDatatype(out->type),
+                  SOCK_FLOAT,
+                  SOCK_INT,
+                  SOCK_BOOLEAN,
+                  SOCK_VECTOR,
+                  SOCK_RGBA);
     }
     if (node->is_group()) {
       return true;
@@ -2001,7 +1937,20 @@ class ProgramBuilder {
         case TEX_NODE_MODERN_CHECKER:
         case TEX_NODE_MODERN_BRICK:
         case TEX_NODE_MODERN_VECTORMATH:
+        case TEX_NODE_MODERN_MIX:
           return true;
+        case TEX_NODE_MODERN_SWITCH: {
+          /* Only numeric Switch types have a GLSL representation. String, Menu, Shader,
+           * Bundle and Closure sockets are structural and never feed a numeric target. */
+          const NodeSwitch *sw = static_cast<const NodeSwitch *>(node->storage);
+          return sw != nullptr &&
+                 ELEM(sw->input_type,
+                      SOCK_FLOAT,
+                      SOCK_INT,
+                      SOCK_BOOLEAN,
+                      SOCK_VECTOR,
+                      SOCK_RGBA);
+        }
         default:
           return material_mode_;
       }
@@ -2016,7 +1965,8 @@ class ProgramBuilder {
         node->type_legacy == TEX_NODE_EDGE_DETECT ||
         node->type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
         node->type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
-        node->type_legacy == TEX_NODE_HEIGHT_TO_AO ||
+        node->type_legacy == TEX_NODE_VALUE_TO_AO ||
+        node->type_legacy == TEX_NODE_NORMAL_TO_AO ||
         node->type_legacy == TEX_NODE_NORMAL_TO_HEIGHT ||
         node->type_legacy == TEX_NODE_DIRT ||
         node->type_legacy == TEX_NODE_EDGE_WEAR ||
@@ -2039,7 +1989,14 @@ class ProgramBuilder {
       return !material_mode_;
     }
     switch (node->type_legacy) {
+      case TEX_NODE_CONST_BOOLEAN:
+      case TEX_NODE_CONST_COLOR:
+      case TEX_NODE_CONST_INT:
+      case TEX_NODE_CONST_VALUE:
+      case TEX_NODE_CONST_VECTOR:
+      case SH_NODE_VALUE:
       case TEX_NODE_COORD:
+      case TEX_NODE_UVMAP:
       case TEX_NODE_CHECKER:
       case TEX_NODE_MATH:
       case TEX_NODE_MIX_RGB:
@@ -2111,72 +2068,17 @@ class ProgramBuilder {
     return false;
   }
 
-  bool validate_group_tree(const bNodeTree &tree,
-                           std::vector<const bNodeTree *> &stack,
-                           const int depth)
+  int compile_node(const int flat, const int recursion, const bool allow_params)
   {
-    if (depth > 64) {
-      fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too deep or has a cycle");
-      return false;
+    if (flat < 0 || flat >= int(flat_.nodes.size())) {
+      fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Flat node index is out of range");
+      return -1;
     }
-    if (std::find(stack.begin(), stack.end(), &tree) != stack.end()) {
-      fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency (group)");
-      return false;
-    }
-    stack.push_back(&tree);
-    for (const bNode &child : tree.nodes) {
-      if (child.is_frame() || child.is_reroute() || child.is_group_input() ||
-          child.is_group_output() || child.is_muted())
-      {
-        continue;
-      }
-      if (child.is_group()) {
-        const bNodeTree *sub = id_cast<const bNodeTree *>(child.id);
-        if (sub == nullptr) {
-          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group node has no node tree");
-          return false;
-        }
-        BKE_ntree_update_after_single_tree_change(*G.main, const_cast<bNodeTree &>(*sub));
-        const_cast<bNodeTree *>(sub)->ensure_topology_cache();
-        if (sub->group_output_node() == nullptr) {
-          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group has no output node");
-          return false;
-        }
-        if (!validate_group_tree(*sub, stack, depth + 1)) {
-          return false;
-        }
-        continue;
-      }
-      if (!node_supported(&child)) {
-        char msg[256];
-        SNPRINTF(msg, "%s is not supported by this backend", node_ui_label(&child));
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, msg);
-        return false;
-      }
-      if (child.idname == nullptr || !STREQ(child.idname, "TextureNodeParameter")) {
-        const tex_gpu_graph::OpClassInfo info =
-            tex_gpu_graph::classify_node(child.type_legacy);
-        if (info.cls != tex_gpu_graph::OpClass::Pointwise) {
-          char msg[256];
-          SNPRINTF(msg,
-                   "Texture groups only support pointwise nodes (%s is not)",
-                   node_ui_label(&child));
-          fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, msg);
-          return false;
-        }
-      }
-    }
-    stack.pop_back();
-    return true;
-  }
-
-  int compile_node(const bNode *node, const int recursion, const bool allow_params)
-  {
-    const std::pair<const bNode *, int> key{node, context_id_ * 2 + (allow_params ? 1 : 0)};
-    auto it = node_index_.find(key);
-    if (it != node_index_.end()) {
+    const int code = flat * 2 + (allow_params ? 1 : 0);
+    auto it = compiled_index_.find(code);
+    if (it != compiled_index_.end()) {
       const int idx = it->second;
-      if (idx < int(states_.size()) && states_[idx] == 1) {
+      if (code < int(states_.size()) && states_[size_t(code)] == 1) {
         fail(TEX_EVAL_FALLBACK_CYCLES, "Dependency cycle detected in node tree");
       }
       return idx;
@@ -2186,38 +2088,25 @@ class ProgramBuilder {
       fail(TEX_EVAL_FALLBACK_CYCLES, "Node tree is too large");
       return 0;
     }
+    const bNode *node = flat_.nodes[size_t(flat)].node;
+    if (node == nullptr) {
+      fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Flat node is missing");
+      return -1;
+    }
     const int idx = int(nodes.size());
     nodes.append(CNode{});
     nodes[idx].node = node;
-    states_.push_back(1);
-    node_index_.emplace(key, idx);
+    nodes[idx].profiler_groups = flat_.nodes[size_t(flat)].profiler_groups;
+    states_[size_t(code)] = 1;
+    compiled_index_.emplace(code, idx);
 
     if (node->is_group()) {
-      const bNodeTree *ngroup = id_cast<const bNodeTree *>(node->id);
-      if (ngroup == nullptr) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group node has no node tree");
-        return idx;
-      }
-      BKE_ntree_update_after_single_tree_change(*G.main, const_cast<bNodeTree &>(*ngroup));
-      const_cast<bNodeTree *>(ngroup)->ensure_topology_cache();
-      if (ngroup->group_output_node() == nullptr) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group has no output node");
-        return idx;
-      }
-      std::vector<const bNodeTree *> stack;
-      if (!validate_group_tree(*ngroup, stack, 0)) {
-        return idx;
-      }
+      fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Group node was not flattened");
+      return idx;
     }
-
     if (!node_supported(node)) {
       char msg[256];
-      if (node->is_group()) {
-        SNPRINTF(msg, "Group nodes are not supported by this backend (%s)", node->idname);
-      }
-      else {
-        SNPRINTF(msg, "%s is not supported by this backend", node_ui_label(node));
-      }
+      SNPRINTF(msg, "%s is not supported by this backend", node_ui_label(node));
       fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, msg);
       return idx;
     }
@@ -2291,41 +2180,13 @@ class ProgramBuilder {
       }
     }
     if (node->type_legacy == TEX_NODE_TEXTURE) {
-      const Tex *nested = id_cast<const Tex *>(node->id);
-      if (nested == nullptr || node->custom2) {
+      const tex_gpu_integration::FlatNested &nested = flat_.nested[size_t(flat)];
+      if (!nested.valid) {
         fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Missing texture");
         return idx;
       }
-      if (!nested->use_nodes || nested->nodetree == nullptr) {
-        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, "Nested texture has no node tree");
-        return idx;
-      }
-      for (const Tex *active : nested_stack_) {
-        if (active == nested) {
-          fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency");
-          return idx;
-        }
-      }
-      if (root_tex_ == nested) {
-        fail(TEX_EVAL_FALLBACK_CYCLES, "Recursive texture dependency");
-        return idx;
-      }
-      nested_stack_.append(nested);
-      bNodeTree *nnt = nested->nodetree;
-      BKE_ntree_update_after_single_tree_change(*G.main, *nnt);
-      nnt->ensure_topology_cache();
-      /* Resolve the selected nested Output node. */
-      const bNode *out_node = BKE_texture_selected_output_node(nested);
-      if (out_node == nullptr || out_node->inputs.first() == nullptr) {
-        nested_stack_.pop_last();
-        fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Nested texture has no output");
-        return idx;
-      }
-      const TextureChannel ch = TextureChannel(out_node->custom2);
-      nodes[idx].nested_channel = int(ch);
-      nodes[idx].nested_input = resolve_input(
-          *out_node, out_node->inputs.first(), recursion + 1, false);
-      nested_stack_.pop_last();
+      nodes[idx].nested_channel = nested.channel;
+      nodes[idx].nested_input = resolve_binding(nested.input, recursion + 1, false, *node);
       if (!ok) {
         return idx;
       }
@@ -2333,6 +2194,8 @@ class ProgramBuilder {
     }
 
     /* Resolve inputs first so children are emitted before parents. */
+    const std::vector<tex_gpu_integration::FlatBinding> &bindings = flat_.inputs[size_t(flat)];
+    int sock_index = 0;
     for (const bNodeSocket &sock : node->inputs) {
       if (ELEM(node->type_legacy, TEX_NODE_MAP_RANGE, TEX_NODE_MAPPING, TEX_NODE_TRANSLATE,
                TEX_NODE_VECTOR_ROTATE, TEX_NODE_DILATE_ERODE, TEX_NODE_SCATTER) &&
@@ -2340,13 +2203,19 @@ class ProgramBuilder {
       {
         /* Keep socket indices stable without traversing links from a previous mode. */
         nodes[idx].inputs.append(CInput{});
+        sock_index++;
         continue;
       }
-      CInput in = resolve_input(*node, &sock, recursion + 1, allow_params);
+      if (sock_index >= int(bindings.size())) {
+        fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Missing resolved input socket");
+        return idx;
+      }
+      CInput in = resolve_binding(bindings[size_t(sock_index)], recursion + 1, allow_params, *node);
       if (!ok) {
         return idx;
       }
       nodes[idx].inputs.append(in);
+      sock_index++;
     }
 
     for (const bNodeSocket &sock : node->outputs) {
@@ -2358,7 +2227,7 @@ class ProgramBuilder {
       nodes[idx].outputs.append(t);
     }
 
-    states_[idx] = 2;
+    states_[size_t(code)] = 2;
     return idx;
   }
 };
@@ -2786,11 +2655,14 @@ class CodeGenerator {
   }
 
   /** Distance Transform (DST01) stage 1: exact horizontal squared distance to the nearest
-   * foreground seed per pixel, stored in img_output0. */
+   * foreground seed per pixel, stored in img_output0. In signed mode it stores both squared
+   * horizontal distances in img_output0 (x: nearest foreground, y: nearest background, negative
+   * when absent) together with the pixel class in z, so stage 2 can pick the opposite class. */
   std::string generate_distance_transform_stage1()
   {
     const CNode &cn = prog_.nodes[0];
     const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    const int signed_mode = (cn.node->custom2 & TEX_DT_SIGNED) ? 1 : 0;
     std::string out;
     if (!prog_.pass_inputs.is_empty()) {
       out += tex_gpu_graph::glsl_library();
@@ -2805,45 +2677,90 @@ class CodeGenerator {
     out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
     out += "  int W = dims.x;\n";
     out += "  float thr = dt_threshold_at(gid);\n";
-    out += "  float g = -1.0;\n";
-    out += "  if (dt_mask_at(gid) > thr) { g = 0.0; }\n";
-    if (tileable) {
-      out += "  else {\n";
-      out += "    int maxd = W / 2;\n";
-      out += "    for (int d = 1; d <= maxd; d++) {\n";
-      out += "      int xl = gid.x - d; if (xl < 0) { xl += W; }\n";
-      out += "      int xr = gid.x + d; if (xr >= W) { xr -= W; }\n";
-      out += "      if (dt_mask_at(ivec2(xl, gid.y)) > thr || dt_mask_at(ivec2(xr, gid.y)) > thr) "
-             "{ g = float(d * d); break; }\n";
-      out += "    }\n";
-      out += "  }\n";
+    if (!signed_mode) {
+      out += "  float g = -1.0;\n";
+      out += "  if (dt_mask_at(gid) > thr) { g = 0.0; }\n";
+      if (tileable) {
+        out += "  else {\n";
+        out += "    int maxd = W / 2;\n";
+        out += "    for (int d = 1; d <= maxd; d++) {\n";
+        out += "      int xl = gid.x - d; if (xl < 0) { xl += W; }\n";
+        out += "      int xr = gid.x + d; if (xr >= W) { xr -= W; }\n";
+        out += "      if (dt_mask_at(ivec2(xl, gid.y)) > thr || dt_mask_at(ivec2(xr, gid.y)) > thr) "
+               "{ g = float(d * d); break; }\n";
+        out += "    }\n";
+        out += "  }\n";
+      }
+      else {
+        out += "  else {\n";
+        out += "    for (int d = 1; d < W; d++) {\n";
+        out += "      bool found = false;\n";
+        out += "      if (gid.x - d >= 0 && dt_mask_at(ivec2(gid.x - d, gid.y)) > thr) { found = "
+               "true; }\n";
+        out += "      if (!found && gid.x + d < W && dt_mask_at(ivec2(gid.x + d, gid.y)) > thr) { "
+               "found = true; }\n";
+        out += "      if (found) { g = float(d * d); break; }\n";
+        out += "      if (gid.x - d < 0 && gid.x + d >= W) { break; }\n";
+        out += "    }\n";
+        out += "  }\n";
+      }
+      out += "  imageStore(img_output0, gid, vec4(g, 0.0, 0.0, 0.0));\n";
     }
     else {
-      out += "  else {\n";
-      out += "    for (int d = 1; d < W; d++) {\n";
-      out += "      bool found = false;\n";
-      out += "      if (gid.x - d >= 0 && dt_mask_at(ivec2(gid.x - d, gid.y)) > thr) { found = "
-             "true; }\n";
-      out += "      if (!found && gid.x + d < W && dt_mask_at(ivec2(gid.x + d, gid.y)) > thr) { "
-             "found = true; }\n";
-      out += "      if (found) { g = float(d * d); break; }\n";
-      out += "      if (gid.x - d < 0 && gid.x + d >= W) { break; }\n";
-      out += "    }\n";
-      out += "  }\n";
+      out += "  bool fg = dt_mask_at(gid) > thr;\n";
+      out += "  float g_fg = fg ? 0.0 : -1.0;\n";
+      out += "  float g_bg = fg ? -1.0 : 0.0;\n";
+      if (tileable) {
+        out += "  int maxd = W / 2;\n";
+        out += "  for (int d = 1; d <= maxd && (g_fg < 0.0 || g_bg < 0.0); d++) {\n";
+        out += "    int xl = gid.x - d; if (xl < 0) { xl += W; }\n";
+        out += "    int xr = gid.x + d; if (xr >= W) { xr -= W; }\n";
+        out += "    bool sl = dt_mask_at(ivec2(xl, gid.y)) > thr;\n";
+        out += "    if (sl && g_fg < 0.0) { g_fg = float(d * d); }\n";
+        out += "    if (!sl && g_bg < 0.0) { g_bg = float(d * d); }\n";
+        out += "    if (xr != xl) {\n";
+        out += "      bool sr = dt_mask_at(ivec2(xr, gid.y)) > thr;\n";
+        out += "      if (sr && g_fg < 0.0) { g_fg = float(d * d); }\n";
+        out += "      if (!sr && g_bg < 0.0) { g_bg = float(d * d); }\n";
+        out += "    }\n";
+        out += "  }\n";
+      }
+      else {
+        out += "  for (int d = 1; d < W && (g_fg < 0.0 || g_bg < 0.0); d++) {\n";
+        out += "    bool inside_range = false;\n";
+        out += "    if (gid.x - d >= 0) {\n";
+        out += "      inside_range = true;\n";
+        out += "      bool sl = dt_mask_at(ivec2(gid.x - d, gid.y)) > thr;\n";
+        out += "      if (sl && g_fg < 0.0) { g_fg = float(d * d); }\n";
+        out += "      if (!sl && g_bg < 0.0) { g_bg = float(d * d); }\n";
+        out += "    }\n";
+        out += "    if (gid.x + d < W) {\n";
+        out += "      inside_range = true;\n";
+        out += "      bool sr = dt_mask_at(ivec2(gid.x + d, gid.y)) > thr;\n";
+        out += "      if (sr && g_fg < 0.0) { g_fg = float(d * d); }\n";
+        out += "      if (!sr && g_bg < 0.0) { g_bg = float(d * d); }\n";
+        out += "    }\n";
+        out += "    if (!inside_range) { break; }\n";
+        out += "  }\n";
+      }
+      out += "  imageStore(img_output0, gid, vec4(g_fg, g_bg, fg ? 1.0 : 0.0, 0.0));\n";
     }
-    out += "  imageStore(img_output0, gid, vec4(g, 0.0, 0.0, 0.0));\n";
     out += "}\n";
     return out;
   }
 
   /** Distance Transform (DST01) stage 2: combine the horizontal squared distances of all rows
    * (read from the scratch texture bound to img_pass0) into the exact Euclidean distance and
-   * write every pass output. */
+   * write every pass output. In signed mode the scratch holds both classes (x foreground,
+   * y background) and the result takes the negative distance to the opposite class when the
+   * pixel is inside the mask and the positive distance otherwise. */
   std::string generate_distance_transform_stage2(const std::vector<PassOutputSpec> &outputs)
   {
     const CNode &cn = prog_.nodes[0];
     const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    const int signed_mode = (cn.node->custom2 & TEX_DT_SIGNED) ? 1 : 0;
     const int units = cn.node->custom1 & 0x3;
+    const std::string comp = signed_mode ? "(fg ? s.y : s.x)" : "s.x";
     std::string out;
     out += "void main()\n{\n";
     out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
@@ -2853,6 +2770,9 @@ class CodeGenerator {
     out += "  int H = dims.y;\n";
     out += "  int x = gid.x;\n";
     out += "  int y = gid.y;\n";
+    if (signed_mode) {
+      out += "  bool fg = texelFetch(img_pass0, ivec2(x, y), 0).z > 0.5;\n";
+    }
     out += "  float best = 1e30;\n";
     if (tileable) {
       out += "  int maxd = H / 2;\n";
@@ -2860,12 +2780,14 @@ class CodeGenerator {
       out += "    float dd = float(d * d);\n";
       out += "    if (dd >= best) { break; }\n";
       out += "    int r0 = y - d; if (r0 < 0) { r0 += H; }\n";
-      out += "    float g0 = texelFetch(img_pass0, ivec2(x, r0), 0).x;\n";
+      out += "    vec4 s = texelFetch(img_pass0, ivec2(x, r0), 0);\n";
+      out += "    float g0 = " + comp + ";\n";
       out += "    if (g0 >= 0.0) { best = min(best, g0 + dd); }\n";
       out += "    if (d > 0) {\n";
       out += "      int r1 = y + d; if (r1 >= H) { r1 -= H; }\n";
       out += "      if (r1 != r0) {\n";
-      out += "        float g1 = texelFetch(img_pass0, ivec2(x, r1), 0).x;\n";
+      out += "        vec4 s = texelFetch(img_pass0, ivec2(x, r1), 0);\n";
+      out += "        float g1 = " + comp + ";\n";
       out += "        if (g1 >= 0.0) { best = min(best, g1 + dd); }\n";
       out += "      }\n";
       out += "    }\n";
@@ -2876,11 +2798,13 @@ class CodeGenerator {
       out += "    float dd = float(d * d);\n";
       out += "    if (dd >= best) { break; }\n";
       out += "    if (y - d >= 0) {\n";
-      out += "      float g0 = texelFetch(img_pass0, ivec2(x, y - d), 0).x;\n";
+      out += "      vec4 s = texelFetch(img_pass0, ivec2(x, y - d), 0);\n";
+      out += "      float g0 = " + comp + ";\n";
       out += "      if (g0 >= 0.0) { best = min(best, g0 + dd); }\n";
       out += "    }\n";
       out += "    if (d > 0 && y + d < H) {\n";
-      out += "      float g1 = texelFetch(img_pass0, ivec2(x, y + d), 0).x;\n";
+      out += "      vec4 s = texelFetch(img_pass0, ivec2(x, y + d), 0);\n";
+      out += "      float g1 = " + comp + ";\n";
       out += "      if (g1 >= 0.0) { best = min(best, g1 + dd); }\n";
       out += "    }\n";
       out += "    if (y - d < 0 && y + d >= H) { break; }\n";
@@ -2900,7 +2824,12 @@ class CodeGenerator {
     if (units == 1) {
       out += "  dist = (limit > 1e-6) ? (dist / limit) : 0.0;\n";
     }
-    out += "  float dt_dist = dist;\n";
+    if (signed_mode) {
+      out += "  float dt_dist = fg ? -dist : dist;\n";
+    }
+    else {
+      out += "  float dt_dist = dist;\n";
+    }
     for (size_t k = 0; k < outputs.size(); k++) {
       const PassOutputSpec &spec = outputs[k];
       std::string expr = "dt_dist";
@@ -2953,15 +2882,22 @@ class CodeGenerator {
     out += (cn.node->custom2 & TEX_TILE_ON) ? "const bool bv_tile=true;\n" :
                                               "const bool bv_tile=false;\n";
     out += R"GLSL(
-bool bv_fg(ivec2 p){return bv_mask(p)>bv_threshold(p);}
-int bv_run(ivec2 p, int step_x, int width, bool fg, int limit){
+float bv_phi(ivec2 p){return bv_mask(p)-bv_threshold(p);}
+float bv_cross(float a,float b){
+  float d=a-b;
+  return abs(d)>1e-20 ? clamp(a/d,0.0,1.0) : 0.5;
+}
+float bv_run(ivec2 p,int step_x,int width,bool fg,float phi0,int limit){
+  float prev=phi0;
   for(int i=1;i<limit;i++){
     int x=p.x+i*step_x;
-    if(bv_tile) x=(x+width)%width;
+    if(bv_tile) x=((x%width)+width)%width;
     else if(x<0 || x>=width) break;
-    if(bv_fg(ivec2(x,p.y))!=fg) return i;
+    float cur=bv_phi(ivec2(x,p.y));
+    if((cur>0.0)!=fg) return float(i-1)+bv_cross(prev,cur);
+    prev=cur;
   }
-  return limit;
+  return float(limit);
 }
 void main(){
   ivec2 p=ivec2(gl_GlobalInvocationID.xy)*ivec2(16,1);
@@ -2971,34 +2907,49 @@ void main(){
   if(radius==0.0){
     for(int i=0;i<min(16,n.x-p.x);i++){
       ivec2 q=p+ivec2(i,0);
-      imageStore(img_output0,q,vec4(0.0,bv_fg(q)?1.0:0.0,0.0,0.0));
+      imageStore(img_output0,q,vec4(0.0,bv_phi(q),0.0,0.0));
     }
     return;
   }
   if(bv_uniform){
     for(int i=0;i<min(16,n.x-p.x);i++){
       ivec2 q=p+ivec2(i,0);
-      imageStore(img_output0,q,vec4(radius*radius,bv_fg(q)?1.0:0.0,bv_curve(q)));
+      imageStore(img_output0,q,vec4(radius*float(n.x),bv_phi(q),bv_curve(q)));
     }
     return;
   }
   int limit=min(n.x,int(ceil(radius*float(n.x)))+1);
   int count=min(16,n.x-p.x);
+  float phi[16];
   bool fg[16];
-  int left[16];
+  float left[16];
   for(int i=0;i<count;i++){
-    fg[i]=bv_fg(p+ivec2(i,0));
+    phi[i]=bv_phi(p+ivec2(i,0));
+    fg[i]=phi[i]>0.0;
   }
-  left[0]=bv_run(p,-1,n.x,fg[0],limit);
+  left[0]=bv_run(p,-1,n.x,fg[0],phi[0],limit);
   for(int i=1;i<count;i++){
-    left[i]=fg[i]==fg[i-1]?left[i-1]+1:1;
+    if(fg[i]!=fg[i-1]){
+      left[i]=1.0-bv_cross(phi[i-1],phi[i]);
+    }
+    else {
+      left[i]=(left[i-1]>=float(limit))?float(limit):min(float(limit),left[i-1]+1.0);
+    }
   }
-  int right=bv_run(p+ivec2(count-1,0),1,n.x,fg[count-1],limit);
+  float right=bv_run(p+ivec2(count-1,0),1,n.x,fg[count-1],phi[count-1],limit);
+  float rightv[16];
   for(int i=count-1;i>=0;i--){
-    if(i<count-1) right=fg[i]==fg[i+1]?right+1:1;
-    float dx=min(radius,float(min(left[i],right))/float(n.x));
+    if(i<count-1){
+      if(fg[i]!=fg[i+1]) right=bv_cross(phi[i],phi[i+1]);
+      else right=(right>=float(limit))?float(limit):min(float(limit),right+1.0);
+    }
+    rightv[i]=right;
+  }
+  for(int i=0;i<count;i++){
+    float amount=min(left[i],rightv[i]);
+    float signed_px=(left[i]<=rightv[i])?-amount:amount;
     ivec2 q=p+ivec2(i,0);
-    imageStore(img_output0,q,vec4(dx*dx,fg[i]?1.0:0.0,bv_curve(q)));
+    imageStore(img_output0,q,vec4(signed_px,phi[i],bv_curve(q)));
   }
 }
 )GLSL";
@@ -3012,27 +2963,200 @@ void main(){
     const bNode &node = *prog_.nodes[0].node;
     std::string out;
     out += (node.custom2 & TEX_TILE_ON) ?
-               "ivec2 resolve_bv(ivec2 p,ivec2 n){return (p+n)%n;}\n" :
-               "ivec2 resolve_bv(ivec2 p,ivec2 n){return clamp(p,ivec2(0),n-1);}\n";
-    out += (node.custom2 & TEX_BEVEL_ANGULAR) ?
-               "float metric_bv(float x,float y){return max(x,y);}\n" :
-               "float metric_bv(float x,float y){return x+y;}\n";
+               "const bool bv_tile=true;\nivec2 resolve_bv(ivec2 p,ivec2 n){ivec2 m=p%n;return ivec2(m.x<0?m.x+n.x:m.x,m.y<0?m.y+n.y:m.y);}\n" :
+               "const bool bv_tile=false;\nivec2 resolve_bv(ivec2 p,ivec2 n){return clamp(p,ivec2(0),n-1);}\n";
+    const bool angular = (node.custom2 & TEX_BEVEL_ANGULAR) != 0;
+    out += angular ? "const bool bv_angular=true;\nfloat metric_bv(float x,float y){return max(x,y);}\n" :
+                     "const bool bv_angular=false;\nfloat metric_bv(float x,float y){return x+y;}\n";
     out += R"GLSL(
+float bv_cross_f(float a,float b){
+  float d=a-b;
+  return abs(d)>1e-20 ? clamp(a/d,0.0,1.0) : 0.5;
+}
+float bv_phi_at(ivec2 q,ivec2 n){
+  return texelFetch(img_pass0,resolve_bv(q,n),0).y;
+}
+float bv_seg2(vec2 p,vec2 a,vec2 b){
+  if(bv_angular){
+    vec2 ab=b-a;
+    if(dot(ab,ab)<=1e-20){ vec2 e=p-a; float m=max(abs(e.x),abs(e.y)); return m*m; }
+    vec2 e0=p-a; float m0=max(abs(e0.x),abs(e0.y)); float best=m0*m0;
+    vec2 e1=p-b; float m1=max(abs(e1.x),abs(e1.y)); best=min(best,m1*m1);
+    for(int sgn=-1;sgn<=1;sgn+=2){
+      float den=ab.x-float(sgn)*ab.y;
+      if(abs(den)<=1e-20) continue;
+      float num=(p.x-a.x)-float(sgn)*(p.y-a.y);
+      float t=num/den;
+      if(t>0.0 && t<1.0){
+        vec2 e=p-(a+t*ab);
+        float m=max(abs(e.x),abs(e.y));
+        best=min(best,m*m);
+      }
+    }
+    return best;
+  }
+  vec2 ab=b-a;
+  float l2=dot(ab,ab);
+  float t=l2>1e-20 ? clamp(dot(p-a,ab)/l2,0.0,1.0) : 0.0;
+  vec2 d=p-(a+t*ab);
+  return dot(d,d);
+}
+float bv_cell_dist2(vec2 pp,int cx,int cy,ivec2 n,float invw,float invh){
+  float pa=bv_phi_at(ivec2(cx,cy),n);
+  float pb=bv_phi_at(ivec2(cx+1,cy),n);
+  float pc=bv_phi_at(ivec2(cx,cy+1),n);
+  float pd=bv_phi_at(ivec2(cx+1,cy+1),n);
+  bool A=pa>0.0;
+  bool B=pb>0.0;
+  bool C=pc>0.0;
+  bool D=pd>0.0;
+  int cross=int(A!=B)+int(B!=D)+int(C!=D)+int(A!=C);
+  if(cross==0) return 1e30;
+  vec2 pts[4];
+  int count=0;
+  if(A!=B) pts[count++]=vec2((float(cx)+bv_cross_f(pa,pb))*invw,float(cy)*invh);
+  if(B!=D) pts[count++]=vec2(float(cx+1)*invw,(float(cy)+bv_cross_f(pb,pd))*invh);
+  if(C!=D) pts[count++]=vec2((float(cx)+bv_cross_f(pc,pd))*invw,float(cy+1)*invh);
+  if(A!=C) pts[count++]=vec2(float(cx)*invw,(float(cy)+bv_cross_f(pa,pc))*invh);
+  if(count==2) return bv_seg2(pp,pts[0],pts[1]);
+  if(count==4){
+    bool center=((pa+pb+pc+pd)*0.25)>0.0;
+    if(A==center) return min(bv_seg2(pp,pts[0],pts[1]),bv_seg2(pp,pts[2],pts[3]));
+    return min(bv_seg2(pp,pts[0],pts[3]),bv_seg2(pp,pts[1],pts[2]));
+  }
+  return 1e30;
+}
+void bv_note(inout float best,inout int ncand,inout vec2 cps[4],inout bool crs[4],
+             float d,vec2 cp,bool row){
+  const float eps=3e-5;
+  if(d>best+eps) return;
+  bool improves=d<best;
+  if(!improves && ncand==0) return;
+  if(d<best-eps){best=d;ncand=0;}
+  else if(improves){best=d;}
+  for(int k=0;k<ncand;k++){
+    if(abs(cps[k].x-cp.x)<1e-4 && abs(cps[k].y-cp.y)<1e-4) return;
+  }
+  if(ncand<4){cps[ncand]=cp;crs[ncand]=row;ncand++;}
+}
 void main(){
   ivec2 p=ivec2(gl_GlobalInvocationID.xy);
   ivec2 n=ivec2(int(params[0]+0.5),int(params[1]+0.5));
   if(any(greaterThanEqual(p,n))) return;
+  float radius=abs(params[15]);
+  float invw=1.0/float(n.x);
+  float invh=1.0/float(n.y);
   vec4 row=texelFetch(img_pass0,p,0);
-  float best=row.x;
-  for(int i=1;i<n.y;i++){
-    float v=float(i)/float(n.y);
-    if(v*v>=best) break;
-    vec2 upper=texelFetch(img_pass0,resolve_bv(p+ivec2(0,i),n),0).xy;
-    vec2 lower=texelFetch(img_pass0,resolve_bv(p-ivec2(0,i),n),0).xy;
-    // A row already in the opposite class has zero horizontal offset.
-    float a=upper.y!=row.y ? 0.0 : upper.x;
-    float b=lower.y!=row.y ? 0.0 : lower.x;
-    best=min(best,metric_bv(min(a,b),v*v));
+  float phi0=row.y;
+  bool fg0=phi0>0.0;
+  float best=radius*radius;
+  vec2 cands[4];
+  bool cand_rs[4];
+  int ncand=0;
+  {
+    float dx0=min(float(n.x),abs(row.x))*invw;
+    float u0=min(radius,dx0);
+    if(u0<radius){
+      bv_note(best,ncand,cands,cand_rs,u0*u0,
+              vec2(float(p.x)+row.x,float(p.y)),true);
+    }
+  }
+  int jmax=min(n.y-1,int(ceil(radius*float(n.y)))+1);
+  float prev_p=phi0;
+  float prev_m=phi0;
+  bool hit_p=false;
+  bool hit_m=false;
+  for(int j=1;j<=jmax;j++){
+    float vprev=float(j-1)*invh;
+    if(vprev*vprev>=best) break;
+    float v=float(j)*invh;
+    float v2=v*v;
+    bool any=false;
+    for(int s=-1;s<=1;s+=2){
+      int yy=p.y+s*j;
+      if(!bv_tile && (yy<0 || yy>=n.y)) continue;
+      any=true;
+      vec4 rr=texelFetch(img_pass0,resolve_bv(ivec2(p.x,yy),n),0);
+      float sp=rr.x;
+      float dxp=min(float(n.x),abs(sp))*invw;
+      float u=min(radius,dxp);
+      float d=bv_angular ? max(u*u,v2) : (u*u+v2);
+      if(u<radius){
+        bv_note(best,ncand,cands,cand_rs,d,vec2(float(p.x)+sp,float(yy)),true);
+      }
+      if(s>0){
+        if(!hit_p){
+          float cur=rr.y;
+          if((cur>0.0)!=fg0){
+            float dv_px=float(j-1)+bv_cross_f(prev_p,cur);
+            float dv=dv_px*invh;
+            if(dv<radius){
+              bv_note(best,ncand,cands,cand_rs,dv*dv,
+                      vec2(float(p.x),float(p.y)+dv_px),false);
+            }
+            hit_p=true;
+          }
+          else prev_p=cur;
+        }
+      }
+      else {
+        if(!hit_m){
+          float cur=rr.y;
+          if((cur>0.0)!=fg0){
+            float dv_px=float(j-1)+bv_cross_f(prev_m,cur);
+            float dv=dv_px*invh;
+            if(dv<radius){
+              bv_note(best,ncand,cands,cand_rs,dv*dv,
+                      vec2(float(p.x),float(p.y)-dv_px),false);
+            }
+            hit_m=true;
+          }
+          else prev_m=cur;
+        }
+      }
+    }
+    if(!any && !bv_tile) break;
+  }
+  if(ncand>0){
+    vec2 pp=vec2(float(p.x)*invw,float(p.y)*invh);
+    float refined=best;
+    for(int k=0;k<ncand;k++){
+      vec2 cp=cands[k];
+      if(bv_tile){
+        vec2 dlt=cp-vec2(p);
+        dlt-=vec2(n)*round(dlt/vec2(n));
+        cp=vec2(p)+dlt;
+      }
+      int cx=int(floor(cp.x));
+      int cy=int(floor(cp.y));
+      float fx=cp.x-float(cx);
+      float fy=cp.y-float(cy);
+      if(cand_rs[k]){
+        refined=min(refined,bv_cell_dist2(pp,cx,cy-1,n,invw,invh));
+        refined=min(refined,bv_cell_dist2(pp,cx,cy,n,invw,invh));
+        if(fx<1e-4){
+          refined=min(refined,bv_cell_dist2(pp,cx-1,cy-1,n,invw,invh));
+          refined=min(refined,bv_cell_dist2(pp,cx-1,cy,n,invw,invh));
+        }
+        if(1.0-fx<1e-4){
+          refined=min(refined,bv_cell_dist2(pp,cx+1,cy-1,n,invw,invh));
+          refined=min(refined,bv_cell_dist2(pp,cx+1,cy,n,invw,invh));
+        }
+      }
+      else {
+        refined=min(refined,bv_cell_dist2(pp,cx-1,cy,n,invw,invh));
+        refined=min(refined,bv_cell_dist2(pp,cx,cy,n,invw,invh));
+        if(fy<1e-4){
+          refined=min(refined,bv_cell_dist2(pp,cx-1,cy-1,n,invw,invh));
+          refined=min(refined,bv_cell_dist2(pp,cx,cy-1,n,invw,invh));
+        }
+        if(1.0-fy<1e-4){
+          refined=min(refined,bv_cell_dist2(pp,cx-1,cy+1,n,invw,invh));
+          refined=min(refined,bv_cell_dist2(pp,cx,cy+1,n,invw,invh));
+        }
+      }
+    }
+    best=refined;
   }
   imageStore(img_output0,p,vec4(best,row.yzw));
 }
@@ -3046,13 +3170,14 @@ void main(){
     std::string out = bevel_constants(node);
     out += "const float bv_smooth=" + glsl_float(node.custom4) + ";\n";
     out += (node.custom2 & TEX_TILE_ON) ?
-               "ivec2 resolve_bv(ivec2 p,ivec2 n){return (p+n)%n;}\n" :
+               "ivec2 resolve_bv(ivec2 p,ivec2 n){ivec2 m=p%n;return ivec2(m.x<0?m.x+n.x:m.x,m.y<0?m.y+n.y:m.y);}\n" :
                "ivec2 resolve_bv(ivec2 p,ivec2 n){return clamp(p,ivec2(0),n-1);}\n";
     out += R"GLSL(
 float bv_height(ivec2 p,ivec2 n,vec2 curve){
   p=resolve_bv(p,n);
   vec2 row=texelFetch(img_pass0,p,0).xy;
-  if(bv_dist==0.0 || (!bv_both && (row.y>0.5)==bv_out)) return row.y;
+  bool fg=row.y>0.0;
+  if(bv_dist==0.0 || (!bv_both && (fg==bv_out))) return fg?1.0:0.0;
   float best=min(row.x,bv_dist*bv_dist);
   float t=min(1.0,sqrt(best)/abs(bv_dist));
   float s=bv_both?t:(bv_out?1.0-t:t);
@@ -3067,7 +3192,7 @@ float bv_height(ivec2 p,ivec2 n,vec2 curve){
       out += "ramp_p=s*s*(3.0-2.0*s);\n";
     else
       out += "ramp_p=s;\n";
-    out += R"GLSL(  if(bv_both) return row.y>0.5?0.5+0.5*ramp_p:0.5-0.5*ramp_p;
+    out += R"GLSL(  if(bv_both) return fg?0.5+0.5*ramp_p:0.5-0.5*ramp_p;
   return ramp_p;
 }
 )GLSL";
@@ -5109,15 +5234,143 @@ float bl_ts_dirt_noise(vec2 grid, vec2 dims, int cells)
     out += begin(0) + body + "}\n\n";
   }
 
-  /* Height to AO (PBR03): Global pass node. Mirrors `node_texture_height_to_ao_math.hh` in
-   * GLSL. The Height input is materialized whole and tapped bilinearly at pixel centers with
-   * the GPU04 border rules (Repeat when Tileable, Extend otherwise); Normal, Radius, Strength
-   * and Bias are read at the pixel center. N directions march S radial taps, each tap
-   * contributes its elevation tangent over the local surface plane of the optional Normal
-   * input, and the horizon of each direction is reduced through the angle Bias into an
-   * occlusion sine:
+  /* Value to AO (PBR03): Global pass node. Mirrors `node_texture_value_to_ao_math.hh` in
+   * GLSL. The Value input is materialized whole and tapped bilinearly at pixel centers with
+   * the GPU04 border rules (Repeat when Tileable, Extend otherwise); Radius, Strength and
+   * Bias are read at the pixel center. A local surface tangent is reconstructed from central
+   * gradients, N directions march S radial taps, and each direction measures the horizon
+   * elevation above the local tangent plane (raised to a minimum of Bias), weighted by linear
+   * distance attenuation:
+   *   occlusion = max(sin(atan(horizon)) - sin(atan(base)), 0) * (1 - r / Radius)
+   *   AO = clamp(1 - Strength * mean(occlusion), 0, 1) */
+  void emit_value_to_ao_node(const int idx, const CNode &cn, std::string &out)
+  {
+    if (cn.outputs.is_empty()) {
+      return;
+    }
+    auto begin = [&](const int o) -> std::string {
+      return std::string(glsl_type_name(cn.outputs[o])) + " " + fn_name(idx, o) + "(" +
+             fn_signature_args() + ")\n{\n";
+    };
+
+    if (material_mode() || cn.inputs.is_empty()) {
+      /* Material mode has no pixel grid: AO is 1 (unoccluded) as the diagnostic fallback
+       * (Cycles fails explicitly in intern/cycles/blender/shader.cpp). */
+      out += begin(0);
+      out += "  return " + convert_expr("1.0", VType::Float, cn.outputs[0]) + ";\n";
+      out += "}\n\n";
+      return;
+    }
+
+    const bool non_square = (cn.node->custom2 & texture_value_to_ao::NON_SQUARE_BIT) != 0;
+    const int samples = texture_value_to_ao::quality_samples(
+        (int(cn.node->custom1) & texture_value_to_ao::QUALITY_MASK) >>
+        texture_value_to_ao::QUALITY_SHIFT);
+    const float depth = texture_value_to_ao::sanitize_depth(cn.node->custom3);
+
+    std::string decls;
+    const std::string radius =
+        (cn.inputs.size() > 1) ?
+            read_input(cn.inputs[1], VType::Float, "co", "vao_rad", decls) :
+            glsl_float(texture_value_to_ao::kDefaultRadius);
+    const std::string strength =
+        (cn.inputs.size() > 2) ?
+            read_input(cn.inputs[2], VType::Float, "co", "vao_str", decls) :
+            glsl_float(texture_value_to_ao::kDefaultStrength);
+    const std::string bias =
+        (cn.inputs.size() > 3) ?
+            read_input(cn.inputs[3], VType::Float, "co", "vao_bias", decls) :
+            glsl_float(texture_value_to_ao::kDefaultBiasDeg);
+
+    if (!cn.inputs[0].is_pass_input) {
+      /* Unlinked Value: constant field, every tap matches the center, AO is 1. */
+      std::string body = decls;
+      body += "  return " + convert_expr("1.0", VType::Float, cn.outputs[0]) + ";\n";
+      out += begin(0) + body + "}\n\n";
+      return;
+    }
+
+    const CInput &cin = cn.inputs[0];
+    const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
+    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
+    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
+    const std::string sample_args = "nominal, " + std::to_string(pi.halo) + ", " +
+                                    std::to_string(int(pi.read)) + ", 1, " +
+                                    std::to_string(ext_x) + ", " + std::to_string(ext_y);
+
+    std::string body;
+    body += decls;
+    body += "  float vao_rad = " + radius + ";\n";
+    body += "  vao_rad = (abs(vao_rad) < 1.0e38) ? clamp(vao_rad, 0.0, 64.0) : " +
+            glsl_float(texture_value_to_ao::kDefaultRadius) + ";\n";
+    body += "  float vao_str = " + strength + ";\n";
+    body += "  vao_str = (abs(vao_str) < 1.0e38) ? clamp(vao_str, 0.0, 100.0) : " +
+            glsl_float(texture_value_to_ao::kDefaultStrength) + ";\n";
+    body += "  float vao_bias = " + bias + ";\n";
+    body += "  vao_bias = (abs(vao_bias) < 1.0e38) ? clamp(vao_bias, 0.0, 89.0) : " +
+            glsl_float(texture_value_to_ao::kDefaultBiasDeg) + ";\n";
+    body += "  vec2 vao_dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    body += "  vec2 vao_px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), vao_dims);\n";
+    body += "  ivec2 vao_center = ivec2(floor(vao_px + vec2(0.5)));\n";
+    body += "  #define BL_VAO_TAP(X, Y) bl_ts_sample_pixel_center(" + sampler +
+            ", vec2(X, Y), " + sample_args + ")\n";
+    body += "  float vao_h0 = BL_VAO_TAP(float(vao_center.x), float(vao_center.y)).x;\n";
+    body += "  float vao_gx = (BL_VAO_TAP(float(vao_center.x + 1), float(vao_center.y)).x - "
+            "BL_VAO_TAP(float(vao_center.x - 1), float(vao_center.y)).x) * " +
+            glsl_float(depth) + " * vao_dims.x * 0.5;\n";
+    body += "  float vao_gy = (BL_VAO_TAP(float(vao_center.x), float(vao_center.y + 1)).x - "
+            "BL_VAO_TAP(float(vao_center.x), float(vao_center.y - 1)).x) * " +
+            glsl_float(depth) + " * " +
+            std::string(non_square ? "vao_dims.x" : "vao_dims.y") + " * 0.5;\n";
+    body += "  float vao_tb = tan(radians(vao_bias));\n";
+    body += "  float vao_occ = 0.0;\n";
+    body += "  const int vao_n_dir = " + std::to_string(samples) + ";\n";
+    body += "  const int vao_steps = " + std::to_string(texture_value_to_ao::kRaySteps) + ";\n";
+    body += "  for (int k = 0; k < vao_n_dir; k++) {\n";
+    body += "    float vao_ang = 6.28318530717958647692 * float(k) / float(vao_n_dir);\n";
+    body += "    vec2 vao_dir = vec2(cos(vao_ang), sin(vao_ang));\n";
+    body += "    float vao_dir_tan = vao_gx * vao_dir.x + vao_gy * vao_dir.y;\n";
+    body += "    float vao_base = max(vao_dir_tan, vao_tb);\n";
+    body += "    float vao_hor = vao_base;\n";
+    body += "    float vao_hr = 0.0;\n";
+    body += "    for (int j = 1; j <= vao_steps; j++) {\n";
+    body += "      float vao_t = vao_rad * float(j) / float(vao_steps);\n";
+    body += "      vec2 vao_off = vec2(vao_dir.x * vao_t * vao_dims.x, vao_dir.y * vao_t * " +
+            std::string(non_square ? "vao_dims.x" : "vao_dims.y") + ");\n";
+    body += "      float vao_ht = BL_VAO_TAP(float(vao_center.x) + vao_off.x, "
+            "float(vao_center.y) + vao_off.y).x;\n";
+    body += "      float vao_dz = (vao_ht - vao_h0) * " + glsl_float(depth) + ";\n";
+    body += "      float vao_slope = vao_t > 1.0e-6 ? vao_dz / vao_t : vao_base;\n";
+    body += "      if (vao_slope > vao_hor + " + glsl_float(texture_value_to_ao::kHorizonEpsilon) + ") {\n";
+    body += "        vao_hor = vao_slope;\n";
+    body += "        vao_hr = vao_t;\n";
+    body += "      }\n";
+    body += "    }\n";
+    body += "    if (vao_hor > vao_base) {\n";
+    body += "      float vao_sh = vao_hor / sqrt(1.0 + vao_hor * vao_hor);\n";
+    body += "      float vao_sb = vao_base / sqrt(1.0 + vao_base * vao_base);\n";
+    body += "      float vao_w = vao_rad > 1.0e-6 ? max(0.0, 1.0 - vao_hr / vao_rad) : 0.0;\n";
+    body += "      vao_occ += max(vao_sh - vao_sb, 0.0) * vao_w;\n";
+    body += "    }\n";
+    body += "  }\n";
+    body += "  #undef BL_VAO_TAP\n";
+    body += "  float vao_ao = clamp(1.0 - vao_str * vao_occ / float(vao_n_dir), 0.0, 1.0);\n";
+    body += "  return " + convert_expr("vao_ao", VType::Float, cn.outputs[0]) + ";\n";
+    out += begin(0) + body + "}\n\n";
+  }
+
+  /* Normal to AO (PBR10): Global pass node. Mirrors `node_texture_normal_to_ao_math.hh` in
+   * GLSL. The Normal input is materialized whole and tapped bilinearly at pixel centers with
+   * the GPU04 border rules (Repeat when Tileable, Extend otherwise); Radius, Strength and
+   * Bias are read at the pixel center. N directions march S radial taps; each tap decodes the
+   * sampled normal into a surface gradient and integrates its slope along the direction
+   * relative to the center tangent plane. The per-direction horizon is reduced through the
+   * angle Bias into an occlusion sine:
    *   AO = clamp(1 - Strength * mean(sin(max(0, atan(horizon) - Bias))), 0, 1) */
-  void emit_height_to_ao_node(const int idx, const CNode &cn, std::string &out)
+  void emit_normal_to_ao_node(const int idx, const CNode &cn, std::string &out)
   {
     if (cn.outputs.is_empty()) {
       return;
@@ -5137,35 +5390,27 @@ float bl_ts_dirt_noise(vec2 grid, vec2 dims, int cells)
     }
 
     const bool directx = (cn.node->custom1 & 1) != 0;
-    const bool non_square = (cn.node->custom2 & texture_height_to_ao::NON_SQUARE_BIT) != 0;
-    const int samples = texture_height_to_ao::quality_samples(
-        (int(cn.node->custom1) & texture_height_to_ao::QUALITY_MASK) >>
-        texture_height_to_ao::QUALITY_SHIFT);
-    const int ray_steps = (cn.node->custom2 & texture_height_to_ao::GPU_OPTIMIZATION_BIT) != 0 ?
-                              texture_height_to_ao::kOptimizedRaySteps :
-                              texture_height_to_ao::kRaySteps;
-    const float height_depth = texture_height_to_ao::sanitize_height_depth(cn.node->custom3);
+    const bool non_square = (cn.node->custom2 & texture_normal_to_ao::NON_SQUARE_BIT) != 0;
+    const int samples = texture_normal_to_ao::quality_samples(
+        (int(cn.node->custom1) & texture_normal_to_ao::QUALITY_MASK) >>
+        texture_normal_to_ao::QUALITY_SHIFT);
 
     std::string decls;
-    const std::string normal =
-        (cn.inputs.size() > 1) ?
-            read_input(cn.inputs[1], VType::Color, "co", "h2ao_nrm", decls) :
-            std::string("vec4(0.5, 0.5, 1.0, 1.0)");
     const std::string radius =
-        (cn.inputs.size() > 2) ?
-            read_input(cn.inputs[2], VType::Float, "co", "h2ao_rad", decls) :
-            glsl_float(texture_height_to_ao::kDefaultRadius);
+        (cn.inputs.size() > 1) ?
+            read_input(cn.inputs[1], VType::Float, "co", "nao_rad", decls) :
+            glsl_float(texture_normal_to_ao::kDefaultRadius);
     const std::string strength =
-        (cn.inputs.size() > 3) ?
-            read_input(cn.inputs[3], VType::Float, "co", "h2ao_str", decls) :
-            glsl_float(texture_height_to_ao::kDefaultStrength);
+        (cn.inputs.size() > 2) ?
+            read_input(cn.inputs[2], VType::Float, "co", "nao_str", decls) :
+            glsl_float(texture_normal_to_ao::kDefaultStrength);
     const std::string bias =
-        (cn.inputs.size() > 4) ?
-            read_input(cn.inputs[4], VType::Float, "co", "h2ao_bias", decls) :
-            glsl_float(texture_height_to_ao::kDefaultBiasDeg);
+        (cn.inputs.size() > 3) ?
+            read_input(cn.inputs[3], VType::Float, "co", "nao_bias", decls) :
+            glsl_float(texture_normal_to_ao::kDefaultBiasDeg);
 
     if (!cn.inputs[0].is_pass_input) {
-      /* Unlinked Height: constant field, every tap matches the center, AO is 1. */
+      /* Unlinked Normal is the constant flat normal: AO is 1. */
       std::string body = decls;
       body += "  return " + convert_expr("1.0", VType::Float, cn.outputs[0]) + ";\n";
       out += begin(0) + body + "}\n\n";
@@ -5180,61 +5425,73 @@ float bl_ts_dirt_noise(vec2 grid, vec2 dims, int cells)
     const std::string sample_args = "nominal, " + std::to_string(pi.halo) + ", " +
                                     std::to_string(int(pi.read)) + ", 1, " +
                                     std::to_string(ext_x) + ", " + std::to_string(ext_y);
+    const std::string grad_fn = "bl_nao_grad_" + std::to_string(idx);
 
     std::string body;
+    body += "vec2 " + grad_fn + "(vec4 c)\n{\n";
+    body += "  vec3 n = c.rgb * 2.0 - 1.0;\n";
+    body += std::string("  n.y = ") + (directx ? "-n.y" : "n.y") + ";\n";
+    body += "  float len = length(n);\n";
+    body += "  n = (len > 1.0e-6 && abs(len) < 1.0e38) ? (n / len) : vec3(0.0, 0.0, 1.0);\n";
+    body += "  float ok = n.z > 1.0e-4 ? 1.0 : 0.0;\n";
+    body += "  return ok * vec2(-n.x / max(n.z, 1.0e-4), -n.y / max(n.z, 1.0e-4));\n";
+    body += "}\n\n";
+    body += begin(0);
     body += decls;
-    body += "  float h2ao_rad = " + radius + ";\n";
-    body += "  h2ao_rad = (abs(h2ao_rad) < 1.0e38) ? clamp(h2ao_rad, 0.0, 64.0) : 1.0;\n";
-    body += "  float h2ao_str = " + strength + ";\n";
-    body += "  h2ao_str = (abs(h2ao_str) < 1.0e38) ? clamp(h2ao_str, 0.0, 100.0) : 1.0;\n";
-    body += "  float h2ao_bias = " + bias + ";\n";
-    body += "  h2ao_bias = (abs(h2ao_bias) < 1.0e38) ? clamp(h2ao_bias, 0.0, 89.0) : 30.0;\n";
-    body += "  vec2 h2ao_dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
+    body += "  float nao_rad = " + radius + ";\n";
+    body += "  nao_rad = (abs(nao_rad) < 1.0e38) ? clamp(nao_rad, 0.0, 64.0) : " +
+            glsl_float(texture_normal_to_ao::kDefaultRadius) + ";\n";
+    body += "  float nao_str = " + strength + ";\n";
+    body += "  nao_str = (abs(nao_str) < 1.0e38) ? clamp(nao_str, 0.0, 100.0) : " +
+            glsl_float(texture_normal_to_ao::kDefaultStrength) + ";\n";
+    body += "  float nao_bias = " + bias + ";\n";
+    body += "  nao_bias = (abs(nao_bias) < 1.0e38) ? clamp(nao_bias, 0.0, 89.0) : " +
+            glsl_float(texture_normal_to_ao::kDefaultBiasDeg) + ";\n";
+    body += "  vec2 nao_dims = vec2(max(params[0], 1.0), max(params[1], 1.0));\n";
     body += "  ivec2 nominal = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
-    body += "  vec2 h2ao_px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
-            "vec2(params[9], params[11]), h2ao_dims);\n";
-    body += "  ivec2 h2ao_center = ivec2(floor(h2ao_px + vec2(0.5)));\n";
-    body += "  #define BL_H2AO_TAP(X, Y) bl_ts_sample_pixel_center(" + sampler +
+    body += "  vec2 nao_px = bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+            "vec2(params[9], params[11]), nao_dims);\n";
+    body += "  ivec2 nao_center = ivec2(floor(nao_px + vec2(0.5)));\n";
+    body += "  #define BL_NAO_TAP(X, Y) bl_ts_sample_pixel_center(" + sampler +
             ", vec2(X, Y), " + sample_args + ")\n";
-    body += "  float h2ao_h0 = BL_H2AO_TAP(float(h2ao_center.x), float(h2ao_center.y)).x;\n";
-    body += "  vec3 h2ao_n = (" + normal + ").rgb * 2.0 - 1.0;\n";
-    body += std::string("  h2ao_n.y = ") + (directx ? "-h2ao_n.y" : "h2ao_n.y") + ";\n";
-    body += "  float h2ao_nlen = length(h2ao_n);\n";
-    body += "  h2ao_n = (h2ao_nlen > 1.0e-6 && abs(h2ao_nlen) < 1.0e38) ? (h2ao_n / h2ao_nlen) : "
-            "vec3(0.0, 0.0, 1.0);\n";
-    body += "  float h2ao_px_ok = h2ao_n.z > 1.0e-4 ? 1.0 : 0.0;\n";
-    body += "  float h2ao_gx = h2ao_px_ok * (-h2ao_n.x / max(h2ao_n.z, 1.0e-4));\n";
-    body += "  float h2ao_gy = h2ao_px_ok * (-h2ao_n.y / max(h2ao_n.z, 1.0e-4));\n";
-    body += "  float h2ao_tb = tan(radians(h2ao_bias));\n";
-    body += "  float h2ao_occ = 0.0;\n";
-    body += "  const int h2ao_n_dir = " + std::to_string(samples) + ";\n";
-    body += "  const int h2ao_steps = " + std::to_string(ray_steps) + ";\n";
-    body += "  for (int k = 0; k < h2ao_n_dir; k++) {\n";
-    body += "    float h2ao_ang = 6.28318530717958647692 * float(k) / float(h2ao_n_dir);\n";
-    body += "    vec2 h2ao_dir = vec2(cos(h2ao_ang), sin(h2ao_ang));\n";
-    body += "    float h2ao_hor = 0.0;\n";
-    body += "    for (int j = 1; j <= h2ao_steps; j++) {\n";
-    body += "      float h2ao_t = h2ao_rad * float(j) / float(h2ao_steps);\n";
-    body += "      vec2 h2ao_off = vec2(h2ao_dir.x * h2ao_t * h2ao_dims.x, h2ao_dir.y * h2ao_t * " +
-            std::string(non_square ? "h2ao_dims.x" : "h2ao_dims.y") + ");\n";
-    body += "      float h2ao_ht = BL_H2AO_TAP(float(h2ao_center.x) + h2ao_off.x, "
-            "float(h2ao_center.y) + h2ao_off.y).x;\n";
-    body += "      float h2ao_du = h2ao_off.x / h2ao_dims.x;\n";
-    body += "      float h2ao_dv = h2ao_off.y / h2ao_dims.y;\n";
-    body += "      float h2ao_dz = (h2ao_ht - h2ao_h0) * " + glsl_float(height_depth) +
-            " - (h2ao_gx * h2ao_du + h2ao_gy * h2ao_dv);\n";
-    body += "      float h2ao_tan = h2ao_t > 1.0e-6 ? h2ao_dz / h2ao_t : 0.0;\n";
-    body += "      h2ao_hor = max(h2ao_hor, h2ao_tan);\n";
+    body += "  vec2 nao_g0 = " + grad_fn +
+            "(BL_NAO_TAP(float(nao_center.x), float(nao_center.y)));\n";
+    body += "  float nao_tb = tan(radians(nao_bias));\n";
+    body += "  float nao_occ = 0.0;\n";
+    body += "  const int nao_n_dir = " + std::to_string(samples) + ";\n";
+    body += "  const int nao_steps = " + std::to_string(texture_normal_to_ao::kRaySteps) + ";\n";
+    body += "  for (int k = 0; k < nao_n_dir; k++) {\n";
+    body += "    float nao_ang = 6.28318530717958647692 * float(k) / float(nao_n_dir);\n";
+    body += "    vec2 nao_dir = vec2(cos(nao_ang), sin(nao_ang));\n";
+    body += "    float nao_slope0 = dot(nao_g0, nao_dir);\n";
+    body += "    float nao_hor = 0.0;\n";
+    body += "    float nao_prev_t = 0.0;\n";
+    body += "    float nao_prev_slope = nao_slope0;\n";
+    body += "    float nao_height = 0.0;\n";
+    body += "    for (int j = 1; j <= nao_steps; j++) {\n";
+    body += "      float nao_u = float(j) / float(nao_steps);\n";
+    body += "      float nao_t = nao_rad * nao_u * nao_u;\n";
+    body += "      vec2 nao_off = vec2(nao_dir.x * nao_t * nao_dims.x, nao_dir.y * nao_t * " +
+            std::string(non_square ? "nao_dims.x" : "nao_dims.y") + ");\n";
+    body += "      vec4 nao_c = BL_NAO_TAP(float(nao_center.x) + nao_off.x, "
+            "float(nao_center.y) + nao_off.y);\n";
+    body += "      float nao_slope = dot(" + grad_fn + "(nao_c), nao_dir);\n";
+    body += "      float nao_dt = nao_t - nao_prev_t;\n";
+    body += "      nao_height += 0.5 * (nao_prev_slope + nao_slope) * nao_dt;\n";
+    body += "      float nao_tan = nao_t > 1.0e-6 ? nao_height / nao_t : 0.0;\n";
+    body += "      nao_hor = max(nao_hor, nao_tan);\n";
+    body += "      nao_prev_t = nao_t;\n";
+    body += "      nao_prev_slope = nao_slope;\n";
     body += "    }\n";
-    body += "    if (h2ao_hor > h2ao_tb) {\n";
-    body += "      float h2ao_te = (h2ao_hor - h2ao_tb) / (1.0 + h2ao_hor * h2ao_tb);\n";
-    body += "      h2ao_occ += (h2ao_te > 0.0) ? (h2ao_te / sqrt(1.0 + h2ao_te * h2ao_te)) : 0.0;\n";
+    body += "    if (nao_hor > nao_tb) {\n";
+    body += "      float nao_te = (nao_hor - nao_tb) / (1.0 + nao_hor * nao_tb);\n";
+    body += "      nao_occ += (nao_te > 0.0) ? (nao_te / sqrt(1.0 + nao_te * nao_te)) : 0.0;\n";
     body += "    }\n";
     body += "  }\n";
-    body += "  #undef BL_H2AO_TAP\n";
-    body += "  float h2ao_ao = clamp(1.0 - h2ao_str * h2ao_occ / float(h2ao_n_dir), 0.0, 1.0);\n";
-    body += "  return " + convert_expr("h2ao_ao", VType::Float, cn.outputs[0]) + ";\n";
-    out += begin(0) + body + "}\n\n";
+    body += "  #undef BL_NAO_TAP\n";
+    body += "  float nao_ao = clamp(1.0 - nao_str * nao_occ / float(nao_n_dir), 0.0, 1.0);\n";
+    body += "  return " + convert_expr("nao_ao", VType::Float, cn.outputs[0]) + ";\n";
+    out += body + "}\n\n";
   }
 
   /* Bilateral Blur filter (COM02): Global pass node. Every output pixel accumulates the
@@ -6365,8 +6622,21 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     /* Mirror ts_evaluate's integer order keys. Insertion sort is bounded by 9x9 cells. */
     constexpr int pitch = 2 * texture_tile_sampler::kMaxOverlap + 1;
     pre += "  int ts_order[" + std::to_string(pitch * pitch) + "];\n";
+    /* Mirror Scatter's conservative ring bound. Only uniform maps are valid here,
+     * before evaluating any displaced instance centers. */
+    auto uniform_input = [&](int i) { return cn.inputs[i].is_const || cn.inputs[i].is_param; };
+    if (uniform_input(13) && uniform_input(15) && uniform_input(16) && uniform_input(17)) {
+      pre += "  if (all(equal((" + vars[17] + ").rg, vec2(0.5)))) {\n";
+      pre += "    float reach = ts_posr + 2.0 * abs(" + vars[15] + " * " + vars[16] +
+             ") + 1.415 * ts_size * max(0.0, " + vars[13] + ") + 1.0e-5;\n";
+      pre += "    while (ts_ov > 0 && reach < float(2 * ts_ov - 1)) { --ts_ov; }\n";
+      pre += "  }\n";
+    }
     pre += "  int ts_side = 2 * ts_ov + 1;\n";
     pre += "  int ts_count = ts_side * ts_side;\n";
+    if (uniform_input(9) && uniform_input(10)) {
+      pre += "  if (" + vars[9] + " * " + vars[10] + " <= 0.0) { ts_count = 0; }\n";
+    }
     pre += "  int ts_amount = int(clamp(" + vars[22] + ", 0.0, 1.0) * 1024.0 + 0.5);\n";
     pre += "  if (ts_amount > 0 && ts_count > 1) {\n";
     pre += "    for (int i = 0; i < ts_count; ++i) {\n";
@@ -6537,11 +6807,78 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       return;
     }
     if (node->idname != nullptr && STREQ(node->idname, "TextureNodeParameter")) {
-      /* Inlined by resolve_input as a constant or parameter; no function is referenced. */
+      /* Inlined by resolve_binding as a constant or parameter; no function is referenced. */
       return;
     }
     if (node->is_group()) {
       /* Expanded inline through the group output node; no function is referenced. */
+      return;
+    }
+    if (node->idname != nullptr && STREQ(node->idname, "NodeImplicitConversion")) {
+      if (cn.inputs.is_empty()) {
+        return;
+      }
+      const bNodeSocket *out_sock = node->outputs.first();
+      if (out_sock == nullptr) {
+        return;
+      }
+      const eNodeSocketDatatype target_type = eNodeSocketDatatype(out_sock->type);
+      if (!ELEM(target_type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA)) {
+        return;
+      }
+      std::string decls;
+      const CInput &in = cn.inputs[0];
+      const std::string raw = read_input(in, in.type, "co", "ic_in", decls);
+      std::string converted;
+      if (target_type == SOCK_VECTOR) {
+        if (in.type == VType::Float) {
+          converted = "vec3(" + raw + ")";
+        }
+        else if (in.type == VType::Color) {
+          converted = "(" + raw + ").xyz";
+        }
+        else {
+          converted = raw;
+        }
+      }
+      else if (target_type == SOCK_RGBA) {
+        if (in.type == VType::Float) {
+          converted = "vec4(" + raw + ", " + raw + ", " + raw + ", 1.0)";
+        }
+        else if (in.type == VType::Vector) {
+          converted = "vec4((" + raw + ").x * 0.5 + 0.5, (" + raw + ").y * 0.5 + 0.5, (" +
+                      raw + ").z * 0.5 + 0.5, 1.0)";
+        }
+        else {
+          converted = raw;
+        }
+      }
+      else {
+        std::string scalar;
+        if (in.type == VType::Color) {
+          scalar = "dot((" + raw + ").rgb, vec3(1.0 / 3.0))";
+        }
+        else if (in.type == VType::Vector) {
+          scalar = "(" + raw + ").x";
+        }
+        else {
+          scalar = raw;
+        }
+        if (target_type == SOCK_INT) {
+          converted = "float(int(" + scalar + "))";
+        }
+        else if (target_type == SOCK_BOOLEAN) {
+          converted = "float((" + scalar + ") != 0.0)";
+        }
+        else {
+          converted = scalar;
+        }
+      }
+      out += std::string(glsl_type_name(cn.outputs[0])) + " " + fn_name(idx, 0) + "(" +
+             fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + converted + ";\n";
+      out += "}\n\n";
       return;
     }
     if (node->type_legacy == TEX_NODE_GPU_TEST) {
@@ -6554,8 +6891,12 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       emit_height_to_normal_node(idx, cn, out);
       return;
     }
-    if (node->type_legacy == TEX_NODE_HEIGHT_TO_AO) {
-      emit_height_to_ao_node(idx, cn, out);
+    if (node->type_legacy == TEX_NODE_VALUE_TO_AO) {
+      emit_value_to_ao_node(idx, cn, out);
+      return;
+    }
+    if (node->type_legacy == TEX_NODE_NORMAL_TO_AO) {
+      emit_normal_to_ao_node(idx, cn, out);
       return;
     }
     if (node->type_legacy == TEX_NODE_NORMAL_TO_HEIGHT) {
@@ -7075,6 +7416,90 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
           emit_out(output_index("Fac", SOCK_FLOAT), decls_extra, "  " + call, "ck_fac");
           break;
         }
+        case TEX_NODE_MODERN_MIX: {
+          const NodeShaderMix *mix = static_cast<const NodeShaderMix *>(node->storage);
+          int data_type = mix != nullptr ? int(mix->data_type) : int(SOCK_FLOAT);
+          if (!ELEM(data_type, int(SOCK_FLOAT), int(SOCK_VECTOR), int(SOCK_RGBA))) {
+            data_type = int(SOCK_FLOAT);
+          }
+          const bool clamp_factor = mix == nullptr || mix->clamp_factor != 0;
+          if (data_type == int(SOCK_RGBA)) {
+            const int blend_type = mix != nullptr ? int(mix->blend_type) : int(MA_RAMP_BLEND);
+            const std::string factor = input_var("Factor_Float", SOCK_FLOAT, "1.0");
+            const std::string col1 = input_var("A_Color", SOCK_RGBA, "vec4(0.5, 0.5, 0.5, 1.0)");
+            const std::string col2 = input_var("B_Color", SOCK_RGBA, "vec4(0.5, 0.5, 0.5, 1.0)");
+            const std::string fac = clamp_factor ? "clamp(" + factor + ", 0.0, 1.0)" : factor;
+            std::string expr = "bl_ramp_blend(" + std::to_string(blend_type) + ", " + col1 +
+                               ", " + fac + ", " + col2 + ")";
+            if (mix != nullptr && mix->clamp_result != 0) {
+              expr = "clamp(" + expr + ", vec4(0.0), vec4(1.0))";
+            }
+            const int out_index = output_index("Result_Color", SOCK_RGBA);
+            if (out_index >= 0) {
+              fn(out_index, "  return " + expr + ";\n");
+            }
+          }
+          else if (data_type == int(SOCK_VECTOR)) {
+            const bool non_uniform = mix != nullptr &&
+                                     mix->factor_mode != NODE_MIX_MODE_UNIFORM;
+            const std::string value1 = input_var("A_Vector", SOCK_VECTOR, "vec3(0.0)");
+            const std::string value2 = input_var("B_Vector", SOCK_VECTOR, "vec3(0.0)");
+            std::string fac;
+            if (non_uniform) {
+              const std::string raw = input_var("Factor_Vector", SOCK_VECTOR, "vec3(0.5)");
+              fac = clamp_factor ? "clamp(" + raw + ", vec3(0.0), vec3(1.0))" : raw;
+            }
+            else {
+              const std::string raw = input_var("Factor_Float", SOCK_FLOAT, "1.0");
+              fac = clamp_factor ? "clamp(" + raw + ", 0.0, 1.0)" : raw;
+            }
+            const int out_index = output_index("Result_Vector", SOCK_VECTOR);
+            if (out_index >= 0) {
+              fn(out_index,
+                 "  return " + value1 + " + (" + value2 + " - " + value1 + ") * " + fac +
+                     ";\n");
+            }
+          }
+          else {
+            const std::string value1 = input_var("A_Float", SOCK_FLOAT, "0.0");
+            const std::string value2 = input_var("B_Float", SOCK_FLOAT, "0.0");
+            const std::string raw = input_var("Factor_Float", SOCK_FLOAT, "1.0");
+            const std::string fac = clamp_factor ? "clamp(" + raw + ", 0.0, 1.0)" : raw;
+            const int out_index = output_index("Result_Float", SOCK_FLOAT);
+            if (out_index >= 0) {
+              fn(out_index,
+                 "  return " + value1 + " + (" + value2 + " - " + value1 + ") * " + fac +
+                     ";\n");
+            }
+          }
+          break;
+        }
+        case TEX_NODE_MODERN_SWITCH: {
+          const NodeSwitch *sw = static_cast<const NodeSwitch *>(node->storage);
+          const int data_type = sw != nullptr && ELEM(sw->input_type,
+                                                      SOCK_FLOAT,
+                                                      SOCK_INT,
+                                                      SOCK_BOOLEAN,
+                                                      SOCK_VECTOR,
+                                                      SOCK_RGBA) ?
+                                    int(sw->input_type) :
+                                    int(SOCK_FLOAT);
+          const char *fallback = data_type == SOCK_RGBA ? "vec4(0.0)" :
+                                 data_type == SOCK_VECTOR ? "vec3(0.0)" :
+                                                            "0.0";
+          const std::string factor = input_var("Factor", SOCK_FLOAT, "0.0");
+          const std::string false_value = input_var("False", data_type, fallback);
+          const std::string true_value = input_var("True", data_type, fallback);
+          if (data_type == SOCK_FLOAT || data_type == SOCK_VECTOR || data_type == SOCK_RGBA) {
+            fn(0, "  return mix(" + false_value + ", " + true_value + ", " + factor + ");\n");
+          }
+          else {
+            fn(0,
+               "  return (" + factor + " != 0.0 ? " + true_value + " : " + false_value +
+                   ");\n");
+          }
+          break;
+        }
         default:
           break;
       }
@@ -7082,6 +7507,69 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     }
 
     switch (node->type_legacy) {
+      case TEX_NODE_CONST_BOOLEAN: {
+        const bNodeSocketValueBoolean *value =
+            node->outputs.first() != nullptr ?
+                static_cast<const bNodeSocketValueBoolean *>(node->outputs.first()->default_value) :
+                nullptr;
+        const float result = value != nullptr && value->value ? 1.0f : 0.0f;
+        fn(0, "  return " + convert_expr(glsl_float(result), VType::Float, cn.outputs[0]) + ";\n");
+        break;
+      }
+      case TEX_NODE_CONST_INT: {
+        const bNodeSocketValueInt *value =
+            node->outputs.first() != nullptr ?
+                static_cast<const bNodeSocketValueInt *>(node->outputs.first()->default_value) :
+                nullptr;
+        const float result = value != nullptr ? float(value->value) : 0.0f;
+        fn(0, "  return " + convert_expr(glsl_float(result), VType::Float, cn.outputs[0]) + ";\n");
+        break;
+      }
+      case TEX_NODE_CONST_VALUE: {
+        const bNodeSocketValueFloat *value =
+            node->outputs.first() != nullptr ?
+                static_cast<const bNodeSocketValueFloat *>(node->outputs.first()->default_value) :
+                nullptr;
+        const float result = value != nullptr ? value->value : 0.0f;
+        fn(0, "  return " + convert_expr(glsl_float(result), VType::Float, cn.outputs[0]) + ";\n");
+        break;
+      }
+      case TEX_NODE_CONST_VECTOR: {
+        const bNodeSocketValueVector *value =
+            node->outputs.first() != nullptr ?
+                static_cast<const bNodeSocketValueVector *>(node->outputs.first()->default_value) :
+                nullptr;
+        const float x = value != nullptr ? value->value[0] : 0.0f;
+        const float y = value != nullptr ? value->value[1] : 0.0f;
+        const float z = value != nullptr ? value->value[2] : 0.0f;
+        const std::string expr =
+            "vec3(" + glsl_float(x) + ", " + glsl_float(y) + ", " + glsl_float(z) + ")";
+        fn(0, "  return " + convert_expr(expr, VType::Vector, cn.outputs[0]) + ";\n");
+        break;
+      }
+      case TEX_NODE_CONST_COLOR: {
+        const bNodeSocketValueRGBA *value =
+            node->outputs.first() != nullptr ?
+                static_cast<const bNodeSocketValueRGBA *>(node->outputs.first()->default_value) :
+                nullptr;
+        const float r = value != nullptr ? value->value[0] : 0.0f;
+        const float g = value != nullptr ? value->value[1] : 0.0f;
+        const float b = value != nullptr ? value->value[2] : 0.0f;
+        const float a = value != nullptr ? value->value[3] : 1.0f;
+        const std::string expr = "vec4(" + glsl_float(r) + ", " + glsl_float(g) + ", " +
+                                 glsl_float(b) + ", " + glsl_float(a) + ")";
+        fn(0, "  return " + convert_expr(expr, VType::Color, cn.outputs[0]) + ";\n");
+        break;
+      }
+      case SH_NODE_VALUE: {
+        const bNodeSocketValueFloat *socket_value =
+            node->outputs.first() != nullptr ?
+                static_cast<const bNodeSocketValueFloat *>(node->outputs.first()->default_value) :
+                nullptr;
+        const float value = socket_value != nullptr ? socket_value->value : 0.0f;
+        fn(0, "  return " + convert_expr(glsl_float(value), VType::Float, cn.outputs[0]) + ";\n");
+        break;
+      }
       case TEX_NODE_RANDOM_TRANSFORM: {
         if (vars.size() < 9) {
           fn(0, "  return vec3(0.0);\n");
@@ -7553,6 +8041,10 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       }
       case TEX_NODE_COORD: {
         fn(0, "  return co;\n");
+        break;
+      }
+      case TEX_NODE_UVMAP: {
+        fn(0, "  return vec3((co.x + 1.0) * 0.5, (co.y + 1.0) * 0.5, 0.0);\n");
         break;
       }
       case TEX_NODE_CHECKER: {
@@ -9529,6 +10021,7 @@ void tex_gpu_cache_clear()
     gpu::GPU_secondary_context_restore_saved(g_secondary_context, prev);
   }
   g_shader_cache.clear();
+  tex_material_cache_clear();
 }
 
 /** \} */
@@ -10272,7 +10765,10 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
     if (prof_node_count == 1 && builder.nodes[0].node != nullptr) {
       char key[48];
       prof_node_key(builder.nodes[0].node, key, sizeof(key));
-      tex_profiler_node_end(prof, key, 0.0, 0.0, true, false);
+      const double ms = tex_profiler_node_end(prof, key, 0.0, 0.0, true, false);
+      for (const auto &group : builder.nodes[0].profiler_groups) {
+        tex_profiler_add_group_time(prof, group, ms, TEX_PROF_BACKEND_GPU, false);
+      }
     }
     else if (prof_node_count > 1) {
       /* Fused pointwise graph: individual node cost is not separable, expose the shared
@@ -10286,6 +10782,9 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
         prof_node_key(cn.node, key, sizeof(key));
         tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
         tex_profiler_node_end(prof, key, share, 0.0, false, true);
+        for (const auto &group : cn.profiler_groups) {
+          tex_profiler_add_group_time(prof, group, share, TEX_PROF_BACKEND_GPU, true);
+        }
       }
     }
   }
@@ -10345,7 +10844,8 @@ static bool bevel_prefix_cached(bNodeTree &tree,
                                 const tex_gpu_graph::Plan &plan,
                                 const std::vector<const bNode *> &nodes,
                                 const tex_gpu_graph::RevisionTable &table,
-                                const TexEvalOptions &options)
+                                const TexEvalOptions &options,
+                                const Span<TexEvalTarget> targets)
 {
   if (!g_bevel_field.texture || plan.targets.size() != 1 || plan.passes.size() < 2) {
     return false;
@@ -10364,7 +10864,7 @@ static bool bevel_prefix_cached(bNodeTree &tree,
   }
   ProgramBuilder builder(tree);
   builder.set_pass_contract_size(target.contract.width, target.contract.height);
-  if (!builder.build_pass(plan, last, nodes)) {
+  if (!builder.build_pass(plan, last, nodes, targets)) {
     return false;
   }
   CodeGenerator generator(builder);
@@ -10376,6 +10876,7 @@ static bool bevel_prefix_cached(bNodeTree &tree,
 bool dispatch_multipass_plan(bNodeTree &ntree,
                              const tex_gpu_graph::Plan &plan,
                              const std::vector<const bNode *> &plan_nodes,
+                             const Span<TexEvalTarget> targets,
                              const TexEvalOptions &options,
                              float *const *r_rects,
                              Span<TargetCacheMeta> metas,
@@ -10418,7 +10919,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
       return false;
     }
 
-    const bool reuse_field = bevel_prefix_cached(ntree, plan, plan_nodes, table, options);
+    const bool reuse_field = bevel_prefix_cached(ntree, plan, plan_nodes, table, options, targets);
     const auto &last = plan.passes.back();
     const int last_index = int(plan.passes.size()) - 1;
     int input_id = -1;
@@ -10522,13 +11023,34 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           plan.images[size_t(pass.outputs[0])].contract;
       ProgramBuilder builder(ntree);
       builder.set_pass_contract_size(first_contract.width, first_contract.height);
-      if (!builder.build_pass(plan, pass_index, plan_nodes)) {
+      if (!builder.build_pass(plan, pass_index, plan_nodes, targets)) {
         r_fallback = builder.fallback;
         r_error = builder.error;
         allocator.abort();
         success = false;
         break;
       }
+
+      auto profile_completed_pass = [&]() {
+        if (prof != nullptr && !builder.nodes.is_empty()) {
+          const double pass_ms = now_seconds() - prof_pass_start;
+          const double share = pass_ms / double(builder.nodes.size());
+          for (const auto &cn : builder.nodes) {
+            if (cn.node == nullptr) {
+              continue;
+            }
+            char key[48];
+            prof_node_key(cn.node, key, sizeof(key));
+            tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
+            tex_profiler_node_set_backend(prof, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
+            tex_profiler_node_set_resolution(prof, key, options.width, options.height);
+            tex_profiler_node_end(prof, key, share, 0.0, false, builder.nodes.size() > 1);
+            for (const auto &group : cn.profiler_groups) {
+              tex_profiler_add_group_time(prof, group, share, TEX_PROF_BACKEND_GPU, builder.nodes.size() > 1);
+            }
+          }
+        }
+      };
 
       std::vector<PassOutputSpec> outputs;
       outputs.reserve(pass.outputs.size());
@@ -10822,6 +11344,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
             success = false;
             break;
           }
+          profile_completed_pass();
           continue;
         }
       }
@@ -11045,6 +11568,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           success = false;
           break;
         }
+        profile_completed_pass();
         continue;
       }
       const bool dt_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
@@ -11187,6 +11711,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           success = false;
           break;
         }
+        profile_completed_pass();
         continue;
       }
       const bool n2h_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
@@ -11616,6 +12141,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           success = false;
           break;
         }
+        profile_completed_pass();
         continue;
       }
       const bool bv_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
@@ -11813,6 +12339,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           success = false;
           break;
         }
+        profile_completed_pass();
         continue;
       }
       /* Limit long compute dispatches on the display GPU. Each invocation writes
@@ -11963,6 +12490,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           success = false;
           break;
         }
+        profile_completed_pass();
         continue;
       }
       const bool ff_any_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
@@ -12321,6 +12849,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           success = false;
           break;
         }
+        profile_completed_pass();
         continue;
       }
       CodeGenerator gen(builder);
@@ -12449,21 +12978,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         success = false;
         break;
       }
-      if (prof != nullptr && !builder.nodes.is_empty()) {
-        const double pass_ms = now_seconds() - prof_pass_start;
-        const double share = pass_ms / double(builder.nodes.size());
-        for (const auto &cn : builder.nodes) {
-          if (cn.node == nullptr) {
-            continue;
-          }
-          char key[48];
-          prof_node_key(cn.node, key, sizeof(key));
-          tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
-          tex_profiler_node_set_backend(prof, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
-          tex_profiler_node_set_resolution(prof, key, options.width, options.height);
-          tex_profiler_node_end(prof, key, share, 0.0, false, builder.nodes.size() > 1);
-        }
-      }
+      profile_completed_pass();
     }
 
     if (prof != nullptr && success) {
@@ -12593,6 +13108,9 @@ bool node_is_tileable(const bNode &node)
     if (node.type_legacy == TEX_NODE_MODERN_WHITE_NOISE) {
       return (node.custom2 & TEX_TILE_ON) != 0;
     }
+    if (ELEM(node.type_legacy, TEX_NODE_MODERN_SWITCH, TEX_NODE_MODERN_MIX)) {
+      return false;
+    }
     if (node.storage != nullptr) {
       const NodeTexBase &base = *static_cast<const NodeTexBase *>(node.storage);
       return (int(base.tile_flags) & TEX_TILE_ON) != 0;
@@ -12615,7 +13133,8 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_EDGE_DETECT ||
       node.type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
       node.type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
-      node.type_legacy == TEX_NODE_HEIGHT_TO_AO ||
+      node.type_legacy == TEX_NODE_VALUE_TO_AO ||
+      node.type_legacy == TEX_NODE_NORMAL_TO_AO ||
       node.type_legacy == TEX_NODE_NORMAL_TO_HEIGHT ||
       node.type_legacy == TEX_NODE_DIRT ||
       node.type_legacy == TEX_NODE_EDGE_WEAR ||
@@ -12715,6 +13234,7 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
         }
         char key[48];
         prof_node_key(node, key, sizeof(key));
+        tex_profiler_node_set_info(prof_guard.session, key, node->name, node->idname);
         tex_profiler_node_set_backend(
             prof_guard.session, key, TEX_PROF_BACKEND_CPU_FALLBACK, reason, msg);
         tex_profiler_node_set_status(prof_guard.session, key, TEX_PROF_STATUS_ERROR);
@@ -12768,6 +13288,7 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
       }
       char key[48];
       prof_node_key(node, key, sizeof(key));
+      tex_profiler_node_set_info(prof_guard.session, key, node->name, node->idname);
       tex_profiler_node_set_backend(prof_guard.session, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
       tex_profiler_node_set_resolution(prof_guard.session, key, options.width, options.height);
       tex_profiler_node_add_evaluation(prof_guard.session, key, 1, false);
@@ -12806,19 +13327,8 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
       return fail(TEX_EVAL_FALLBACK_INVALID_TARGET, "Target producer is outside the planned graph");
     }
     const bNode &target_node = *targets[i].node;
-    meta.identity.node = tex_gpu_integration::tree_scope_key(*ntree) + ":" +
-                         std::to_string(target_node.identifier);
     /* Match the cache request key format. */
-    meta.identity.node = tex_gpu_integration::tree_scope_key(*ntree);
-    {
-      const std::string scope = tex_gpu_integration::tree_scope_key(*ntree);
-      if (target_node.identifier > 0) {
-        meta.identity.node = scope + ":" + std::to_string(target_node.identifier);
-      }
-      else {
-        meta.identity.node = scope + ":node:" + target_node.name;
-      }
-    }
+    meta.identity.node = tex_gpu_integration::node_key(*ntree, target_node);
     meta.identity.socket = targets[i].color_input_index;
     meta.revision = revision_table.revision(meta.identity.node, meta.identity.socket);
     meta.contract = out.contract;
@@ -13015,7 +13525,8 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_DETECT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_HEIGHT_TO_NORMAL &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_VALUE_TO_NORMAL &&
-               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_HEIGHT_TO_AO &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_VALUE_TO_AO &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_NORMAL_TO_AO &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_NORMAL_TO_HEIGHT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DIRT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_WEAR &&
@@ -13066,6 +13577,7 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
       ok = dispatch_multipass_plan(*ntree,
                                    sub_plan,
                                    sub_nodes,
+                                   Span<TexEvalTarget>(sub_targets_specs),
                                    options,
                                    sub_rects.data(),
                                    Span<TargetCacheMeta>(sub_metas),

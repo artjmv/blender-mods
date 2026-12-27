@@ -138,8 +138,38 @@ static void update(bNodeTree *ntree)
 static bool texture_node_tree_socket_type_valid(bke::bNodeTreeType * /*ntreetype*/,
                                                 const bke::bNodeSocketType *socket_type)
 {
-  return bke::node_is_static_socket_type(*socket_type) &&
-         ELEM(socket_type->type, SOCK_FLOAT, SOCK_VECTOR, SOCK_RGBA);
+  return bke::node_is_static_socket_type(*socket_type) && ELEM(socket_type->type,
+                                                               SOCK_FLOAT,
+                                                               SOCK_INT,
+                                                               SOCK_BOOLEAN,
+                                                               SOCK_VECTOR,
+                                                               SOCK_RGBA,
+                                                               SOCK_SHADER,
+                                                               SOCK_BUNDLE,
+                                                               SOCK_CLOSURE,
+                                                               SOCK_MENU,
+                                                               SOCK_STRING);
+}
+
+static bool texture_validate_link(eNodeSocketDatatype from_type, eNodeSocketDatatype to_type)
+{
+  /* Shader sockets only connect to other shader sockets. */
+  if (from_type == SOCK_SHADER) {
+    return to_type == SOCK_SHADER;
+  }
+  /* Bundle, Closure, Menu and String sockets are statically typed and must match exactly. */
+  if (ELEM(to_type, SOCK_BUNDLE, SOCK_CLOSURE, SOCK_MENU, SOCK_STRING) ||
+      ELEM(from_type, SOCK_BUNDLE, SOCK_CLOSURE, SOCK_MENU, SOCK_STRING))
+  {
+    return from_type == to_type;
+  }
+  /* Numeric socket types convert implicitly to each other, matching texture node evaluation. */
+  if (ELEM(from_type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA) &&
+      ELEM(to_type, SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA))
+  {
+    return true;
+  }
+  return from_type == to_type;
 }
 
 bke::bNodeTreeType *ntreeType_Texture;
@@ -162,6 +192,7 @@ void register_node_tree_type_tex()
   tt->update = update;
   tt->localize = localize;
   tt->get_from_context = texture_get_from_context;
+  tt->validate_link = texture_validate_link;
   tt->valid_socket_type = texture_node_tree_socket_type_valid;
 
   tt->rna_ext.srna = RNA_TextureNodeTree;

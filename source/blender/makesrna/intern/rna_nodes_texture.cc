@@ -13,6 +13,7 @@
 #include "DNA_texture_types.h"
 
 #include "BKE_context.hh"
+#include "BKE_node.hh"
 #include "BKE_scene.hh"
 
 #include "WM_types.hh"
@@ -695,8 +696,9 @@ static void def_tex_multi_directional_warp(BlenderRNA * /*brna*/, rna::StructBui
 }
 
 /** Distance Transform (DST01): Mask/Threshold sockets, units in `custom1` low bits
- * (#eTex_DistanceTransformUnits) and Tileable flag in `custom2` bit 0. The bit layout must
- * match `node_texture_distance_transform_math.hh` and the GPU code generator. */
+ * (#eTex_DistanceTransformUnits), Tileable flag in `custom2` bit 0 (#TEX_TILE_ON) and Signed
+ * flag in `custom2` bit 1 (#TEX_DT_SIGNED). The bit layout must match
+ * `node_texture_distance_transform_math.hh` and the GPU code generator. */
 static void def_tex_distance_transform(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem units_items[] = {
@@ -724,6 +726,14 @@ static void def_tex_distance_transform(BlenderRNA * /*brna*/, rna::StructBuilder
   p32.default_value(false);
   p32.label("Tileable").description("Wrap the distance transform across the tile boundaries");
   p32.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto p33 = srna.add_bool("signed", PROP_NONE);
+  p33.sdna("custom2", TEX_DT_SIGNED);
+  p33.default_value(false);
+  p33.label("Signed").description(
+      "Negative inside the mask and positive outside, using the distance to the nearest pixel "
+      "of the opposite class");
+  p33.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Auto Levels (MSK04): Color socket, method in `custom1` bit 0 (#eTex_AutoLevelsMethod) and
@@ -1073,12 +1083,11 @@ static void def_tex_normal_to_height(BlenderRNA * /*brna*/, rna::StructBuilder s
   normalize.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-/** Height to AO (PBR03): Height/Normal/Radius/Strength/Bias sockets and quality, height depth,
- * sampling and normal convention properties. The bit layout must match
- * `node_texture_height_to_ao_math.hh` and the GPU code generator:
- * `custom1` bit 0 Normal Format, bits 1..3 Quality index; `custom2` bit 0 Tileable, bit 1 Non
- * Square, bit 2 GPU Optimization, bit 3 Use World Units; `custom3` Height Depth. */
-static void def_tex_height_to_ao(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+/** Value to AO (PBR03): Value/Radius/Strength/Bias sockets and quality, depth, sampling and
+ * world-unit properties. The bit layout must match `node_texture_value_to_ao_math.hh` and the
+ * GPU code generator: `custom1` bits 0..2 Quality index; `custom2` bit 0 Tileable, bit 1 Non
+ * Square, bit 2 Use World Units; `custom3` Depth. */
+static void def_tex_value_to_ao(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem quality_items[] = {
       {0, "SAMPLES_4", 0, "4 Samples", "Four horizon directions per pixel"},
@@ -1090,10 +1099,69 @@ static void def_tex_height_to_ao(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   };
   auto quality = srna.add_enum("quality", PROP_NONE);
   quality.items(quality_items);
-  quality.funcs("rna_TextureNodeHeightToAO_quality_get",
-                "rna_TextureNodeHeightToAO_quality_set",
+  quality.funcs("rna_TextureNodeValueToAO_quality_get",
+                "rna_TextureNodeValueToAO_quality_set",
                 nullptr);
-  quality.default_value(1);
+  quality.default_value(2);
+  quality.label("Quality");
+  quality.description("Number of horizon directions sampled around each pixel");
+  quality.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto depth = srna.add_float("depth", PROP_NONE);
+  depth.sdna("custom3");
+  depth.default_value(0.3f);
+  depth.range(0.0001f, 10.0f);
+  depth.soft_range(0.001f, 2.0f).step(0.01f).precision(4);
+  depth.label("Depth");
+  depth.description(
+      "Vertical extent of a full Value unit in domain units (meters with Use World Units)");
+  depth.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto non_square = srna.add_bool("non_square", PROP_NONE);
+  non_square.sdna("custom2", 2);
+  non_square.default_value(true);
+  non_square.label("Non Square");
+  non_square.description(
+      "Sample a pixel-isotropic disc on non-square images instead of a UV rectangle");
+  non_square.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto use_world_units = srna.add_bool("use_world_units", PROP_NONE);
+  use_world_units.sdna("custom2", 8);
+  use_world_units.default_value(false);
+  use_world_units.label("Use World Units");
+  use_world_units.description(
+      "Interpret Radius and Depth in meters on a 1 m wide physical domain");
+  use_world_units.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto tileable = srna.add_bool("tileable", PROP_NONE);
+  tileable.sdna("custom2", TEX_TILE_ON);
+  tileable.default_value(false);
+  tileable.label("Tileable");
+  tileable.description("Wrap horizon taps across the tile boundaries");
+  tileable.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Normal to AO (PBR10): Normal/Radius/Strength/Bias sockets and quality, normal format,
+ * sampling and tileable properties. The bit layout must match
+ * `node_texture_normal_to_ao_math.hh` and the GPU code generator:
+ * `custom1` bit 0 Normal Format, bits 1..3 Quality index; `custom2` bit 0 Tileable, bit 1 Non
+ * Square. */
+static void def_tex_normal_to_ao(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem quality_items[] = {
+      {0, "SAMPLES_4", 0, "4 Samples", "Four horizon directions per pixel"},
+      {1, "SAMPLES_8", 0, "8 Samples", "Eight horizon directions per pixel"},
+      {2, "SAMPLES_16", 0, "16 Samples", "Sixteen horizon directions per pixel"},
+      {3, "SAMPLES_32", 0, "32 Samples", "Thirty-two horizon directions per pixel"},
+      {4, "SAMPLES_64", 0, "64 Samples", "Sixty-four horizon directions per pixel"},
+      {5, "SAMPLES_128", 0, "128 Samples", "One hundred twenty-eight horizon directions per pixel"},
+  };
+  auto quality = srna.add_enum("quality", PROP_NONE);
+  quality.items(quality_items);
+  quality.funcs("rna_TextureNodeNormalToAO_quality_get",
+                "rna_TextureNodeNormalToAO_quality_set",
+                nullptr);
+  quality.default_value(2);
   quality.label("Quality");
   quality.description("Number of horizon directions sampled around each pixel");
   quality.update(NC_NODE | NA_EDITED, "rna_Node_update");
@@ -1104,23 +1172,13 @@ static void def_tex_height_to_ao(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   };
   auto normal_format = srna.add_enum("normal_format", PROP_NONE);
   normal_format.items(format_items);
-  normal_format.funcs("rna_TextureNodeHeightToAO_normal_format_get",
-                      "rna_TextureNodeHeightToAO_normal_format_set",
+  normal_format.funcs("rna_TextureNodeNormalToAO_normal_format_get",
+                      "rna_TextureNodeNormalToAO_normal_format_set",
                       nullptr);
   normal_format.default_value(0);
   normal_format.label("Normal Format");
-  normal_format.description("Tangent space convention of the auxiliary Height to AO normal input");
+  normal_format.description("Tangent space convention of the Normal input");
   normal_format.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto height_depth = srna.add_float("height_depth", PROP_NONE);
-  height_depth.sdna("custom3");
-  height_depth.default_value(0.1f);
-  height_depth.range(0.0001f, 10.0f);
-  height_depth.soft_range(0.001f, 2.0f).step(0.01f).precision(4);
-  height_depth.label("Height Depth");
-  height_depth.description(
-      "Vertical extent of a full height unit in domain units (meters with Use World Units)");
-  height_depth.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
   auto non_square = srna.add_bool("non_square", PROP_NONE);
   non_square.sdna("custom2", 2);
@@ -1129,21 +1187,6 @@ static void def_tex_height_to_ao(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   non_square.description(
       "Sample a pixel-isotropic disc on non-square images instead of a UV rectangle");
   non_square.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto gpu_optimization = srna.add_bool("gpu_optimization", PROP_NONE);
-  gpu_optimization.sdna("custom2", 4);
-  gpu_optimization.default_value(false);
-  gpu_optimization.label("GPU Optimization");
-  gpu_optimization.description("Halve the radial taps per direction for a cheaper GPU evaluation");
-  gpu_optimization.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto use_world_units = srna.add_bool("use_world_units", PROP_NONE);
-  use_world_units.sdna("custom2", 8);
-  use_world_units.default_value(false);
-  use_world_units.label("Use World Units");
-  use_world_units.description(
-      "Interpret Radius and Height Depth in meters on a 1 m wide physical domain");
-  use_world_units.update(NC_NODE | NA_EDITED, "rna_Node_update");
 
   auto tileable = srna.add_bool("tileable", PROP_NONE);
   tileable.sdna("custom2", TEX_TILE_ON);
@@ -1592,6 +1635,48 @@ static void def_tex_output(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p78.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+static void def_tex_viewer(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem sizes[] = {
+      {0, "OUTPUT", 0, "From Output", "Follow the resolution of the reference Output node"},
+      {128, "128", 0, "128 x 128", ""},
+      {256, "256", 0, "256 x 256", ""},
+      {512, "512", 0, "512 x 512", ""},
+      {1024, "1024", 0, "1024 x 1024", ""},
+      {2048, "2048", 0, "2048 x 2048", ""},
+      {4096, "4096", 0, "4096 x 4096", ""},
+      {-1, "CUSTOM", 0, "Custom", "Set independent width and height"},
+  };
+
+  srna.sdna_from("TexNodeViewer", "storage");
+
+  auto p79 = srna.add_enum("resolution", PROP_NONE);;
+  p79.sdna("resolution");
+  p79.items(sizes);
+  p79.default_value(0);
+  p79.label("Resolution").description("Preview resolution of this Viewer node");
+  p79.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto p80 = srna.add_int("resolution_x", PROP_PIXEL);;
+  p80.funcs("rna_TexViewer_x_get", "rna_TexViewer_x_set", nullptr);
+  p80.range(1, 4096);
+  p80.default_value(512);
+  p80.label("Width").description("Preview width in pixels");
+  p80.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto p81 = srna.add_int("resolution_y", PROP_PIXEL);;
+  p81.funcs("rna_TexViewer_y_get", "rna_TexViewer_y_set", nullptr);
+  p81.range(1, 4096);
+  p81.default_value(512);
+  p81.label("Height").description("Preview height in pixels");
+  p81.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto p82 = srna.add_bool("resolution_lock", PROP_NONE);;
+  p82.sdna("resolution_lock", 1);
+  p82.label("Resolution Lock").description("Keep the aspect ratio while editing the custom resolution");
+  p82.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
 /** Tileable controls for the procedural texture generators (stored in the embedded #Tex). */
 static void def_tex_proc_tile(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
@@ -1836,6 +1921,65 @@ static void def_tex_modern_white_noise(BlenderRNA *brna, rna::StructBuilder srna
   def_tex_modern_tileable(brna, srna, false);
 }
 
+/** Switch: switched socket type stored in NodeSwitch.input_type. */
+static void def_tex_switch(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  srna.sdna_from("NodeSwitch", "storage");
+
+  auto input_type = srna.add_enum("input_type", PROP_NONE);
+  input_type.sdna("input_type");
+  input_type.funcs(nullptr, nullptr, "rna_TextureNodeSwitch_input_type_itemf");
+  input_type.items(rna_enum_node_socket_data_type_items);
+  input_type.default_value(SOCK_FLOAT);
+  input_type.label("Type");
+  input_type.description("Data type of the switched inputs and output");
+  input_type.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+/** Mix: typed mix sharing NodeShaderMix storage with the Shader Editor Mix. */
+static void def_tex_mix(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  static const EnumPropertyItem factor_mode_items[] = {
+      {NODE_MIX_MODE_UNIFORM, "UNIFORM", 0, "Uniform", "Use a single factor for all components"},
+      {NODE_MIX_MODE_NON_UNIFORM, "NON_UNIFORM", 0, "Non-Uniform", "Per component factor"},
+  };
+
+  srna.sdna_from("NodeShaderMix", "storage");
+
+  srna.add_enum("data_type")
+      .sdna("data_type")
+      .funcs(nullptr, nullptr, "rna_TextureNodeMix_data_type_itemf")
+      .items(rna_enum_node_socket_data_type_items)
+      .default_value(SOCK_FLOAT)
+      .label("Data Type")
+      .update(NC_NODE | NA_EDITED, "rna_Node_socket_update");
+
+  srna.add_enum("factor_mode")
+      .items(factor_mode_items)
+      .default_value(NODE_MIX_MODE_UNIFORM)
+      .label("Factor Mode")
+      .update(NC_NODE | NA_EDITED, "rna_Node_socket_update");
+
+  srna.add_enum("blend_type")
+      .sdna("blend_type")
+      .items(rna_enum_ramp_blend_items)
+      .label("Blending Mode")
+      .update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  srna.add_bool("clamp_factor")
+      .sdna("clamp_factor", 1)
+      .default_value(true)
+      .label("Clamp Factor")
+      .description("Clamp the factor to [0,1] range")
+      .update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  srna.add_bool("clamp_result")
+      .sdna("clamp_result", 1)
+      .label("Clamp Result")
+      .description("Clamp the result to [0,1] range")
+      .update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
 void RNA_def_nodes_texture(BlenderRNA *brna)
 {
   const auto define = [&](const char *base_name,
@@ -1855,6 +1999,7 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeCombineColor", def_tex_combsep_color);
   define("TextureNode", "TextureNodeCompose");
   define("TextureNode", "TextureNodeCoordinates");
+  define("TextureNode", "TextureNodeUVMap");
   define("TextureNode", "TextureNodeCurveRGB", def_rgb_curve);
   define("TextureNode", "TextureNodeFloatCurve", def_rgb_curve);
   define("TextureNode", "TextureNodeVectorCurve", def_rgb_curve);
@@ -1877,7 +2022,8 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeEdgeDetect", def_tex_edge_detect);
   define("TextureNode", "TextureNodeDirt", def_tex_dirt);
   define("TextureNode", "TextureNodeHeightToNormal", def_tex_height_to_normal);
-  define("TextureNode", "TextureNodeHeightToAO", def_tex_height_to_ao);
+  define("TextureNode", "TextureNodeValueToAO", def_tex_value_to_ao);
+  define("TextureNode", "TextureNodeNormalToAO", def_tex_normal_to_ao);
   define("TextureNode", "TextureNodeNormalToHeight", def_tex_normal_to_height);
   define("TextureNode", "TextureNodeEdgeWear", def_tex_dirt);
   define("TextureNode", "TextureNodeCurvature", def_tex_curvature);
@@ -1899,6 +2045,13 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeInvert");
   define("TextureNode", "TextureNodeMath", def_math);
   define("TextureNode", "TextureNodeMixRGB", def_mix_rgb);
+  define("TextureNode", "TextureNodeBoolean");
+  define("TextureNode", "TextureNodeColor");
+  define("TextureNode", "TextureNodeInteger");
+  define("TextureNode", "TextureNodeMenu");
+  define("TextureNode", "TextureNodeString");
+  define("TextureNode", "TextureNodeValue");
+  define("TextureNode", "TextureNodeVector");
   define("TextureNode", "TextureNodeParameter", def_texture_parameter);
   define("TextureNode", "TextureNodeOutput", def_tex_output);
   define("TextureNode", "TextureNodeRGBToBW");
@@ -1927,10 +2080,12 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeVoronoi", def_tex_modern_voronoi);
   define("TextureNode", "TextureNodeWave", def_tex_modern_wave);
   define("TextureNode", "TextureNodeWhiteNoise", def_tex_modern_white_noise);
+  define("TextureNode", "TextureNodeSwitch", def_tex_switch);
+  define("TextureNode", "TextureNodeMix", def_tex_mix);
   define("TextureNode", "TextureNodeTranslate", def_tex_translate);
   define("TextureNode", "TextureNodeValueToNormal", def_tex_height_to_normal);
   define("TextureNode", "TextureNodeValToRGB", def_colorramp);
-  define("TextureNode", "TextureNodeViewer");
+  define("TextureNode", "TextureNodeViewer", def_tex_viewer);
   define("TextureNode", "TextureNodeGroup", def_group);
   define("TextureNode", "TextureNodeVectorMath", def_vector_math);
   define("TextureNode", "TextureNodeClamp", def_clamp);
@@ -1973,6 +2128,48 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
 #  include "NOD_texture.h"
 
 namespace blender {
+
+static Span<EnumPropertyItem> rna_TextureNodeMix_data_type_itemf(
+    bContext * /*C*/, PointerRNA * /*ptr*/, PropertyRNA * /*prop*/, Vector<EnumPropertyItem> &r_items)
+{
+  for (const EnumPropertyItem &item : rna_enum_node_socket_data_type_items) {
+    const eNodeSocketDatatype type = eNodeSocketDatatype(item.value);
+    if (ELEM(type, SOCK_FLOAT, SOCK_VECTOR, SOCK_RGBA)) {
+      r_items.append(item);
+    }
+  }
+  return r_items;
+}
+
+static Span<EnumPropertyItem> rna_TextureNodeSwitch_input_type_itemf(
+    bContext * /*C*/, PointerRNA *ptr, PropertyRNA * /*prop*/, Vector<EnumPropertyItem> &r_items)
+{
+  const bNodeTree *ntree = ptr != nullptr ? id_cast<bNodeTree *>(ptr->owner_id) : nullptr;
+  for (const EnumPropertyItem &item : rna_enum_node_socket_data_type_items) {
+    const eNodeSocketDatatype type = eNodeSocketDatatype(item.value);
+    if (ntree != nullptr && ntree->type == NTREE_TEXTURE) {
+      if (!bke::node_tree_type_supports_socket_type_static(ntree->type, type)) {
+        continue;
+      }
+    }
+    else if (!ELEM(type,
+                   SOCK_FLOAT,
+                   SOCK_INT,
+                   SOCK_BOOLEAN,
+                   SOCK_VECTOR,
+                   SOCK_RGBA,
+                   SOCK_STRING,
+                   SOCK_MENU,
+                   SOCK_SHADER,
+                   SOCK_BUNDLE,
+                   SOCK_CLOSURE))
+    {
+      continue;
+    }
+    r_items.append(item);
+  }
+  return r_items;
+}
 
 static int rna_TextureNodeDistributor_pattern_inputs_get(PointerRNA *ptr)
 {
@@ -2088,13 +2285,25 @@ static void rna_TextureNodeNormalToCurvature_algorithm_set(PointerRNA *ptr, int 
   node->custom1 = int16_t((node->custom1 & ~0x6) | ((value & 0x3) << 1));
 }
 
-static int rna_TextureNodeHeightToAO_quality_get(PointerRNA *ptr)
+static int rna_TextureNodeValueToAO_quality_get(PointerRNA *ptr)
+{
+  const bNode *node = static_cast<const bNode *>(ptr->data);
+  return int(node->custom1) & 0x7;
+}
+
+static void rna_TextureNodeValueToAO_quality_set(PointerRNA *ptr, int value)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  node->custom1 = int16_t((int(node->custom1) & ~0x7) | (value & 0x7));
+}
+
+static int rna_TextureNodeNormalToAO_quality_get(PointerRNA *ptr)
 {
   const bNode *node = static_cast<const bNode *>(ptr->data);
   return (int(node->custom1) >> 1) & 0x7;
 }
 
-static void rna_TextureNodeHeightToAO_quality_set(PointerRNA *ptr, int value)
+static void rna_TextureNodeNormalToAO_quality_set(PointerRNA *ptr, int value)
 {
   bNode *node = static_cast<bNode *>(ptr->data);
   node->custom1 = int16_t((int(node->custom1) & ~0xE) | ((value & 0x7) << 1));
@@ -2220,13 +2429,13 @@ static void rna_TextureNodeNormalCombine_format_output_set(PointerRNA *ptr, int 
   node->custom2 = int16_t((node->custom2 & ~0x4) | ((value & 0x1) << 2));
 }
 
-static int rna_TextureNodeHeightToAO_normal_format_get(PointerRNA *ptr)
+static int rna_TextureNodeNormalToAO_normal_format_get(PointerRNA *ptr)
 {
   const bNode *node = static_cast<const bNode *>(ptr->data);
   return node->custom1 & 0x1;
 }
 
-static void rna_TextureNodeHeightToAO_normal_format_set(PointerRNA *ptr, int value)
+static void rna_TextureNodeNormalToAO_normal_format_set(PointerRNA *ptr, int value)
 {
   bNode *node = static_cast<bNode *>(ptr->data);
   node->custom1 = int16_t((node->custom1 & ~0x1) | (value & 0x1));
@@ -2331,16 +2540,19 @@ static void rna_TextureTransform_vector_set(PointerRNA *ptr, const float *values
   std::copy_n(values, 3, vector->value);
 }
 
-static TexNodeOutput *rna_tex_output_storage(PointerRNA *ptr)
+template<typename StorageT> static StorageT *rna_tex_resolution_storage(PointerRNA *ptr)
 {
   bNode *node = static_cast<bNode *>(ptr->data);
   if (node == nullptr || node->storage == nullptr) {
     return nullptr;
   }
-  return static_cast<TexNodeOutput *>(node->storage);
+  return static_cast<StorageT *>(node->storage);
 }
 
-static void rna_tex_output_effective_size(const TexNodeOutput *storage, int &width, int &height)
+/* Effective pixel size of a resolution storage. Zero is the 512 preset (and, for the Viewer node,
+ * inherits that same default when no reference Output exists). */
+template<typename StorageT>
+static void rna_tex_resolution_size(const StorageT *storage, int &width, int &height)
 {
   width = height = 512;
   if (storage == nullptr) {
@@ -2367,21 +2579,21 @@ static void rna_tex_output_effective_size(const TexNodeOutput *storage, int &wid
   }
 }
 
-static int rna_TexOutput_x_get(PointerRNA *ptr)
+template<typename StorageT> static int rna_tex_resolution_x_get(PointerRNA *ptr)
 {
   int width, height;
-  rna_tex_output_effective_size(rna_tex_output_storage(ptr), width, height);
+  rna_tex_resolution_size(rna_tex_resolution_storage<StorageT>(ptr), width, height);
   return width;
 }
 
-static void rna_TexOutput_x_set(PointerRNA *ptr, int value)
+template<typename StorageT> static void rna_tex_resolution_x_set(PointerRNA *ptr, int value)
 {
-  TexNodeOutput *storage = rna_tex_output_storage(ptr);
+  StorageT *storage = rna_tex_resolution_storage<StorageT>(ptr);
   if (storage == nullptr) {
     return;
   }
   int old_width, old_height;
-  rna_tex_output_effective_size(storage, old_width, old_height);
+  rna_tex_resolution_size(storage, old_width, old_height);
   const int new_width = std::clamp(value, 1, TEX_NODE_OUTPUT_RESOLUTION_MAX);
   int new_height = old_height;
   if (storage->resolution_lock && old_width > 0 && old_height > 0) {
@@ -2393,21 +2605,21 @@ static void rna_TexOutput_x_set(PointerRNA *ptr, int value)
   storage->resolution = -1;
 }
 
-static int rna_TexOutput_y_get(PointerRNA *ptr)
+template<typename StorageT> static int rna_tex_resolution_y_get(PointerRNA *ptr)
 {
   int width, height;
-  rna_tex_output_effective_size(rna_tex_output_storage(ptr), width, height);
+  rna_tex_resolution_size(rna_tex_resolution_storage<StorageT>(ptr), width, height);
   return height;
 }
 
-static void rna_TexOutput_y_set(PointerRNA *ptr, int value)
+template<typename StorageT> static void rna_tex_resolution_y_set(PointerRNA *ptr, int value)
 {
-  TexNodeOutput *storage = rna_tex_output_storage(ptr);
+  StorageT *storage = rna_tex_resolution_storage<StorageT>(ptr);
   if (storage == nullptr) {
     return;
   }
   int old_width, old_height;
-  rna_tex_output_effective_size(storage, old_width, old_height);
+  rna_tex_resolution_size(storage, old_width, old_height);
   const int new_height = std::clamp(value, 1, TEX_NODE_OUTPUT_RESOLUTION_MAX);
   int new_width = old_width;
   if (storage->resolution_lock && old_width > 0 && old_height > 0) {
@@ -2417,6 +2629,46 @@ static void rna_TexOutput_y_set(PointerRNA *ptr, int value)
   storage->custom_width = new_width;
   storage->custom_height = new_height;
   storage->resolution = -1;
+}
+
+static int rna_TexOutput_x_get(PointerRNA *ptr)
+{
+  return rna_tex_resolution_x_get<TexNodeOutput>(ptr);
+}
+
+static void rna_TexOutput_x_set(PointerRNA *ptr, int value)
+{
+  rna_tex_resolution_x_set<TexNodeOutput>(ptr, value);
+}
+
+static int rna_TexOutput_y_get(PointerRNA *ptr)
+{
+  return rna_tex_resolution_y_get<TexNodeOutput>(ptr);
+}
+
+static void rna_TexOutput_y_set(PointerRNA *ptr, int value)
+{
+  rna_tex_resolution_y_set<TexNodeOutput>(ptr, value);
+}
+
+static int rna_TexViewer_x_get(PointerRNA *ptr)
+{
+  return rna_tex_resolution_x_get<TexNodeViewer>(ptr);
+}
+
+static void rna_TexViewer_x_set(PointerRNA *ptr, int value)
+{
+  rna_tex_resolution_x_set<TexNodeViewer>(ptr, value);
+}
+
+static int rna_TexViewer_y_get(PointerRNA *ptr)
+{
+  return rna_tex_resolution_y_get<TexNodeViewer>(ptr);
+}
+
+static void rna_TexViewer_y_set(PointerRNA *ptr, int value)
+{
+  rna_tex_resolution_y_set<TexNodeViewer>(ptr, value);
 }
 
 static PointerRNA rna_TextureNodeImageOutput_image_get(PointerRNA *ptr)

@@ -125,6 +125,15 @@ bool node_is_data_source(const bNode &node)
     /* Random color IDs per region: a data map stored in RGBA. */
     case TEX_NODE_FLOOD_FILL_RANDOM_COLOR:
       return true;
+    /* Constant literals are standalone values, not color maps. */
+    case TEX_NODE_CONST_BOOLEAN:
+    case TEX_NODE_CONST_COLOR:
+    case TEX_NODE_CONST_INT:
+    case TEX_NODE_CONST_MENU:
+    case TEX_NODE_CONST_STRING:
+    case TEX_NODE_CONST_VALUE:
+    case TEX_NODE_CONST_VECTOR:
+      return true;
     default:
       return false;
   }
@@ -189,6 +198,43 @@ TexOutputSemantic socket_semantic(const bNodeTree *ntree,
     case TEX_NODE_OUTPUT:
     case TEX_NODE_VIEWER:
       return inherited_semantic(ntree, *node, depth);
+
+    /* Switch publishes the semantic of its value inputs. The Factor socket is skipped and the
+     * False input is preferred when both value inputs are linked. */
+    case TEX_NODE_MODERN_MIX: {
+      if (depth >= TEX_SEMANTIC_MAX_DEPTH) {
+        return TEX_OUTPUT_SEMANTIC_COLOR;
+      }
+      for (const bNodeSocket &input : node->inputs) {
+        if (input.flag & SOCK_UNAVAIL) {
+          continue;
+        }
+        for (const bNodeLink *link : input.directly_linked_links()) {
+          if (link->fromsock != nullptr && !(link->flag & NODE_LINK_MUTED)) {
+            return socket_semantic(ntree, link->fromsock, depth + 1);
+          }
+        }
+      }
+      return TEX_OUTPUT_SEMANTIC_COLOR;
+    }
+
+    case TEX_NODE_MODERN_SWITCH: {
+      if (depth >= TEX_SEMANTIC_MAX_DEPTH) {
+        return TEX_OUTPUT_SEMANTIC_COLOR;
+      }
+      int index = 0;
+      for (const bNodeSocket &input : node->inputs) {
+        if (index++ == 0) {
+          continue;
+        }
+        for (const bNodeLink *link : input.directly_linked_links()) {
+          if (link->fromsock != nullptr && !(link->flag & NODE_LINK_MUTED)) {
+            return socket_semantic(ntree, link->fromsock, depth + 1);
+          }
+        }
+      }
+      return TEX_OUTPUT_SEMANTIC_COLOR;
+    }
 
     /* Image data follows the color space of the image. */
     case TEX_NODE_IMAGE:

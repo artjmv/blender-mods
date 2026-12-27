@@ -511,6 +511,8 @@ class PanelDeclaration : public ItemDeclaration {
   std::string description;
   std::optional<std::string> translation_context;
   bool default_collapsed = false;
+  /** When false, the panel header is static: no collapse toggle or arrow is drawn. */
+  bool is_collapsible = true;
   Vector<ItemDeclaration *> items;
   /** Index in the list of panels on the node. */
   int index = -1;
@@ -596,6 +598,8 @@ class PanelDeclarationBuilder : public DeclarationListBuilder {
   Self &description(std::string value = "");
   Self &translation_context(std::optional<std::string> value = std::nullopt);
   Self &default_closed(bool closed);
+  /** Static panels cannot be collapsed by the user and hide the toggle affordance. */
+  Self &collapsible(bool value);
 };
 
 using PanelDeclarationPtr = std::unique_ptr<PanelDeclaration>;
