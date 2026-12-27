@@ -258,7 +258,7 @@ static void get_context_path_node_shader(const bContext &C,
   }
 }
 
-static void get_context_path_node_texture(const bContext &C,
+static void get_context_path_node_texture(const bContext & /*C*/,
                                             SpaceNode &snode,
                                             Vector<ui::ContextPathItem> &path)
 {
@@ -270,7 +270,10 @@ static void get_context_path_node_texture(const bContext &C,
   /* Mirror the Shader editor context path: the owner of the root texture tree
    * followed by one item per entered node group, so going up to the selected
    * node group (or back to the root texture) works the same for textures. */
-  Tex *texture = snode.nodetree ? id_cast<Tex *>(snode.nodetree->id) : snode.selected_texture;
+  Tex *texture = snode.selected_texture;
+  if (!texture && snode.nodetree && snode.nodetree->owner_id) {
+    texture = id_cast<Tex *>(snode.nodetree->owner_id);
+  }
   if (texture) {
     context_path_add_top_level_shader_node_tree(snode, path, *RNA_Texture, texture, snode.nodetree);
   }
