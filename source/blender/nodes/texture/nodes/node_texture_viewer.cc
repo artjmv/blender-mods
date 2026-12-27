@@ -484,6 +484,15 @@ static const bNode *preview_resolve_target(Tex *tex,
   if (preview_node_has_kind(tex->nodetree, output, TEX_OUTPUT_KIND_OUTPUT)) {
     return output;
   }
+  /* Without an explicit request, follow the active output or Viewer node, matching the
+   * active branch the Image Editor displays. */
+  const bNode *active = bke::node_get_active(*tex->nodetree);
+  if (preview_node_has_kind(tex->nodetree, active, TEX_OUTPUT_KIND_VIEWER) ||
+      preview_node_has_kind(tex->nodetree, active, TEX_OUTPUT_KIND_OUTPUT) ||
+      preview_node_has_kind(tex->nodetree, active, TEX_OUTPUT_KIND_IMAGE_OUTPUT))
+  {
+    return active;
+  }
   if (const bNode *resolved = tex_output_resolve_target(tex->nodetree, nullptr)) {
     return resolved;
   }

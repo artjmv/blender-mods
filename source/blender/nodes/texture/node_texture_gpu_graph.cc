@@ -128,6 +128,9 @@ constexpr int TEX_NODE_MODERN_VECTORMATH = 610;
 constexpr int TEX_NODE_MODERN_SWITCH = 611;
 constexpr int TEX_NODE_MODERN_MIX = 612;
 constexpr int TEX_NODE_MODERN_MAX = 613;
+constexpr int GEO_NODE_SWITCH = 1043;
+constexpr int GEO_NODE_INDEX_SWITCH = 2118;
+constexpr int GEO_NODE_MENU_SWITCH = 2124;
 }  // namespace
 #else
 #  include "BKE_node_legacy_types.hh"
@@ -230,6 +233,9 @@ static_assert(TEX_NODE_MODERN_VECTORMATH == 610);
 static_assert(TEX_NODE_MODERN_SWITCH == 611);
 static_assert(TEX_NODE_MODERN_MIX == 612);
 static_assert(TEX_NODE_MODERN_MAX == 613);
+static_assert(GEO_NODE_SWITCH == 1043);
+static_assert(GEO_NODE_INDEX_SWITCH == 2118);
+static_assert(GEO_NODE_MENU_SWITCH == 2124);
 #endif
 
 namespace blender::tex_gpu_graph {
@@ -739,6 +745,13 @@ OpClassInfo classify_node(const int type_id)
     /* Switch only combines its explicit sockets, never the implicit coordinate. */
     case TEX_NODE_MODERN_SWITCH:
     case TEX_NODE_MODERN_MIX: {
+      return pointwise(false);
+    }
+
+    /* Shared Geometry Nodes switch family used inside texture trees (TEX-SWITCH-02). */
+    case GEO_NODE_SWITCH:
+    case GEO_NODE_INDEX_SWITCH:
+    case GEO_NODE_MENU_SWITCH: {
       return pointwise(false);
     }
 

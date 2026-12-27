@@ -201,6 +201,7 @@ static bool vtype_from_socket(const eNodeSocketDatatype type, VType &r_type)
     case SOCK_FLOAT:
     case SOCK_INT:
     case SOCK_BOOLEAN:
+    case SOCK_MENU:
       r_type = VType::Float;
       return true;
     case SOCK_VECTOR:
@@ -1568,6 +1569,9 @@ class ProgramBuilder {
                       1.0f :
                       0.0f;
       }
+      else if (type == VType::Float && sock->type == SOCK_MENU) {
+        vals[0] = float(static_cast<const bNodeSocketValueMenu *>(sock->default_value)->value);
+      }
       else if (type == VType::Vector && sock->type == SOCK_VECTOR) {
         const bNodeSocketValueVector *v = static_cast<const bNodeSocketValueVector *>(
             sock->default_value);
@@ -1918,6 +1922,70 @@ class ProgramBuilder {
                   SOCK_VECTOR,
                   SOCK_RGBA);
     }
+    if (node->idname != nullptr && STREQ(node->idname, "GeometryNodeMenuSwitch")) {
+      const NodeMenuSwitch *sw = static_cast<const NodeMenuSwitch *>(node->storage);
+      const bNodeSocket *out = node->outputs.first();
+      if (sw == nullptr || out == nullptr ||
+          !ELEM(eNodeSocketDatatype(out->type), SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA))
+      {
+        return false;
+      }
+      for (const bNodeSocket &sock : node->inputs) {
+        if (sock.type == SOCK_CUSTOM) {
+          /* The trailing __extend__ socket is only an editor placeholder. */
+          continue;
+        }
+        if (sock.type != SOCK_MENU &&
+            !ELEM(eNodeSocketDatatype(sock.type), SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA))
+        {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (node->idname != nullptr && STREQ(node->idname, "GeometryNodeIndexSwitch")) {
+      const NodeIndexSwitch *sw = static_cast<const NodeIndexSwitch *>(node->storage);
+      const bNodeSocket *out = node->outputs.first();
+      if (sw == nullptr || out == nullptr || sw->items_num <= 0 ||
+          !ELEM(eNodeSocketDatatype(out->type), SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA))
+      {
+        return false;
+      }
+      for (const bNodeSocket &sock : node->inputs) {
+        if (sock.type == SOCK_CUSTOM) {
+          /* The trailing __extend__ socket is only an editor placeholder. */
+          continue;
+        }
+        if (sock.type != SOCK_INT &&
+            !ELEM(eNodeSocketDatatype(sock.type), SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA))
+        {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (node->idname != nullptr && STREQ(node->idname, "GeometryNodeSwitch")) {
+      const NodeSwitch *sw = static_cast<const NodeSwitch *>(node->storage);
+      const bNodeSocket *out = node->outputs.first();
+      int input_count = 0;
+      for (const bNodeSocket &sock : node->inputs) {
+        (void)sock;
+        input_count++;
+      }
+      if (sw == nullptr || out == nullptr || input_count < 3) {
+        return false;
+      }
+      const bNodeSocket &cond = node->input_socket(0);
+      const bNodeSocket &false_sock = node->input_socket(1);
+      const bNodeSocket &true_sock = node->input_socket(2);
+      if (cond.type != SOCK_BOOLEAN ||
+          !ELEM(eNodeSocketDatatype(out->type), SOCK_FLOAT, SOCK_INT, SOCK_BOOLEAN, SOCK_VECTOR, SOCK_RGBA) ||
+          false_sock.type != true_sock.type || true_sock.type != out->type)
+      {
+        return false;
+      }
+      return true;
+    }
     if (node->is_group()) {
       return true;
     }
@@ -2197,6 +2265,12 @@ class ProgramBuilder {
     const std::vector<tex_gpu_integration::FlatBinding> &bindings = flat_.inputs[size_t(flat)];
     int sock_index = 0;
     for (const bNodeSocket &sock : node->inputs) {
+      if (sock.type == SOCK_CUSTOM) {
+        /* Dynamic UI-only sockets such as the Index Switch __extend__ placeholder. */
+        nodes[idx].inputs.append(CInput{});
+        sock_index++;
+        continue;
+      }
       if (ELEM(node->type_legacy, TEX_NODE_MAP_RANGE, TEX_NODE_MAPPING, TEX_NODE_TRANSLATE,
                TEX_NODE_VECTOR_ROTATE, TEX_NODE_DILATE_ERODE, TEX_NODE_SCATTER) &&
           (sock.flag & SOCK_UNAVAIL))
@@ -6808,6 +6882,66 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     }
     if (node->idname != nullptr && STREQ(node->idname, "TextureNodeParameter")) {
       /* Inlined by resolve_binding as a constant or parameter; no function is referenced. */
+      return;
+    }
+    if (node->idname != nullptr && STREQ(node->idname, "GeometryNodeMenuSwitch")) {
+      const NodeMenuSwitch *sw = static_cast<const NodeMenuSwitch *>(node->storage);
+      if (sw == nullptr || cn.inputs.is_empty()) {
+        return;
+      }
+      const VType out_type = cn.outputs[0];
+      const std::string type_name = glsl_type_name(out_type);
+      std::string decls;
+      const std::string sel = read_input(cn.inputs[0], VType::Float, "co", "menu_sel", decls);
+      const Span<NodeEnumItem> items = sw->enum_definition.items();
+      const int item_count = std::min(int(items.size()), int(cn.inputs.size()) - 1);
+      std::string expr = type_name + "(0)";
+      for (int i = item_count - 1; i >= 0; i--) {
+        const std::string val = read_input(
+            cn.inputs[1 + i], out_type, "co", "menu_item_" + std::to_string(i), decls);
+        expr = "(abs(" + sel + " - " + glsl_float(float(items[i].identifier)) + ") < 0.5 ? " +
+               val + " : " + expr + ")";
+      }
+      out += type_name + " " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + expr + ";\n}\n\n";
+      return;
+    }
+    if (node->idname != nullptr && STREQ(node->idname, "GeometryNodeIndexSwitch")) {
+      const NodeIndexSwitch *sw = static_cast<const NodeIndexSwitch *>(node->storage);
+      if (sw == nullptr || sw->items_num <= 0 || cn.inputs.is_empty()) {
+        return;
+      }
+      const VType out_type = cn.outputs[0];
+      const std::string type_name = glsl_type_name(out_type);
+      std::string decls;
+      const std::string index = read_input(cn.inputs[0], VType::Float, "co", "isw_idx", decls);
+      const int item_count = std::min(int(sw->items_num), int(cn.inputs.size()) - 1);
+      std::string expr = type_name + "(0)";
+      for (int i = item_count - 1; i >= 0; i--) {
+        const std::string val = read_input(
+            cn.inputs[1 + i], out_type, "co", "isw_item_" + std::to_string(i), decls);
+        expr = "(int(" + index + ") == " + std::to_string(i) + " ? " + val + " : " + expr + ")";
+      }
+      out += type_name + " " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return " + expr + ";\n}\n\n";
+      return;
+    }
+    if (node->idname != nullptr && STREQ(node->idname, "GeometryNodeSwitch")) {
+      if (cn.inputs.size() < 3) {
+        return;
+      }
+      const VType out_type = cn.outputs[0];
+      const std::string type_name = glsl_type_name(out_type);
+      std::string decls;
+      const std::string cond = read_input(cn.inputs[0], VType::Float, "co", "sw_cond", decls);
+      const std::string false_value = read_input(
+          cn.inputs[1], out_type, "co", "sw_false", decls);
+      const std::string true_value = read_input(cn.inputs[2], out_type, "co", "sw_true", decls);
+      out += type_name + " " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+      out += decls;
+      out += "  return (" + cond + " != 0.0 ? " + true_value + " : " + false_value + ");\n}\n\n";
       return;
     }
     if (node->is_group()) {

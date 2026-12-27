@@ -684,7 +684,7 @@ class NodeTreeMainUpdater {
     this->ensure_socket_values(ntree);
 
     this->propagate_runtime_flags(ntree);
-    if (ELEM(ntree.type, NTREE_GEOMETRY, NTREE_COMPOSIT, NTREE_SHADER)) {
+    if (ELEM(ntree.type, NTREE_GEOMETRY, NTREE_COMPOSIT, NTREE_SHADER, NTREE_TEXTURE)) {
       if (this->propagate_enum_definitions(ntree)) {
         result.interface_changed = true;
       }
@@ -1293,13 +1293,14 @@ class NodeTreeMainUpdater {
       if (node->is_type("GeometryNodeMenuSwitch"_ustr)) {
         bNodeSocket &enum_input = node->input_socket(0);
         BLI_assert(enum_input.is_available() && enum_input.type == SOCK_MENU);
-        /* Generate new enum items when the node has changed, otherwise keep existing items. */
-        if (node_updated) {
+        /* Generate new enum items when the node has changed or when the runtime items were not
+         * created yet (e.g. after loading a file). Otherwise keep the existing items. */
+        bNodeSocketValueMenu &enum_value = *enum_input.default_value_typed<bNodeSocketValueMenu>();
+        if (node_updated || enum_value.enum_items == nullptr) {
           const NodeMenuSwitch &storage = *static_cast<NodeMenuSwitch *>(node->storage);
           const RuntimeNodeEnumItems *enum_items = this->create_runtime_enum_items(
               storage.enum_definition);
-
-          this->set_enum_ptr(*enum_input.default_value_typed<bNodeSocketValueMenu>(), enum_items);
+          this->set_enum_ptr(enum_value, enum_items);
           /* Remove initial user. */
           enum_items->remove_user_and_delete_if_last();
         }

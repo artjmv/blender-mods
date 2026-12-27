@@ -153,7 +153,12 @@ static void const_value(float *out,
       out[0] = float(static_cast<const bNodeSocketValueInt *>(socket->default_value)->value);
       break;
     case TEX_NODE_CONST_VALUE:
-      out[0] = static_cast<const bNodeSocketValueFloat *>(socket->default_value)->value;
+      if (socket->type == SOCK_MENU) {
+        out[0] = float(static_cast<const bNodeSocketValueMenu *>(socket->default_value)->value);
+      }
+      else {
+        out[0] = static_cast<const bNodeSocketValueFloat *>(socket->default_value)->value;
+      }
       break;
     case TEX_NODE_CONST_VECTOR: {
       const bNodeSocketValueVector *value = static_cast<const bNodeSocketValueVector *>(

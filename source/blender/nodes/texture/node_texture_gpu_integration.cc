@@ -1123,6 +1123,17 @@ bool build_cache_request(const bNodeTree &ntree,
     }
     add_socket_params(*node, cn.params);
     add_node_storage_params(*node, cn.params);
+    /* Resolved constants are inlined into the compiled node. Include their values so edits
+     * to group instance inputs or overridden defaults invalidate the cached result. */
+    const std::vector<FlatBinding> &bindings = graph.inputs[flat];
+    for (size_t in_index = 0; in_index < bindings.size(); in_index++) {
+      const FlatBinding &binding = bindings[in_index];
+      if (binding.kind == FlatBinding::Kind::Constant && binding.const_socket != nullptr) {
+        add_socket_default_param(*binding.const_socket,
+                                 "in.const." + std::to_string(in_index) + ".",
+                                 cn.params);
+      }
+    }
 
     if (node->id != nullptr && GS(node->id->name) == ID_IM) {
       const Image *ima = id_cast<const Image *>(node->id);
@@ -1186,6 +1197,20 @@ bool build_cache_request(const bNodeTree &ntree,
       cn.params.push_back(tex_gpu_graph::Param::integer("custom2", spec.node->custom2));
       add_socket_params(*spec.node, cn.params);
       add_node_storage_params(*spec.node, cn.params);
+      if (spec.color_input_index >= 0 && graph.targets[ti].kind == FlatBinding::Kind::Constant &&
+          graph.targets[ti].const_socket != nullptr)
+      {
+        add_socket_default_param(*graph.targets[ti].const_socket,
+                                 "target.color.const.",
+                                 cn.params);
+      }
+      if (spec.alpha_input_index >= 0 && graph.target_alpha[ti].kind == FlatBinding::Kind::Constant &&
+          graph.target_alpha[ti].const_socket != nullptr)
+      {
+        add_socket_default_param(*graph.target_alpha[ti].const_socket,
+                                 "target.alpha.const.",
+                                 cn.params);
+      }
       node_index = static_cast<int>(request.nodes.size());
       target_index[spec.node] = node_index;
       request.nodes.push_back(std::move(cn));

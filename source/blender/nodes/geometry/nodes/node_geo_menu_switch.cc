@@ -665,7 +665,9 @@ static void menu_switch_tex_value(float *out,
     out[0] = out[1] = out[2] = out[3] = 0.0f;
     return;
   }
-  const int selected = menu_socket_selected_identifier(node->input_socket(0));
+  const int selected = in[0] != nullptr ?
+                          int(tex_input_value(in[0], params, thread)) :
+                          menu_socket_selected_identifier(node->input_socket(0));
   const Span<NodeEnumItem> items = storage.enum_definition.items();
   for (const int i : items.index_range()) {
     if (items[i].identifier == selected) {

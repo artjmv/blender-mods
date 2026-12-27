@@ -32,6 +32,7 @@ static int node_exec_socket_use_stack(bNodeSocket *sock)
               SOCK_FLOAT,
               SOCK_VECTOR,
               SOCK_RGBA,
+              SOCK_MENU,
               SOCK_SHADER,
               SOCK_ROTATION);
 }
@@ -133,6 +134,11 @@ static bNodeStack *setup_stack(bNodeStack *stack, bNodeTree *ntree, bNode *node,
     case SOCK_BOOLEAN:
       ns->vec[0] = node_socket_get_bool(ntree, node, sock);
       break;
+    case SOCK_MENU: {
+      const auto *value = static_cast<const bNodeSocketValueMenu *>(sock->default_value);
+      ns->vec[0] = value != nullptr ? float(value->value) : 0.0f;
+      break;
+    }
     case SOCK_FLOAT:
       ns->vec[0] = node_socket_get_float(ntree, node, sock);
       break;
