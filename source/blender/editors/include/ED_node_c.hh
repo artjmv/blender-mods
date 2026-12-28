@@ -68,6 +68,8 @@ void ED_node_type_draw_color(const char *idname, float *r_color);
 
 /* `node_edit.cc` */
 
+/** Type displayed by the editor, without changing the root context used for navigation. */
+const char *ED_node_edit_tree_idname(const SpaceNode &snode);
 void ED_node_set_tree_type(SpaceNode *snode, bke::bNodeTreeType *typeinfo);
 bool ED_node_is_compositor(const SpaceNode *snode);
 bool ED_node_is_shader(SpaceNode *snode);

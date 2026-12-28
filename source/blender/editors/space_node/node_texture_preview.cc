@@ -49,6 +49,8 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "ED_node.hh"
+
 #include "node_intern.hh"
 
 namespace blender::ed::space_node {
@@ -63,11 +65,12 @@ TextureViewerPreviews::~TextureViewerPreviews()
   this->entries.clear();
 }
 
-static Tex *texture_from_space_node(const SpaceNode &snode, bNodeTree *ntree)
+Tex *texture_from_space_node(const SpaceNode &snode, bNodeTree *ntree)
 {
   /* The texture can be entered from a shader editor, whose ID remains the material. */
   const bNodeTreePath *root = snode.treepath.last();
-  if (!root || root->nodetree != ntree) {
+  if (!root || !root->nodetree || root->nodetree->type != NTREE_TEXTURE ||
+      (ntree && root->nodetree != ntree)) {
     return nullptr;
   }
   while (root->prev && root->prev->nodetree->type == NTREE_TEXTURE) {

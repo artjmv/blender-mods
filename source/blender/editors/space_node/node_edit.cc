@@ -130,6 +130,15 @@ bool composite_node_editable(bContext *C)
 /** \name Node Editor Public API Functions
  * \{ */
 
+const char *ED_node_edit_tree_idname(const SpaceNode &snode)
+{
+  /* A shader can open a texture inline. Ignore the previous path during a root switch. */
+  if (snode.edittree && snode.nodetree && STREQ(snode.nodetree->idname, snode.tree_idname)) {
+    return snode.edittree->idname;
+  }
+  return snode.tree_idname;
+}
+
 void ED_node_set_tree_type(SpaceNode *snode, bke::bNodeTreeType *typeinfo)
 {
   if (typeinfo) {

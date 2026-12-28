@@ -1765,7 +1765,7 @@ static void node_foreach_id(SpaceLink *space_link, LibraryForeachIDData *data)
 static int node_space_subtype_get(ScrArea *area)
 {
   SpaceNode *snode = area->spacedata.first_as<SpaceNode>();
-  return rna_node_tree_idname_to_enum(snode->tree_idname);
+  return rna_node_tree_idname_to_enum(ED_node_edit_tree_idname(*snode));
 }
 
 static void node_space_subtype_set(ScrArea *area, int value)
@@ -1783,7 +1783,7 @@ static void node_space_subtype_item_extend(bContext *C, Vector<EnumPropertyItem>
 static StringRefNull node_space_name_get(const ScrArea *area)
 {
   SpaceNode *snode = area->spacedata.first_as<SpaceNode>();
-  bke::bNodeTreeType *tree_type = bke::node_tree_type_find(snode->tree_idname);
+  bke::bNodeTreeType *tree_type = bke::node_tree_type_find(ED_node_edit_tree_idname(*snode));
   if (tree_type == nullptr) {
     return IFACE_("Node Editor");
   }
@@ -1793,7 +1793,7 @@ static StringRefNull node_space_name_get(const ScrArea *area)
 static int node_space_icon_get(const ScrArea *area)
 {
   SpaceNode *snode = area->spacedata.first_as<SpaceNode>();
-  bke::bNodeTreeType *tree_type = bke::node_tree_type_find(snode->tree_idname);
+  bke::bNodeTreeType *tree_type = bke::node_tree_type_find(ED_node_edit_tree_idname(*snode));
   if (tree_type == nullptr) {
     return ICON_NODETREE;
   }

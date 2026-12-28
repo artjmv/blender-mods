@@ -432,12 +432,14 @@ static Tex *texture_viewer_scan_screen(bScreen *screen, const int wanted_uid)
       continue;
     }
     SpaceNode *snode = area.spacedata.first_as<SpaceNode>();
-    if (snode == nullptr || !ED_node_is_texture(snode) ||
-        snode->texfrom != SNODE_TEX_WORLD)
-    {
+    if (snode == nullptr) {
       continue;
     }
-    Tex *tex = snode->selected_texture;
+    Tex *tex = ed::space_node::texture_from_space_node(*snode, snode->edittree);
+    if (!tex && ED_node_is_texture(snode) && snode->texfrom == SNODE_TEX_WORLD) {
+      /* The editor path may not be initialized on the first draw. */
+      tex = snode->selected_texture;
+    }
     if (tex == nullptr) {
       continue;
     }

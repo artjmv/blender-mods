@@ -90,10 +90,10 @@ class NODE_PT_independent_texture_preview(bpy.types.Panel):
     def poll(cls, context):
         space = context.space_data
         return (space.tree_type == 'TextureNodeTree' and space.texture_type == 'TEXTURE' and
-                space.selected_texture is not None)
+                space.edit_texture is not None)
 
     def draw(self, context):
-        self.layout.template_preview(context.space_data.selected_texture)
+        self.layout.template_preview(context.space_data.edit_texture)
 
 
 class NODE_HT_header(Header):
@@ -182,6 +182,11 @@ class NODE_HT_header(Header):
                     row.enabled = not snode.pin
                     row.template_ID(lineset, "linestyle", new="scene.freestyle_linestyle_new")
 
+        elif snode.tree_type == 'TextureNodeTree' and snode.node_tree and snode.node_tree.bl_idname == 'ShaderNodeTree':
+            NODE_MT_editor_menus.draw_collapsible(context, layout)
+            layout.separator_spacer()
+            if snode.edit_texture:
+                layout.label(text=snode.edit_texture.name, icon='TEXTURE', translate=False)
         elif snode.tree_type == 'TextureNodeTree':
             row = layout.row()
             row.enabled = not snode.pin
@@ -1113,7 +1118,7 @@ class NODE_PT_overlay(Panel):
             col.prop(overlay, "show_timing", text="Timings")
             col.prop(overlay, "show_named_attributes", text="Named Attributes")
 
-        if snode.tree_type == 'TextureNodeTree':
+        if snode.edit_tree and snode.edit_tree.bl_idname == 'TextureNodeTree':
             col.separator()
             col.label(text="Performance")
             perf_col = col.column(align=True)

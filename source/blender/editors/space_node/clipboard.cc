@@ -9,6 +9,7 @@
 #include "DNA_space_types.h"
 
 #include "BLI_listbase.hh"
+#include "BLI_map.hh"
 #include "BLI_string_utf8.hh"
 
 #include "BKE_appdir.hh"
@@ -36,6 +37,7 @@
 
 #include "RNA_access.hh"
 #include "RNA_builder.hh"
+#include "RNA_prototypes.hh"
 #include "RNA_define.hh"
 
 #include "DEG_depsgraph_build.hh"
@@ -53,22 +55,290 @@ static void node_copybuffer_filepath_get(MutableCStr filepath)
   BLI_path_join(filepath, BKE_tempdir_base(), "copybuffer_nodes.blend");
 }
 
-/** Returns the number of nodes copied. */
-static int node_copy_local(bNodeTree &from_tree,
+/* -------------------------------------------------------------------- */
+/** \name Cross-Tree Node Conversion (Shader <-> Texture)
+ *
+ * Pasting nodes from a Shader tree into a Texture tree (and vice versa) must not fail as a
+ * whole: a node whose type is not valid in the target tree is recreated as its equivalent
+ * type there (e.g. `ShaderNodeMath` -> `TextureNodeMath`) when one exists, and silently
+ * dropped otherwise. The other nodes and the links between the surviving nodes still copy.
+ * \{ */
+
+static StringRefNull tree_node_prefix(const StringRefNull tree_idname)
+{
+  if (tree_idname == "TextureNodeTree") {
+    return "TextureNode";
+  }
+  if (tree_idname == "ShaderNodeTree") {
+    return "ShaderNode";
+  }
+  if (tree_idname == "CompositorNodeTree") {
+    return "CompositorNode";
+  }
+  if (tree_idname == "GeometryNodeTree") {
+    return "GeometryNode";
+  }
+  return "";
+}
+
+/** Equivalent node type idname for \a src_idname in the tree type \a dst_tree_idname. */
+static std::optional<std::string> converted_node_idname(const StringRefNull src_idname,
+                                                        const StringRefNull dst_tree_idname,
+                                                        const StringRefNull src_tree_idname)
+{
+  /* Only convert between Shader and Texture trees, in either direction. */
+  const bool cross = (src_tree_idname == "ShaderNodeTree" && dst_tree_idname == "TextureNodeTree") ||
+                     (src_tree_idname == "TextureNodeTree" && dst_tree_idname == "ShaderNodeTree");
+  if (!cross) {
+    return std::nullopt;
+  }
+  const StringRefNull dst_prefix = tree_node_prefix(dst_tree_idname);
+  /* Known renames that do not follow the prefix rule. */
+  static const struct {
+    StringRefNull from, to_suffix;
+  } renames[] = {
+      {"TexCoord", "Coord"},
+      {"SeparateRGB", "SeparateColor"},
+      {"CombineRGB", "CombineColor"},
+      {"Coord", "TexCoord"},
+      {"SeparateColor", "SeparateRGB"},
+      {"CombineColor", "CombineRGB"},
+  };
+  for (const StringRefNull src_prefix :
+       {StringRefNull("ShaderNode"), StringRefNull("TextureNode")})
+  {
+    if (src_idname.startswith(src_prefix)) {
+      const StringRef suffix = StringRef(src_idname).drop_prefix(src_prefix.size());
+      for (const auto &rename : renames) {
+        if (suffix == rename.from) {
+          return std::string(dst_prefix) + std::string(rename.to_suffix);
+        }
+      }
+      return std::string(dst_prefix) + std::string(suffix);
+    }
+  }
+  return std::nullopt;
+}
+
+static void copy_node_properties_by_name(bContext *C,
+                                         Main *bmain,
+                                         bNodeTree &dst_tree,
+                                         bNode &node_dst,
+                                         const bNode &node_src)
+{
+  PointerRNA ptr_dst = RNA_pointer_create_discrete(
+      reinterpret_cast<ID *>(&dst_tree), RNA_Node, &node_dst);
+  /* The source pointer's owner ID is only used for ID lookups of pointer properties,
+   * which are skipped below; the destination tree ID is sufficient here. */
+  PointerRNA ptr_src = RNA_pointer_create_discrete(
+      reinterpret_cast<ID *>(&dst_tree.id), RNA_Node, const_cast<bNode *>(&node_src));
+  RNA_STRUCT_BEGIN(&ptr_src, prop_src)
+    const PropertyType type = RNA_property_type(prop_src);
+    if (type == PROP_POINTER || type == PROP_COLLECTION) {
+      continue;
+    }
+    PropertyRNA *prop_dst = RNA_struct_find_property(&ptr_dst, RNA_property_identifier(prop_src));
+    if (!prop_dst || RNA_property_type(prop_dst) != type ||
+        !RNA_property_editable(&ptr_dst, prop_dst))
+    {
+      continue;
+    }
+    if (type == PROP_ENUM) {
+      /* Enum values are not portable between node types: transfer by item identifier. */
+      const char *item_id = nullptr;
+      if (RNA_property_enum_identifier(
+              C, &ptr_src, prop_src, RNA_property_enum_get(&ptr_src, prop_src), &item_id) &&
+          item_id)
+      {
+        int value = 0;
+        if (RNA_property_enum_value(C, &ptr_dst, prop_dst, item_id, &value)) {
+          RNA_property_enum_set(&ptr_dst, prop_dst, value);
+        }
+      }
+    }
+    else {
+      RNA_property_copy(bmain, ptr_dst, ptr_src, prop_dst, prop_src);
+    }
+  RNA_STRUCT_END;
+}
+
+static int node_copy_local(bContext *C,
+                           bNodeTree &from_tree,
                            bNodeTree &to_tree,
                            const bool allow_duplicate_names,
                            const bool do_user_count,
                            const float2 offset,
                            const bool snap_to_grid,
-                           ReportList *reports)
+                           ReportList *reports,
+                           Map<const bNodeTree *, bNodeTree *> *converted_groups);
+
+/**
+ * Create the equivalent of \a node_src in \a to_tree. Returns nullptr when the target tree has
+ * no such node type (the node is then dropped by the caller).
+ */
+static bNode *node_copy_converted(bContext *C,
+                                  bNodeTree &from_tree,
+                                  bNodeTree &to_tree,
+                                  bNode &node_src,
+                                  const bool allow_duplicate_names,
+                                  const bool do_user_count,
+                                  ReportList *reports,
+                                  Map<const bNodeTree *, bNodeTree *> *converted_groups)
 {
+  const auto expected = converted_node_idname(
+      node_src.idname, to_tree.idname, from_tree.idname);
+  if (!expected) {
+    return nullptr;
+  }
+  bke::bNodeType *dst_type = bke::node_type_find(UString(*expected));
+  if (!dst_type) {
+    return nullptr;
+  }
+  const char *hint = nullptr;
+  if (dst_type->poll && !dst_type->poll(dst_type, &to_tree, &hint)) {
+    return nullptr;
+  }
+
+  bNode *node_dst = bke::node_add_node(C, to_tree, UString(*expected));
+  if (!node_dst) {
+    return nullptr;
+  }
+
+  STRNCPY_UTF8(node_dst->name, node_src.name);
+  if (!allow_duplicate_names) {
+    bke::node_unique_name(to_tree, *node_dst);
+  }
+  STRNCPY_UTF8(node_dst->label, node_src.label);
+  node_dst->location[0] = node_src.location[0];
+  node_dst->location[1] = node_src.location[1];
+  node_dst->width = node_src.width;
+  node_dst->height = node_src.height;
+  node_dst->color[0] = node_src.color[0];
+  node_dst->color[1] = node_src.color[1];
+  node_dst->color[2] = node_src.color[2];
+  node_dst->parent = node_src.parent;
+  node_dst->flag = node_src.flag;
+
+  /* Transfer the ID reference only when it is meaningful in the target tree. */
+  if (node_src.id) {
+    const bool matching_group = GS(node_src.id->name) == ID_NT &&
+                                STREQ(reinterpret_cast<bNodeTree *>(node_src.id)->idname,
+                                      to_tree.idname);
+    if (matching_group || GS(node_src.id->name) == ID_IM) {
+      node_dst->id = node_src.id;
+      if (do_user_count) {
+        id_us_plus(node_dst->id);
+      }
+    }
+    else if (GS(node_src.id->name) == ID_NT && node_src.is_group() && converted_groups) {
+      /* Group of the other tree type: create an equivalent group tree in the target type
+       * (cached so repeated instances share it), copy its interface, and convert its
+       * contents recursively. Without this the group node would have no tree/sockets. */
+      bNodeTree *src_group = reinterpret_cast<bNodeTree *>(node_src.id);
+      bNodeTree **cached = converted_groups->lookup_ptr(src_group);
+      bNodeTree *dst_group = cached ? *cached : nullptr;
+      if (!dst_group) {
+        Main *bmain = CTX_data_main(C);
+        dst_group = BKE_id_new<bNodeTree>(bmain, src_group->id.name + 2);
+        STRNCPY_UTF8(dst_group->idname, to_tree.idname);
+        bke::node_tree_set_type(*dst_group);
+        dst_group->tree_interface.copy_data(src_group->tree_interface, LIB_ID_COPY_DEFAULT);
+        converted_groups->add_new(src_group, dst_group);
+
+        /* Convert all nodes of the source group (selection is saved/restored). */
+        Vector<bool> saved_select;
+        for (bNode *inner : src_group->all_nodes()) {
+          saved_select.append(bool(inner->flag & NODE_SELECT));
+          inner->flag |= NODE_SELECT;
+        }
+        node_copy_local(C,
+                        *src_group,
+                        *dst_group,
+                        true,
+                        false,
+                        float2(0.0f, 0.0f),
+                        false,
+                        reports,
+                        converted_groups);
+        int index = 0;
+        for (bNode *inner : src_group->all_nodes()) {
+          inner->flag &= ~NODE_SELECT;
+          if (saved_select[index++]) {
+            inner->flag |= NODE_SELECT;
+          }
+        }
+      }
+      node_dst->id = reinterpret_cast<ID *>(dst_group);
+      if (do_user_count) {
+        id_us_plus(node_dst->id);
+      }
+      /* The node was created before the group tree existed: rebuild its sockets from
+       * the interface so links and default values can be matched by name. */
+      bke::node_socket_declarations_update(node_dst);
+    }
+  }
+
+  copy_node_properties_by_name(C, CTX_data_main(C), to_tree, *node_dst, node_src);
+
+  /* Socket default values, matched by identifier and datatype. */
+  const bool do_id_user = do_user_count;
+  for (bNodeSocket &dst_socket : node_dst->inputs) {
+    for (bNodeSocket &src_socket : node_src.inputs) {
+      if (dst_socket.type == src_socket.type && dst_socket.default_value &&
+          src_socket.default_value &&
+          dst_socket.identifier_ustr() == src_socket.identifier_ustr())
+      {
+        bke::socket_value_copy_content(eNodeSocketDatatype(dst_socket.type),
+                                       dst_socket.default_value,
+                                       src_socket.default_value,
+                                       do_id_user);
+        break;
+      }
+    }
+  }
+  for (bNodeSocket &dst_socket : node_dst->outputs) {
+    for (bNodeSocket &src_socket : node_src.outputs) {
+      if (dst_socket.type == src_socket.type && dst_socket.default_value &&
+          src_socket.default_value &&
+          dst_socket.identifier_ustr() == src_socket.identifier_ustr())
+      {
+        bke::socket_value_copy_content(eNodeSocketDatatype(dst_socket.type),
+                                       dst_socket.default_value,
+                                       src_socket.default_value,
+                                       do_id_user);
+        break;
+      }
+    }
+  }
+  return node_dst;
+}
+
+/** \} */
+
+/** Returns the number of nodes copied. */
+static int node_copy_local(bContext *C,
+                           bNodeTree &from_tree,
+                           bNodeTree &to_tree,
+                           const bool allow_duplicate_names,
+                           const bool do_user_count,
+                           const float2 offset,
+                           const bool snap_to_grid,
+                           ReportList *reports,
+                           Map<const bNodeTree *, bNodeTree *> *converted_groups = nullptr)
+{
+  Map<const bNodeTree *, bNodeTree *> local_converted_groups;
+  if (!converted_groups) {
+    converted_groups = &local_converted_groups;
+  }
   node_select_paired(from_tree);
 
   Map<const bNode *, bNode *> node_map;
   Map<const bNodeSocket *, bNodeSocket *> socket_map;
   const char *disabled_hint = nullptr;
+  Vector<std::string> dropped_names;
 
   for (bNode *node : get_selected_nodes(from_tree)) {
+    bNode *new_node = nullptr;
     if (!node->typeinfo->poll_instance ||
         node->typeinfo->poll_instance(node, &to_tree, &disabled_hint))
     {
@@ -77,33 +347,47 @@ static int node_copy_local(bNodeTree &from_tree,
         flags |= LIB_ID_CREATE_NO_USER_REFCOUNT;
       }
 
-      bNode *new_node = bke::node_copy_with_mapping(
+      new_node = bke::node_copy_with_mapping(
           &to_tree, *node, flags, std::nullopt, std::nullopt, socket_map, allow_duplicate_names);
-      node_map.add_new(node, new_node);
-      new_node->location[0] += offset.x;
-      new_node->location[1] += offset.y;
-      if (snap_to_grid) {
-        new_node->location[0] = nearest_node_grid_coord(new_node->location[0]);
-        new_node->location[1] = nearest_node_grid_coord(new_node->location[1]);
-      }
     }
     else {
-      if (disabled_hint) {
-        BKE_reportf(reports,
-                    RPT_ERROR,
-                    "Cannot add node %s into node tree %s: %s",
-                    node->name,
-                    to_tree.id.name + 2,
-                    disabled_hint);
-      }
-      else {
-        BKE_reportf(reports,
-                    RPT_ERROR,
-                    "Cannot add node %s into node tree %s",
-                    node->name,
-                    to_tree.id.name + 2);
+      /* No such node in the target tree as-is: try its equivalent type there. */
+      new_node = node_copy_converted(C,
+                                     from_tree,
+                                     to_tree,
+                                     *node,
+                                     allow_duplicate_names,
+                                     do_user_count,
+                                     reports,
+                                     converted_groups);
+      if (!new_node) {
+        dropped_names.append(node->name);
+        continue;
       }
     }
+    node_map.add_new(node, new_node);
+    new_node->location[0] += offset.x;
+    new_node->location[1] += offset.y;
+    if (snap_to_grid) {
+      new_node->location[0] = nearest_node_grid_coord(new_node->location[0]);
+      new_node->location[1] = nearest_node_grid_coord(new_node->location[1]);
+    }
+  }
+
+  if (!dropped_names.is_empty()) {
+    std::string dropped;
+    for (const std::string &name : dropped_names) {
+      if (!dropped.empty()) {
+        dropped += ", ";
+      }
+      dropped += name;
+    }
+    BKE_reportf(reports,
+                RPT_WARNING,
+                "Skipped %d node(s) with no equivalent in %s: %s",
+                int(dropped_names.size()),
+                to_tree.id.name + 2,
+                dropped.c_str());
   }
 
   if (node_map.is_empty()) {
@@ -190,7 +474,7 @@ static wmOperatorStatus node_clipboard_copy_exec(bContext *C, wmOperator *op)
   copy_tree->tree_interface.copy_data(node_tree->tree_interface, LIB_ID_COPY_DEFAULT);
 
   const int num_copied = node_copy_local(
-      *node_tree, *copy_tree, true, false, float2(0), false, op->reports);
+      C, *node_tree, *copy_tree, true, false, float2(0), false, op->reports);
   if (num_copied == 0) {
     return OPERATOR_CANCELLED;
   }
@@ -359,7 +643,7 @@ static wmOperatorStatus node_clipboard_paste_exec(bContext *C, wmOperator *op)
 
   const bool snap_to_grid = CTX_data_scene(C)->toolsettings->snap_flag_node & SCE_SNAP;
   const int num_copied = node_copy_local(
-      *from_tree, *snode->edittree, false, true, offset, snap_to_grid, op->reports);
+      C, *from_tree, *snode->edittree, false, true, offset, snap_to_grid, op->reports);
   if (num_copied == 0) {
     /* Note: we don't return OPERATOR_CANCELLED here although the copy fails to avoid corrupting
      * the undo stack after merging two bmains. */

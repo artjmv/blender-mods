@@ -3332,10 +3332,22 @@ static void rna_SpaceNodeEditor_node_tree_sub_type_update(Main * /*main*/,
   }
 }
 
+static PointerRNA rna_SpaceNodeEditor_edit_texture_get(PointerRNA *ptr)
+{
+  const SpaceNode *snode = static_cast<SpaceNode *>(ptr->data);
+  for (const bNodeTreePath &path : snode->treepath) {
+    ID *owner = path.nodetree ? path.nodetree->owner_id : nullptr;
+    if (owner && GS(owner->name) == ID_TE) {
+      return RNA_id_pointer_create(owner);
+    }
+  }
+  return {};
+}
+
 static int rna_SpaceNodeEditor_tree_type_get(PointerRNA *ptr)
 {
   SpaceNode *snode = static_cast<SpaceNode *>(ptr->data);
-  return rna_node_tree_idname_to_enum(snode->tree_idname);
+  return rna_node_tree_idname_to_enum(ED_node_edit_tree_idname(*snode));
 }
 static void rna_SpaceNodeEditor_tree_type_set(PointerRNA *ptr, int value)
 {
@@ -9113,6 +9125,13 @@ static void rna_def_space_node(BlenderRNA *brna)
       .label("Tree Type")
       .description("Node tree type to display and edit")
       .update(NC_SPACE | ND_SPACE_NODE);
+
+  srna.add_pointer("edit_texture")
+      .struct_type("Texture")
+      .funcs("rna_SpaceNodeEditor_edit_texture_get", nullptr, nullptr, nullptr)
+      .editable(false)
+      .label("Edited Texture")
+      .description("Texture owning the current texture editing path");
 
   srna.add_pointer("selected_texture")
       .struct_type("Texture")

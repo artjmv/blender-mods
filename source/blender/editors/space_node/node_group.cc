@@ -117,46 +117,14 @@ static bool node_group_operator_editable(bContext *C)
 static StringRef group_ntree_idname(bContext *C)
 {
   SpaceNode *snode = CTX_wm_space_node(C);
-  return snode->tree_idname;
+  return ED_node_edit_tree_idname(*snode);
 }
 
 UString node_group_idname(const bContext *C)
 {
-  SpaceNode *snode = CTX_wm_space_node(C);
-
-  /* When a tree was pushed (e.g. a texture tree pushed from the Shader
-   * editor, where the space stays a Shader space), base the group node
-   * idname on the tree actually being edited instead of the space type. */
-  if (snode->edittree && snode->treepath.last() != snode->treepath.first_) {
-    if (STREQ(snode->edittree->idname, ntreeType_Shader->idname.c_str())) {
-      return ntreeType_Shader->group_idname;
-    }
-    if (STREQ(snode->edittree->idname, ntreeType_Texture->idname.c_str())) {
-      return ntreeType_Texture->group_idname;
-    }
-    if (STREQ(snode->edittree->idname, ntreeType_Composite->idname.c_str())) {
-      return ntreeType_Composite->group_idname;
-    }
-    if (STREQ(snode->edittree->idname, ntreeType_Geometry->idname.c_str())) {
-      return ntreeType_Geometry->group_idname;
-    }
-    return ""_ustr;
-  }
-
-  if (ED_node_is_shader(snode)) {
-    return ntreeType_Shader->group_idname;
-  }
-  if (ED_node_is_compositor(snode)) {
-    return ntreeType_Composite->group_idname;
-  }
-  if (ED_node_is_texture(snode)) {
-    return ntreeType_Texture->group_idname;
-  }
-  if (ED_node_is_geometry(snode)) {
-    return ntreeType_Geometry->group_idname;
-  }
-
-  return ""_ustr;
+  const SpaceNode *snode = CTX_wm_space_node(C);
+  const auto *type = bke::node_tree_type_find(ED_node_edit_tree_idname(*snode));
+  return type ? type->group_idname : ""_ustr;
 }
 
 static bNode *node_group_get_active(bContext *C, const UString node_idname)
@@ -204,39 +172,33 @@ static wmOperatorStatus node_group_edit_exec(bContext *C, wmOperator *op)
 {
   SpaceNode *snode = CTX_wm_space_node(C);
   ARegion *region = CTX_wm_region(C);
-  const UString node_idname = node_group_idname(C);
-  const bool exit = RNA_boolean_get(op->ptr, "exit");
-
-  ED_preview_kill_jobs(CTX_wm_manager(C), CTX_data_main(C));
-
-  bNode *gnode = node_group_get_active(C, node_idname);
-
-  /* The inline button targets its own node, which need not be the active one. */
-  if (!exit && ED_node_is_shader(snode)) {
-    bNode *active = texture_edit_button_node(C);
-    if (!active) {
-      active = node_group_get_active(C, "ShaderNodeTexProcedural"_ustr);
-    }
-    if (active) {
-      Tex *texture = id_cast<Tex *>(active->id);
-      if (texture && texture->nodetree) {
-        ED_node_tree_push(region, snode, texture->nodetree, active);
-        WM_event_add_notifier(C, NC_SCENE | ND_NODES, nullptr);
-        WM_event_add_notifier(C, NC_NODE | ND_NODE_GIZMO, nullptr);
-        return OPERATOR_FINISHED;
-      }
-    }
-  }
-
-  if (gnode && !exit) {
-    bNodeTree *ngroup = id_cast<bNodeTree *>(gnode->id);
-
-    if (ngroup) {
-      ED_node_tree_push(region, snode, ngroup, gnode);
+  if (RNA_boolean_get(op->ptr, "exit")) {
+    ED_preview_kill_jobs(CTX_wm_manager(C), CTX_data_main(C));
+    if (!node_tree_pop_or_return_to_shader(C, region, snode)) {
+      return OPERATOR_CANCELLED;
     }
   }
   else {
-    node_tree_pop_or_return_to_shader(C, region, snode);
+    /* Enter never falls back to exiting when there is no editable target. */
+    bNode *node = ED_node_is_shader(snode) ? texture_edit_button_node(C) : nullptr;
+    if (!node) {
+      node = bke::node_get_active(*snode->edittree);
+    }
+    if (!node || !node->id) {
+      return OPERATOR_CANCELLED;
+    }
+    bNodeTree *target = nullptr;
+    if (ED_node_is_shader(snode) && STREQ(node->idname, "ShaderNodeTexProcedural")) {
+      target = id_cast<Tex *>(node->id)->nodetree;
+    }
+    else if (node->idname == node_group_idname(C)) {
+      target = id_cast<bNodeTree *>(node->id);
+    }
+    if (!target || ID_MISSING(target)) {
+      return OPERATOR_CANCELLED;
+    }
+    ED_preview_kill_jobs(CTX_wm_manager(C), CTX_data_main(C));
+    ED_node_tree_push(region, snode, target, node);
   }
 
   WM_event_add_notifier(C, NC_SCENE | ND_NODES, nullptr);

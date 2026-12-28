@@ -29,6 +29,7 @@
 #include "UI_interface_layout.hh"
 
 namespace blender {
+struct Tex;
 
 struct SpaceNode;
 struct ARegion;
@@ -56,6 +57,9 @@ class ItemDeclaration;
 }
 
 namespace ed::space_node {
+
+/** Texture owning the current editor path, including textures entered from a shader. */
+Tex *texture_from_space_node(const SpaceNode &snode, bNodeTree *ntree);
 
 void tree_update(const bContext *C);
 
