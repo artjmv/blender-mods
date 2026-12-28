@@ -72,6 +72,7 @@ f8291c19-ec70-4a53-82d5-40b68a0c3a86:Shading:Shading
 2571be08-e20a-48a8-80c8-26171509f863:Shading/Utilities:Shading-Utilities
 9cd554d5-1d8f-43dd-a2ab-41635557769b:Shading/Utilities/Vector:Shading-Utilities-Vector
 93b10fb4-e9d4-4158-82c0-0ae176d8c4a2:Textures:Textures
+73603a96-711f-45fd-b020-9e7f02c0c7af:Textures/Input:Textures-Input
 f287d24e-a294-47ac-8f5a-e5d1dcd8538f:Textures/Filter:Textures-Filter
 b89f39ba-2e59-5303-ab86-c980f3871932:Textures/Utilities:Textures-Utilities
 e3a62748-f765-512c-a4ca-d2120a1a1c85:Textures/Texture:Textures-Texture

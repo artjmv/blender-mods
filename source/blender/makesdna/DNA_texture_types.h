@@ -278,6 +278,7 @@ enum eTex_FloodFillConnectivity : short {
 /** #bNode::custom2 bit of the Distance Transform texture node: signed distance (negative inside
  * the mask, positive outside). Stored in custom2 bit 1, next to #TEX_TILE_ON in bit 0. */
 #define TEX_DT_SIGNED (1 << 1)
+#define TEX_DT_DIFFERENT (1 << 2)
 
 /** #bNode::custom1 units for the Distance Transform texture node (DST01), low bits. */
 enum eTex_DistanceTransformUnits : short {

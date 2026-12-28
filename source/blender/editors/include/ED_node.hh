@@ -61,6 +61,15 @@ namespace ed::space_node {
 /** Texture owning the current editor path, including textures entered from a shader. */
 Tex *texture_from_space_node(const SpaceNode &snode, bNodeTree *ntree);
 
+Vector<const bNode *> texture_group_instances(const SpaceNode &snode);
+
+/** Expose the edited group Viewer on a localized texture snapshot, never on the live tree. */
+bool route_group_viewer_to_root(Main &bmain,
+                                bNodeTree &root,
+                                const SpaceNode &snode,
+                                int viewer_id,
+                                int &r_eval_id);
+
 void tree_update(const bContext *C);
 
 float grid_size_get();

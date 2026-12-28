@@ -25,6 +25,7 @@ set(SRC
   nodes/node_texture_bilateral_blur.cc
   nodes/node_texture_dilate_erode.cc
   nodes/node_texture_distance_transform.cc
+  nodes/node_texture_resolution.cc
   nodes/node_texture_edge_detect.cc
   nodes/node_texture_dirt.cc
   nodes/node_texture_curvature.cc

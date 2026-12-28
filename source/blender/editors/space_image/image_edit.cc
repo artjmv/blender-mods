@@ -56,6 +56,7 @@
 
 #include "ED_image.hh" /* own include */
 #include "ED_mesh.hh"
+#include "ED_node.hh"
 #include "ED_screen.hh"
 #include "ED_uvedit.hh"
 
@@ -584,7 +585,8 @@ static void texture_viewer_schedule_job(const bContext *C,
                                         const int width,
                                         const int height,
                                         const int cfra,
-                                        const int target_id,
+                                        int target_id,
+                                        const SpaceNode *group_space,
                                         const uint64_t key)
 {
   Main *bmain = CTX_data_main(C);
@@ -596,6 +598,13 @@ static void texture_viewer_schedule_job(const bContext *C,
   Vector<Tex *> snapshot_copies;
   Tex *tex_copy = ntreeTexPreviewSnapshot(tex, snapshot_copies);
   if (tex_copy == nullptr) {
+    ima->runtime->texture_viewer_pending_key = 0;
+    return;
+  }
+  if (group_space && !ed::space_node::route_group_viewer_to_root(
+                         *bmain, *tex_copy->nodetree, *group_space, target_id, target_id))
+  {
+    ntreeTexPreviewSnapshotFree(snapshot_copies);
     ima->runtime->texture_viewer_pending_key = 0;
     return;
   }
@@ -693,10 +702,34 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
       rt.texture_viewer_target_id = target ? target->identifier : 0;
     }
   }
+  /* The image belongs to the texture, but the Viewer can belong to an edited instance. */
+  const SpaceNode *group_space = nullptr;
+  Vector<const bNode *> instances;
+  if (ntree && CTX_wm_screen(C)) {
+    for (const ScrArea &area : CTX_wm_screen(C)->areabase) {
+      if (area.spacetype != SPACE_NODE) {
+        continue;
+      }
+      const SpaceNode &space = *reinterpret_cast<const SpaceNode *>(area.spacedata.first());
+      if (!space.edittree || space.edittree == ntree ||
+          ed::space_node::texture_from_space_node(space, space.edittree) != tex)
+      {
+        continue;
+      }
+      const bNode *viewer = ntreeTexFindViewer(space.edittree);
+      if (!viewer || viewer->is_muted()) {
+        continue;
+      }
+      group_space = &space;
+      ntree = space.edittree;
+      target = viewer;
+      instances = ed::space_node::texture_group_instances(space);
+      break;
+    }
+  }
   const int target_id = target ? target->identifier : 0;
   rt.texture_viewer_transform = int(
-      tex_preview_transform(ntree, target, sima->tex_viewer_display));
-
+      tex_preview_transform(ntree, target, sima->tex_viewer_display, instances));
   int width = 512, height = 512;
   ntreeTexViewerResolution(target, reference_output, width, height);
   const Scene *scene = CTX_data_scene(C);
@@ -707,6 +740,10 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
   key = texture_viewer_mix(key, uint64_t(tex->use_nodes ? 1 : 0));
   if (ntree != nullptr) {
     key = texture_viewer_mix(key, ntreeTexBranchState(ntree, target ? target->identifier : 0, true));
+  }
+  if (group_space) {
+    key = texture_viewer_mix(key, group_space->treepath.last()->parent_key.value);
+    key = texture_viewer_mix(key, ntreeTexTreeState(tex->nodetree));
   }
   key = texture_viewer_mix(key, uint64_t(cfra));
   key = texture_viewer_mix(key, uint64_t(width));
@@ -763,7 +800,8 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
     }
   }
 
-  texture_viewer_schedule_job(C, ima, tex, source_uid, width, height, cfra, target_id, key);
+  texture_viewer_schedule_job(
+      C, ima, tex, source_uid, width, height, cfra, target_id, group_space, key);
 }
 
 void ED_space_image_get_size(SpaceImage *sima, int *r_width, int *r_height)

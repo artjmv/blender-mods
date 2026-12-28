@@ -232,4 +232,53 @@ float exact_signed_distance_transform_pixels(const int width,
   return inside ? -pixels : pixels;
 }
 
+/** Visit each offset once, stopping when the next square cannot improve the result. */
+template<typename Sample>
+float exact_distance_to_different_pixels(const int width,
+                                        const int height,
+                                        const int x,
+                                        const int y,
+                                        const bool tileable,
+                                        const float threshold,
+                                        Sample sample_at,
+                                        const float limit = 0.0f)
+{
+  if (width <= 0 || height <= 0) {
+    return 0.0f;
+  }
+  const float center = sample_at(x, y);
+  const int xmin = tileable ? -(width / 2) : -x;
+  const int xmax = tileable ? (width - 1) / 2 : width - 1 - x;
+  const int ymin = tileable ? -(height / 2) : -y;
+  const int ymax = tileable ? (height - 1) / 2 : height - 1 - y;
+  const int rings = std::max({-xmin, xmax, -ymin, ymax});
+  float best = limit > 0.0f ? limit * limit : std::numeric_limits<float>::infinity();
+  auto probe = [&](const int dx, const int dy) {
+    const float d2 = float(dx) * dx + float(dy) * dy;
+    if (d2 >= best) {
+      return;
+    }
+    const int px = tileable ? wrap_index(x + dx, width) : x + dx;
+    const int py = tileable ? wrap_index(y + dy, height) : y + dy;
+    if (std::abs(sample_at(px, py) - center) > threshold) {
+      best = d2;
+    }
+  };
+  for (int r = 1; r <= rings && float(r) * r < best; r++) {
+    for (const int side : {-r, r}) {
+      if (side >= ymin && side <= ymax) {
+        for (int dx = std::max(-r, xmin); dx <= std::min(r, xmax); dx++) {
+          probe(dx, side);
+        }
+      }
+      if (side >= xmin && side <= xmax) {
+        for (int dy = std::max(1 - r, ymin); dy <= std::min(r - 1, ymax); dy++) {
+          probe(side, dy);
+        }
+      }
+    }
+  }
+  return std::isfinite(best) ? std::sqrt(best) : max_distance_pixels(width, height, tileable);
+}
+
 }  // namespace blender::texture_distance_transform

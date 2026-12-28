@@ -560,13 +560,26 @@ static void inline_preview_canceled(void *customdata)
   }
 }
 
+Vector<const bNode *> texture_group_instances(const SpaceNode &snode)
+{
+  Vector<const bNode *> instances;
+  for (const bNodeTreePath &item : snode.treepath) {
+    if (item.prev && item.prev->nodetree->type == NTREE_TEXTURE) {
+      bNodeTree &parent = *item.prev->nodetree;
+      parent.ensure_topology_cache();
+      instances.append(bke::node_find_node_by_name(parent, item.node_name));
+    }
+  }
+  return instances;
+}
+
 /* node_tree_localize already owns a private copy of every group instance. Only route
  * through the texture part of the editor path, never through its shader ancestors. */
-static bool route_group_viewer_to_root(Main &bmain,
-                                       bNodeTree &root,
-                                       const SpaceNode &snode,
-                                       const int viewer_id,
-                                       int &r_eval_id)
+bool route_group_viewer_to_root(Main &bmain,
+                                bNodeTree &root,
+                                const SpaceNode &snode,
+                                const int viewer_id,
+                                int &r_eval_id)
 {
   struct Level {
     bNodeTree *tree;
@@ -789,14 +802,7 @@ void texture_viewer_previews_draw(const bContext &C,
     bNodeTree *ntree = snode->edittree != nullptr ? snode->edittree :
                                                     (tex != nullptr ? tex->nodetree : nullptr);
     const bNode *viewer = ntree != nullptr ? ntree->node_by_id(node_id) : nullptr;
-    Vector<const bNode *> instances;
-    for (const bNodeTreePath &item : snode->treepath) {
-      if (item.prev && item.prev->nodetree->type == NTREE_TEXTURE) {
-        bNodeTree &parent = *item.prev->nodetree;
-        parent.ensure_topology_cache();
-        instances.append(bke::node_find_node_by_name(parent, item.node_name));
-      }
-    }
+    const Vector<const bNode *> instances = texture_group_instances(*snode);
     transform = tex_preview_transform(ntree, viewer, snode->tex_viewer_display, instances);
   }
 

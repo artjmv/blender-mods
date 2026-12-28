@@ -19,6 +19,7 @@ class NODE_MT_texture_node_input_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "TextureNodeCurveTime")
         self.node_operator(layout, "TextureNodeImage")
         self.node_operator(layout, "TextureNodeTexture")
+        self.node_operator(layout, "TextureNodeTextureResolution")
         self.draw_assets_for_catalog(layout, self.bl_label)
 
 

@@ -699,7 +699,13 @@ static void def_tex_multi_directional_warp(BlenderRNA * /*brna*/, rna::StructBui
  * (#eTex_DistanceTransformUnits), Tileable flag in `custom2` bit 0 (#TEX_TILE_ON) and Signed
  * flag in `custom2` bit 1 (#TEX_DT_SIGNED). The bit layout must match
  * `node_texture_distance_transform_math.hh` and the GPU code generator. */
+static void def_tex_texture_resolution(BlenderRNA * /*brna*/, rna::StructBuilder /*srna*/)
+{
+  /* No properties: outputs the evaluation grid resolution and UV pixel size. */
+}
+
 static void def_tex_distance_transform(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+
 {
   static const EnumPropertyItem units_items[] = {
       {TEX_DT_UNITS_PIXELS,
@@ -734,6 +740,12 @@ static void def_tex_distance_transform(BlenderRNA * /*brna*/, rna::StructBuilder
       "Negative inside the mask and positive outside, using the distance to the nearest pixel "
       "of the opposite class");
   p33.update(NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p34 = srna.add_bool("different_value", PROP_NONE);
+  p34.sdna("custom2", TEX_DT_DIFFERENT);
+  p34.default_value(false);
+  p34.label("Different Value");
+  p34.description("Distance to the closest pixel whose value differs from the center pixel by more than Threshold");
+  p34.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Auto Levels (MSK04): Color socket, method in `custom1` bit 0 (#eTex_AutoLevelsMethod) and
@@ -1934,6 +1946,7 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeBilateralBlur", def_tex_bilateral_blur);
   define("TextureNode", "TextureNodeDilateErode", def_tex_dilate_erode);
   define("TextureNode", "TextureNodeDistanceTransform", def_tex_distance_transform);
+  define("TextureNode", "TextureNodeTextureResolution", def_tex_texture_resolution);
   define("TextureNode", "TextureNodeEdgeDetect", def_tex_edge_detect);
   define("TextureNode", "TextureNodeDirt", def_tex_dirt);
   define("TextureNode", "TextureNodeHeightToNormal", def_tex_height_to_normal);

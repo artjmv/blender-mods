@@ -57,6 +57,7 @@ using texture_distance_transform::Units;
 static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_FLOAT, N_("Mask"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
     {SOCK_FLOAT, N_("Threshold"), 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
+    {SOCK_FLOAT, N_("Max Distance (px)"), 0, 0, 0, 0, 0, 65536, PROP_NONE},
     {-1, ""},
 };
 
@@ -80,6 +81,7 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int units = units_of(node);
   const bool tileable = (node->custom2 & TEX_TILE_ON) != 0;
   const bool signed_mode = (node->custom2 & TEX_DT_SIGNED) != 0;
+  const bool different_mode = (node->custom2 & TEX_DT_DIFFERENT) != 0;
   const float threshold = tex_input_value(in[1], p, thread);
 
   const int width = texture_blur::grid_extent(p->resolution_x);
@@ -123,12 +125,20 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
     return mask_grid->values[size_t(gy) * size_t(width) + size_t(gx)];
   };
 
-  const float pixels = signed_mode ?
-                           exact_signed_distance_transform_pixels(
-                               width, height, center_x, center_y, tileable, threshold, sample_at) :
-                           exact_distance_transform_pixels(
-                               width, height, center_x, center_y, tileable, threshold, true,
-                               sample_at);
+  float pixels;
+  if (different_mode) {
+    pixels = texture_distance_transform::exact_distance_to_different_pixels(
+        width, height, center_x, center_y, tileable, threshold, sample_at,
+        tex_input_value(in[2], p, thread));
+  }
+  else if (signed_mode) {
+    pixels = texture_distance_transform::exact_signed_distance_transform_pixels(
+        width, height, center_x, center_y, tileable, threshold, sample_at);
+  }
+  else {
+    pixels = texture_distance_transform::exact_distance_transform_pixels(
+        width, height, center_x, center_y, tileable, threshold, true, sample_at);
+  }
   out[0] = normalize_distance(pixels, width, height, tileable, units);
 }
 
@@ -148,8 +158,14 @@ static void init(bNodeTree * /*ntree*/, bNode *node)
   node->custom2 = 0;
 }
 
-static void update(bNodeTree * /*ntree*/, bNode *node)
+static void update(bNodeTree *ntree, bNode *node)
 {
+  int index = 0;
+  for (bNodeSocket *socket = node->inputs.first(); socket; socket = socket->next) {
+    if (index++ == 2) {
+      bke::node_set_socket_availability(*ntree, *socket, (node->custom2 & TEX_DT_DIFFERENT) != 0);
+    }
+  }
   node->custom1 = int16_t(
       texture_distance_transform::pack_properties(texture_distance_transform::unpack_units(
           node->custom1)));
@@ -158,8 +174,11 @@ static void update(bNodeTree * /*ntree*/, bNode *node)
 static void draw_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
 {
   layout.prop(ptr, "units", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Units"), ICON_NONE);
-  layout.prop(ptr, "signed", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Signed"), ICON_NONE);
+  if (!RNA_boolean_get(ptr, "different_value")) {
+    layout.prop(ptr, "signed", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Signed"), ICON_NONE);
+  }
   layout.prop(ptr, "tileable", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Tileable"), ICON_NONE);
+  layout.prop(ptr, "different_value", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Different Value"), ICON_NONE);
 }
 
 }  // namespace texture_distance_transform_node

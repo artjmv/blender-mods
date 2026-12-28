@@ -107,6 +107,7 @@ constexpr int TEX_NODE_CONST_MENU = 482;
 constexpr int TEX_NODE_CONST_STRING = 483;
 constexpr int TEX_NODE_CONST_VALUE = 484;
 constexpr int TEX_NODE_CONST_VECTOR = 485;
+constexpr int TEX_NODE_TEXTURE_RESOLUTION = 486;
 constexpr int TEX_NODE_DIRT = 467;
 constexpr int TEX_NODE_FLOOD_FILL_RANDOM_COLOR = 465;
 constexpr int TEX_NODE_FLOOD_FILL_GRADIENT = 466;
@@ -501,6 +502,7 @@ OpClassInfo classify_node(const int type_id)
     case TEX_NODE_VALUE_SCAN:
     case TEX_NODE_VALUE_RANGE:
     case TEX_NODE_HEIGHT_BLEND:
+    case TEX_NODE_TEXTURE_RESOLUTION:
       return pointwise(false);
 
     /* Coordinate transformers: pointwise, but their input sockets are re-evaluated at a

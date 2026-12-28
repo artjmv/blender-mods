@@ -2054,6 +2054,10 @@ class ProgramBuilder {
        * the texture. */
       return !material_mode_;
     }
+    if (node->type_legacy == TEX_NODE_TEXTURE_RESOLUTION) {
+      /* Compute/preview passes know the output contract size; material shading does not. */
+      return !material_mode_;
+    }
     switch (node->type_legacy) {
       case TEX_NODE_CONST_BOOLEAN:
       case TEX_NODE_CONST_COLOR:
@@ -5356,7 +5360,7 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
    * reference algorithms of `node_texture_dilate_erode_math.hh`. The method and the Feather
    * falloff curve are RNA properties specialised at codegen time; Distance and Falloff Size are
    * sockets read at runtime. Every tap reads the materialized Mask image through GPU04
-   * `bl_ts_sample_pixel_center`, with Repeat when the tree is Tileable and Extend otherwise. */
+   * `bl_ts_sample_pixel_center`, with Repeat when the node is Tileable and Extend otherwise. */
   void emit_dilate_erode_node(const int idx, const CNode &cn, std::string &out)
   {
     if (cn.outputs.is_empty()) {
@@ -5381,13 +5385,13 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
 
     const CInput &cin = cn.inputs[0];
     const GPassInput &pi = prog_.pass_inputs[cin.pass_input_index];
-    const int ext_x = (pi.ext_x == 2) ? 2 : 1;
-    const int ext_y = (pi.ext_y == 2) ? 2 : 1;
+    const int extension = int((cn.node->custom2 & TEX_TILE_ON) ? tex_gpu_graph::Extension::Repeat :
+                                                                  tex_gpu_graph::Extension::Extend);
     const std::string sampler = "img_pass" + std::to_string(cin.pass_input_index);
     auto sample_at = [&](const std::string &dx, const std::string &dy) {
       return "bl_ts_sample_pixel_center(" + sampler + ", vec2(center + ivec2(" + dx + ", " + dy +
              ")), nominal, " + std::to_string(pi.halo) + ", " + std::to_string(int(pi.read)) +
-             ", 0, " + std::to_string(ext_x) + ", " + std::to_string(ext_y) + ").x";
+             ", 0, " + std::to_string(extension) + ", " + std::to_string(extension) + ").x";
     };
 
     /* Method and Feather falloff curve are packed in `custom1` by the RNA properties and the
@@ -5488,8 +5492,8 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       const std::string ft = std::to_string(falloff_type);
       const std::string halo = std::to_string(pi.halo);
       const std::string read = std::to_string(int(pi.read));
-      const std::string ex = std::to_string(ext_x);
-      const std::string ey = std::to_string(ext_y);
+      const std::string ex = std::to_string(extension);
+      const std::string ey = std::to_string(extension);
       auto feather_h = [&](const std::string &row) {
         return "bl_ts_de_feather_h(" + sampler + ", center, nominal, " + halo + ", " + read +
                ", " + ex + ", " + ey + ", " + row + ", de_dilate, de_rx, " + ft +
@@ -6481,6 +6485,50 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     }
   }
 
+  /* Unlike binary EDT, the seed set depends on the center value. Search successive
+   * perimeters and stop once the next ring cannot improve the nearest distance. */
+  void emit_different_value(const int idx, const CNode &cn, std::string &out)
+  {
+    out += emit_distance_transform_scalar_helper(cn.inputs[0], "dt_mask_at");
+    out += emit_distance_transform_scalar_helper(cn.inputs[1], "dt_threshold_at");
+    out += emit_distance_transform_scalar_helper(cn.inputs[2], "dt_limit_at");
+    out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+    out += (cn.node->custom2 & TEX_TILE_ON) ? "  const bool wrap_dt = true;\n" :
+                                             "  const bool wrap_dt = false;\n";
+    out += R"GLSL(
+  ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 size_dt = ivec2(params[0], params[1]);
+  ivec2 lo = wrap_dt ? -(size_dt / 2) : -pos;
+  ivec2 hi = wrap_dt ? (size_dt - 1) / 2 : size_dt - 1 - pos;
+  ivec2 span = max(-lo, hi);
+  float domain = wrap_dt ? 0.5 * length(vec2(size_dt)) : length(vec2(size_dt - 1));
+  float bound = dt_limit_at(pos);
+  float best = bound > 0.0 ? bound * bound : 1e30;
+  float center_dt = dt_mask_at(pos);
+  float threshold_dt = dt_threshold_at(pos);
+  for (int r = 1; r <= max(span.x, span.y) && float(r) * float(r) < best; ++r) {
+    for (int edge = 0; edge < 4; ++edge) {
+      int axis = edge / 2;
+      int side = (edge % 2 == 0) ? -r : r;
+      if (side < lo[1-axis] || side > hi[1-axis]) { continue; }
+      int end_dt = min(r - axis, hi[axis]);
+      for (int k = max(axis - r, lo[axis]); k <= end_dt; ++k) {
+        ivec2 delta = axis == 0 ? ivec2(k, side) : ivec2(side, k);
+        float d2 = dot(vec2(delta), vec2(delta));
+        if (d2 >= best) { continue; }
+        ivec2 q = pos + delta;
+        if (wrap_dt) { q = (q + size_dt) % size_dt; }
+        if (abs(dt_mask_at(q) - center_dt) > threshold_dt) { best = d2; }
+      }
+    }
+  }
+  float dist = best < 1e29 ? sqrt(best) : domain;
+)GLSL";
+    out += (cn.node->custom1 & 3) == 1 ? "  return domain > 1e-6 ? dist / domain : 0.0;\n" :
+                                         "  return dist;\n";
+    out += "}\n\n";
+  }
+
   void emit_node(int idx, std::string &out)
   {
     const CNode &cn = prog_.nodes[idx];
@@ -6705,6 +6753,10 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       return;
     }
     if (node->type_legacy == TEX_NODE_DISTANCE_TRANSFORM) {
+      if ((node->custom2 & TEX_DT_DIFFERENT) != 0 && !material_mode()) {
+        emit_different_value(idx, cn, out);
+        return;
+      }
       /* Material code generation has no pixel grid; pass the mask through as a diagnostic
        * fallback (same policy as COM01/COM02/COM03). */
       std::string decls;
@@ -6733,6 +6785,10 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       return;
     }
     if (node->type_legacy == TEX_NODE_EDGE_DETECT) {
+      if ((node->custom2 & TEX_DT_DIFFERENT) != 0 && !material_mode()) {
+        emit_different_value(idx, cn, out);
+        return;
+      }
       /* Material code generation has no pixel grid; pass the mask through as a diagnostic
        * fallback (same policy as DST01). */
       std::string decls;
@@ -6746,6 +6802,10 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       return;
     }
     if (node->type_legacy == TEX_NODE_FLOOD_FILL) {
+      if ((node->custom2 & TEX_DT_DIFFERENT) != 0 && !material_mode()) {
+        emit_different_value(idx, cn, out);
+        return;
+      }
       /* Material code generation has no pixel grid; pass the mask through as a diagnostic
        * fallback (same policy as COM01/COM02/COM03/DST01). */
       std::string decls;
@@ -7767,6 +7827,16 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         mask_body += "  return t * t * (3.0 - 2.0 * t);\n";
         fn(0, mask_body);
         fn(1, setup + "  return sdf;\n");
+        break;
+      }
+      case TEX_NODE_TEXTURE_RESOLUTION: {
+        const int res_w = std::max(prog_.pass_contract_width_, 1);
+        const int res_h = std::max(prog_.pass_contract_height_, 1);
+        const float pixel_size = 1.0f / float(std::min(res_w, res_h));
+        fn(0, "  return " + convert_expr(glsl_float(float(res_w)), VType::Float, cn.outputs[0]) + ";\n");
+        fn(1, "  return " + convert_expr(glsl_float(float(res_h)), VType::Float, cn.outputs[1]) + ";\n");
+        fn(2, "  return " +
+                  convert_expr(glsl_float(pixel_size), VType::Float, cn.outputs[2]) + ";\n");
         break;
       }
       case TEX_NODE_COORD: {
@@ -10285,6 +10355,8 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
     r_error = builder.error;
     return false;
   }
+  builder.set_pass_contract_size(options.full_width > 0 ? options.full_width : options.width,
+                                 options.full_height > 0 ? options.full_height : options.height);
   CodeGenerator gen(builder);
   const std::string glsl = gen.generate_compute();
   if (const char *dump_dir = std::getenv("TEXTURE_GPU_DUMP_GLSL")) {
@@ -11189,7 +11261,8 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                            pass.nodes[0] < int(plan_nodes.size()) &&
                            plan_nodes[size_t(pass.nodes[0])] != nullptr &&
                            plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
-                               TEX_NODE_DISTANCE_TRANSFORM;
+                               TEX_NODE_DISTANCE_TRANSFORM &&
+                           (plan_nodes[size_t(pass.nodes[0])]->custom2 & TEX_DT_DIFFERENT) == 0;
       if (dt_pass) {
         /* Distance Transform (DST01): two compute stages inside one Global pass.
          * Stage 1 writes the horizontal squared distance per pixel to a scratch texture;

@@ -132,7 +132,47 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int center_x = texture_blur::grid_index(p->co[0], width);
   const int center_y = texture_blur::grid_index(p->co[1], height);
 
+  std::shared_ptr<const TexEvalGridBuffer> input_grid;
+  if (method == int(Method::Distance) && distance != 0.0f && p->eval_cache != nullptr) {
+    auto fill_input = [&](std::vector<float> &values) -> bool {
+      for (int py = 0; py < height; ++py) {
+        if (tex_eval_is_cancelled()) {
+          return false;
+        }
+        float co[3] = {p->co[0], texture_blur::grid_coordinate(py, height), p->co[2]};
+        for (int px = 0; px < width; ++px) {
+          co[0] = texture_blur::grid_coordinate(px, width);
+          TexParams np = *p;
+          np.co = co;
+          np.previewco = co;
+          float rgba[4];
+          tex_input_rgba(rgba, in[0], &np, thread);
+          values[size_t(py) * size_t(width) + size_t(px)] = rgba[0];
+        }
+      }
+      return true;
+    };
+    input_grid = tex_eval_grid_get(p->eval_cache,
+                                   node,
+                                   TEX_EVAL_GRID_COLOR,
+                                   width,
+                                   height,
+                                   p->resolution_x,
+                                   p->resolution_y,
+                                   p->cfra,
+                                   p->co[2],
+                                   fill_input);
+    if (input_grid == nullptr || tex_eval_is_cancelled()) {
+      out[0] = 0.0f;
+      return;
+    }
+  }
   auto sample = [&](const int dx, const int dy) -> float {
+    if (input_grid) {
+      const int px = texture_blur::grid_resolve(center_x + dx, width, tileable);
+      const int py = texture_blur::grid_resolve(center_y + dy, height, tileable);
+      return input_grid->values[size_t(py) * size_t(width) + size_t(px)];
+    }
     float co[3];
     co[0] = texture_blur::grid_coordinate(
         texture_blur::grid_resolve(center_x + dx, width, tileable), width);
