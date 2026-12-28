@@ -62,6 +62,9 @@ constexpr int TEX_SEMANTIC_MAX_DEPTH = 64;
 const bNodeLink *first_linked_input(const bNode &node)
 {
   for (const bNodeSocket &socket : node.inputs) {
+    if (!socket.is_available()) {
+      continue;
+    }
     for (const bNodeLink *link : socket.directly_linked_links()) {
       if (link->fromsock != nullptr && !(link->flag & NODE_LINK_MUTED)) {
         return link;
@@ -141,10 +144,14 @@ bool node_is_data_source(const bNode &node)
 
 TexOutputSemantic socket_semantic(const bNodeTree *ntree,
                                   const bNodeSocket *socket,
-                                  const int depth);
+                                  const int depth,
+                                  Vector<const bNode *> &instances);
 
 /** Semantic inherited from the first linked input of \a node, or the documented fallback. */
-TexOutputSemantic inherited_semantic(const bNodeTree *ntree, const bNode &node, const int depth)
+TexOutputSemantic inherited_semantic(const bNodeTree *ntree,
+                                     const bNode &node,
+                                     const int depth,
+                                     Vector<const bNode *> &instances)
 {
   if (depth >= TEX_SEMANTIC_MAX_DEPTH) {
     return TEX_OUTPUT_SEMANTIC_COLOR;
@@ -153,12 +160,13 @@ TexOutputSemantic inherited_semantic(const bNodeTree *ntree, const bNode &node, 
   if (link == nullptr) {
     return TEX_OUTPUT_SEMANTIC_COLOR;
   }
-  return socket_semantic(ntree, link->fromsock, depth + 1);
+  return socket_semantic(ntree, link->fromsock, depth + 1, instances);
 }
 
 TexOutputSemantic socket_semantic(const bNodeTree *ntree,
                                   const bNodeSocket *socket,
-                                  const int depth)
+                                  const int depth,
+                                  Vector<const bNode *> &instances)
 {
   if (socket == nullptr) {
     return TEX_OUTPUT_SEMANTIC_DATA;
@@ -179,9 +187,36 @@ TexOutputSemantic socket_semantic(const bNodeTree *ntree,
       return TEX_OUTPUT_SEMANTIC_DATA;
   }
 
+  if (depth >= TEX_SEMANTIC_MAX_DEPTH) {
+    return TEX_OUTPUT_SEMANTIC_COLOR;
+  }
   const bNode *node = &socket->owner_node();
-  if (node == nullptr) {
-    return TEX_OUTPUT_SEMANTIC_DATA;
+  /* Follow only the requested output, returning through this particular instance when a
+   * group input is reached. The traversal is a single path, never a scan of sibling branches. */
+  if (node->is_group() || node->is_group_input()) {
+    const bNode *boundary = nullptr;
+    if (node->is_group()) {
+      const bNodeTree *child = id_cast<bNodeTree *>(node->id);
+      if (child != nullptr) {
+        child->ensure_topology_cache();
+        boundary = child->group_output_node();
+        instances.append(node);
+      }
+    }
+    else if (!instances.is_empty()) {
+      boundary = instances.pop_last();
+    }
+    const bNodeSocket *input = boundary ?
+                                   boundary->input_by_identifier(socket->identifier_ustr()) :
+                                   nullptr;
+    if (input && input->is_available()) {
+      for (const bNodeLink *link : input->directly_linked_links()) {
+        if (link->fromsock && !(link->flag & NODE_LINK_MUTED)) {
+          return socket_semantic(&boundary->owner_tree(), link->fromsock, depth + 1, instances);
+        }
+      }
+    }
+    return TEX_OUTPUT_SEMANTIC_COLOR;
   }
 
   switch (node->type_legacy) {
@@ -197,39 +232,20 @@ TexOutputSemantic socket_semantic(const bNodeTree *ntree,
     /* Output and Viewer nodes publish whatever is linked into them. */
     case TEX_NODE_OUTPUT:
     case TEX_NODE_VIEWER:
-      return inherited_semantic(ntree, *node, depth);
+      return inherited_semantic(ntree, *node, depth, instances);
 
-    /* Switch publishes the semantic of its value inputs. The Factor socket is skipped and the
-     * False input is preferred when both value inputs are linked. */
-    case TEX_NODE_MODERN_MIX: {
-      if (depth >= TEX_SEMANTIC_MAX_DEPTH) {
-        return TEX_OUTPUT_SEMANTIC_COLOR;
-      }
-      for (const bNodeSocket &input : node->inputs) {
-        if (input.flag & SOCK_UNAVAIL) {
-          continue;
-        }
-        for (const bNodeLink *link : input.directly_linked_links()) {
-          if (link->fromsock != nullptr && !(link->flag & NODE_LINK_MUTED)) {
-            return socket_semantic(ntree, link->fromsock, depth + 1);
-          }
-        }
-      }
-      return TEX_OUTPUT_SEMANTIC_COLOR;
-    }
-
+    /* A Mix factor or Switch condition controls selection, not the value's encoding. */
+    case TEX_NODE_MODERN_MIX:
     case TEX_NODE_MODERN_SWITCH: {
-      if (depth >= TEX_SEMANTIC_MAX_DEPTH) {
-        return TEX_OUTPUT_SEMANTIC_COLOR;
-      }
       int index = 0;
       for (const bNodeSocket &input : node->inputs) {
-        if (index++ == 0) {
+        const int control_count = node->type_legacy == TEX_NODE_MODERN_MIX ? 2 : 1;
+        if (index++ < control_count || !input.is_available()) {
           continue;
         }
         for (const bNodeLink *link : input.directly_linked_links()) {
           if (link->fromsock != nullptr && !(link->flag & NODE_LINK_MUTED)) {
-            return socket_semantic(ntree, link->fromsock, depth + 1);
+            return socket_semantic(ntree, link->fromsock, depth + 1, instances);
           }
         }
       }
@@ -256,7 +272,7 @@ TexOutputSemantic socket_semantic(const bNodeTree *ntree,
    * packing, adjustments). This is checked before the color-source table so that a gamma or mix
    * node fed by a data map stays data. */
   if (first_linked_input(*node) != nullptr) {
-    return inherited_semantic(ntree, *node, depth);
+    return inherited_semantic(ntree, *node, depth, instances);
   }
 
   if (node_is_color_source(*node)) {
@@ -271,61 +287,53 @@ TexOutputSemantic socket_semantic(const bNodeTree *ntree,
 
 TexOutputSemantic tex_socket_semantic_get(const bNodeTree *ntree, const bNodeSocket *socket)
 {
-  return socket_semantic(ntree, socket, 0);
+  Vector<const bNode *> instances;
+  return socket_semantic(ntree, socket, 0, instances);
 }
 
-TexOutputSemantic tex_output_semantic_get(const bNodeTree *ntree, const bNode *output)
+static TexOutputSemantic output_semantic(const bNodeTree *ntree,
+                                         const bNode *output,
+                                         Vector<const bNode *> &instances)
 {
   if (ntree == nullptr || output == nullptr) {
     return TEX_OUTPUT_SEMANTIC_DATA;
   }
 
+  ntree->ensure_topology_cache();
   TexOutputContract contract;
   char error[256] = "";
   if (!tex_output_contract_get(ntree, output, contract, error, sizeof(error))) {
-    return inherited_semantic(ntree, *output, 0);
+    return inherited_semantic(ntree, *output, 0, instances);
   }
 
-  switch (contract.kind) {
-    case TEX_OUTPUT_KIND_VIEWER: {
-      /* The Viewer node displays the value linked into its Color input. */
-      const bNodeLink *link = first_linked_input(*output);
-      if (link == nullptr) {
-        return TEX_OUTPUT_SEMANTIC_COLOR;
-      }
-      return tex_socket_semantic_get(ntree, link->fromsock);
-    }
-    case TEX_OUTPUT_KIND_IMAGE_OUTPUT: {
-      /* The Image Output node declares the encoding of its published image. */
-      const TexNodeImageOutput *storage = static_cast<const TexNodeImageOutput *>(
-          output->storage);
-      if (storage != nullptr && storage->color_space != 0) {
-        return TEX_OUTPUT_SEMANTIC_DATA;
-      }
-      const bNodeLink *link = first_linked_input(*output);
-      if (link == nullptr) {
-        return TEX_OUTPUT_SEMANTIC_COLOR;
-      }
-      return tex_socket_semantic_get(ntree, link->fromsock);
-    }
-    case TEX_OUTPUT_KIND_OUTPUT:
-    default: {
-      /* Classic Output publishes the socket of its selected channel. */
-      switch (contract.target_type) {
-        case SOCK_FLOAT:
-          return TEX_OUTPUT_SEMANTIC_DATA;
-        case SOCK_VECTOR:
-          return TEX_OUTPUT_SEMANTIC_VECTOR;
-        default:
-          break;
-      }
-      const bNodeLink *link = first_linked_input(*output);
-      if (link == nullptr) {
-        return TEX_OUTPUT_SEMANTIC_COLOR;
-      }
-      return tex_socket_semantic_get(ntree, link->fromsock);
+  if (contract.kind == TEX_OUTPUT_KIND_IMAGE_OUTPUT) {
+    const auto *storage = static_cast<const TexNodeImageOutput *>(output->storage);
+    if (storage && storage->color_space != 0) {
+      return TEX_OUTPUT_SEMANTIC_DATA;
     }
   }
+  if (contract.target_type == SOCK_FLOAT) {
+    return TEX_OUTPUT_SEMANTIC_DATA;
+  }
+  if (contract.target_type == SOCK_VECTOR) {
+    return TEX_OUTPUT_SEMANTIC_VECTOR;
+  }
+  /* A separate Alpha input never determines the encoding of the RGB channels. */
+  const bNodeSocket *color = output->inputs.first();
+  if (color) {
+    for (const bNodeLink *link : color->directly_linked_links()) {
+      if (link->fromsock && !(link->flag & NODE_LINK_MUTED)) {
+        return socket_semantic(ntree, link->fromsock, 0, instances);
+      }
+    }
+  }
+  return TEX_OUTPUT_SEMANTIC_COLOR;
+}
+
+TexOutputSemantic tex_output_semantic_get(const bNodeTree *ntree, const bNode *output)
+{
+  Vector<const bNode *> instances;
+  return output_semantic(ntree, output, instances);
 }
 
 TexOutputSemantic tex_texture_semantic_get(const Tex *texture)
@@ -350,8 +358,10 @@ TexOutputSemantic tex_texture_semantic_get(const Tex *texture)
   }
 }
 
-TexViewerTransform tex_viewer_transform_resolve(const eTexViewerDisplay display,
-                                               const TexOutputSemantic semantic)
+TexViewerTransform tex_preview_transform(const bNodeTree *tree,
+                                         const bNode *target,
+                                         const eTexViewerDisplay display,
+                                         const Span<const bNode *> instances)
 {
   switch (display) {
     case TEX_VIEWER_DISPLAY_RAW:
@@ -365,7 +375,8 @@ TexViewerTransform tex_viewer_transform_resolve(const eTexViewerDisplay display,
       break;
   }
 
-  switch (semantic) {
+  Vector<const bNode *> path(instances);
+  switch (output_semantic(tree, target, path)) {
     case TEX_OUTPUT_SEMANTIC_DATA:
     case TEX_OUTPUT_SEMANTIC_NORMAL:
     case TEX_OUTPUT_SEMANTIC_VECTOR:

@@ -110,9 +110,8 @@ Tex *ntreeTexPreviewSnapshot(const Tex *tex, Vector<Tex *> &r_copies);
 void ntreeTexPreviewSnapshotFree(Vector<Tex *> &copies);
 
 /**
- * Evaluate a procedural texture branch into an RGBA float image. If viewer is given, its
- * connected branch is evaluated. Else if output is given, that classic Output is used. With
- * neither, the active Viewer/Output node is used, falling back to the default Output.
+ * Evaluate the requested Viewer, Output or Image Output into an RGBA float image.
+ * Without an explicit target all consumers follow #tex_preview_resolve_target.
  * Pixels are scene-linear and premultiplied by alpha when the preview shows transparency.
  * Returns false when cancelled through stop or when the tree cannot be evaluated.
  */
@@ -121,8 +120,7 @@ bool ntreeTexPreviewEval(Tex *tex,
                          int height,
                          int cfra,
                          float *r_rect,
-                         const bNode *viewer = nullptr,
-                         const bNode *output = nullptr,
+                         const bNode *target = nullptr,
                          const bool *stop = nullptr);
 
 /**
@@ -338,9 +336,14 @@ TexOutputSemantic tex_output_semantic_get(const bNodeTree *ntree, const bNode *o
 /** Semantic of a legacy (non-node) texture data-block. */
 TexOutputSemantic tex_texture_semantic_get(const Tex *texture);
 
-/** Resolve the display transform from the editor preference and the value semantics. */
-TexViewerTransform tex_viewer_transform_resolve(eTexViewerDisplay display,
-                                                TexOutputSemantic semantic);
+/** Resolve the preview branch, without changing the texture's published output. */
+const bNode *tex_preview_resolve_target(const Tex *tex);
+
+/** Group instances are ordered from the root to the displayed tree. */
+TexViewerTransform tex_preview_transform(const bNodeTree *tree,
+                                         const bNode *target,
+                                         eTexViewerDisplay display,
+                                         Span<const bNode *> instances = {});
 
 /** Stable identifier of a display transform (RNA enum identifier). */
 const char *tex_viewer_transform_name(TexViewerTransform transform);

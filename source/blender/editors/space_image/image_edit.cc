@@ -507,7 +507,6 @@ struct ImageViewerJob {
   Image *ima = nullptr;
   int image_session_uid = 0;
   int source_uid = 0;
-  int target_kind = 0;
   int target_id = 0;
   int width = 0;
   int height = 0;
@@ -609,24 +608,14 @@ static void image_viewer_startjob(void *customdata, wmJobWorkerStatus *worker_st
     }
   }
 
-  bNode *viewer = nullptr;
-  bNode *output = nullptr;
-  bNodeTree *ntree = job->tex_copy->use_nodes ? job->tex_copy->nodetree : nullptr;
-  if (ntree != nullptr) {
-    if (job->target_kind == 2) {
-      viewer = texture_viewer_find_node(*ntree, job->target_id, TEX_NODE_VIEWER);
-    }
-    else if (job->target_kind == 1) {
-      output = texture_viewer_find_node(*ntree, job->target_id, TEX_NODE_OUTPUT);
-    }
-  }
+  const bNodeTree *tree = job->tex_copy->nodetree;
+  const bNode *target = tree && job->target_id ? tree->node_by_id(job->target_id) : nullptr;
   const bool ok = ntreeTexPreviewEval(job->tex_copy,
                                       job->width,
                                       job->height,
                                       job->cfra,
                                       ibuf->float_data_for_write(),
-                                      viewer,
-                                      output,
+                                      target,
                                       &worker_status->stop);
   if (!ok) {
     prof_job.ok = false;
@@ -671,7 +660,6 @@ static void texture_viewer_schedule_job(const bContext *C,
                                         const int width,
                                         const int height,
                                         const int cfra,
-                                        const int target_kind,
                                         const int target_id,
                                         const uint64_t key)
 {
@@ -693,7 +681,6 @@ static void texture_viewer_schedule_job(const bContext *C,
   job->ima = ima;
   job->image_session_uid = int(ima->id.session_uid);
   job->source_uid = source_uid;
-  job->target_kind = target_kind;
   job->target_id = target_id;
   job->width = width;
   job->height = height;
@@ -734,8 +721,6 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
   const int source_uid = int(tex->id.session_uid);
   if (rt.texture_viewer_source_uid != source_uid) {
     rt.texture_viewer_source_uid = source_uid;
-    rt.texture_viewer_target_kind = 0;
-    rt.texture_viewer_target_id = 0;
     rt.texture_viewer_reference_output_id = 0;
     rt.texture_viewer_pending_key = 0;
     rt.texture_viewer_dirty = true;
@@ -763,59 +748,13 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
     }
   }
 
-  bNode *target = nullptr;
-  int target_kind = 0;
-  if (ntree != nullptr) {
-    if (active != nullptr && active->type_legacy == TEX_NODE_VIEWER) {
-      target = const_cast<bNode *>(active);
-      target_kind = 2;
-    }
-    else if (active != nullptr && active->type_legacy == TEX_NODE_OUTPUT) {
-      target = const_cast<bNode *>(active);
-      target_kind = 1;
-    }
-    else {
-      if (rt.texture_viewer_target_kind == 1 || rt.texture_viewer_target_kind == 2) {
-        target = texture_viewer_find_node(*ntree,
-                                          rt.texture_viewer_target_id,
-                                          rt.texture_viewer_target_kind == 1 ?
-                                              TEX_NODE_OUTPUT :
-                                              TEX_NODE_VIEWER);
-        if (target != nullptr) {
-          target_kind = rt.texture_viewer_target_kind;
-        }
-      }
-      if (target == nullptr) {
-        if (reference_output != nullptr) {
-          target = reference_output;
-          target_kind = 1;
-        }
-        else if (bNode *viewer = const_cast<bNode *>(ntreeTexFindViewer(ntree, nullptr))) {
-          target = viewer;
-          target_kind = 2;
-        }
-      }
-    }
-  }
-  rt.texture_viewer_target_kind = target != nullptr ? target_kind : 0;
-  rt.texture_viewer_target_id = target != nullptr ? target->identifier : 0;
-
-  /* Resolve the display transform of the value being shown from its semantics and from the display
-   * preference of this editor. This is the single place where the Texture Viewer decides how the
-   * value is presented; the draw paths only apply the stored transform. */
-  {
-    const TexOutputSemantic semantic = (ntree != nullptr && target != nullptr) ?
-                                           tex_output_semantic_get(ntree, target) :
-                                           TEX_OUTPUT_SEMANTIC_DATA;
-    const TexViewerTransform transform = tex_viewer_transform_resolve(sima->tex_viewer_display,
-                                                                     semantic);
-    if (rt.texture_viewer_transform != int(transform)) {
-      rt.texture_viewer_transform = int(transform);
-    }
-  }
+  const bNode *target = tex_preview_resolve_target(tex);
+  const int target_id = target ? target->identifier : 0;
+  rt.texture_viewer_transform = int(
+      tex_preview_transform(ntree, target, sima->tex_viewer_display));
 
   int width = 512, height = 512;
-  ntreeTexViewerResolution(target_kind == 2 ? target : nullptr, reference_output, width, height);
+  ntreeTexViewerResolution(target, reference_output, width, height);
   const Scene *scene = CTX_data_scene(C);
   const int cfra = scene != nullptr ? scene->r.cfra : 1;
 
@@ -828,8 +767,7 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
   key = texture_viewer_mix(key, uint64_t(cfra));
   key = texture_viewer_mix(key, uint64_t(width));
   key = texture_viewer_mix(key, uint64_t(height));
-  key = texture_viewer_mix(key, uint64_t(rt.texture_viewer_target_kind));
-  key = texture_viewer_mix(key, uint64_t(rt.texture_viewer_target_id));
+  key = texture_viewer_mix(key, uint64_t(target_id));
   key = texture_viewer_mix(key, uint64_t(tex->flag & TEX_PRV_ALPHA));
 
   if (rt.texture_viewer_has_buffer && rt.texture_viewer_request_key == key &&
@@ -881,16 +819,7 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
     }
   }
 
-  texture_viewer_schedule_job(C,
-                              ima,
-                              tex,
-                              source_uid,
-                              width,
-                              height,
-                              cfra,
-                              rt.texture_viewer_target_kind,
-                              rt.texture_viewer_target_id,
-                              key);
+  texture_viewer_schedule_job(C, ima, tex, source_uid, width, height, cfra, target_id, key);
 }
 
 void ED_space_image_get_size(SpaceImage *sima, int *r_width, int *r_height)

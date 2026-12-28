@@ -456,45 +456,15 @@ static void preview_fill_flat(float *r_rect, const int width, const int height)
   }
 }
 
-static bool preview_node_has_kind(const bNodeTree *ntree,
-                                  const bNode *node,
-                                  const int kind)
+const bNode *tex_preview_resolve_target(const Tex *tex)
 {
-  if (ntree == nullptr || node == nullptr) {
-    return false;
-  }
-  TexOutputContract contract;
-  if (!tex_output_contract_get(ntree, node, contract, nullptr, 0)) {
-    return false;
-  }
-  return contract.kind == kind && contract.node == node;
-}
-
-static const bNode *preview_resolve_target(Tex *tex,
-                                           const bNode *viewer,
-                                           const bNode *output)
-{
-  if (tex->nodetree == nullptr) {
+  if (!tex || !tex->use_nodes || !tex->nodetree) {
     return nullptr;
   }
-  /* The published output contract decides which nodes are outputs at all. */
-  if (preview_node_has_kind(tex->nodetree, viewer, TEX_OUTPUT_KIND_VIEWER)) {
-    return viewer;
-  }
-  if (preview_node_has_kind(tex->nodetree, output, TEX_OUTPUT_KIND_OUTPUT)) {
-    return output;
-  }
-  /* Without an explicit request, follow the active output or Viewer node, matching the
-   * active branch the Image Editor displays. */
+  /* A preview follows the active branch before the published output. */
   const bNode *active = bke::node_get_active(*tex->nodetree);
-  if (preview_node_has_kind(tex->nodetree, active, TEX_OUTPUT_KIND_VIEWER) ||
-      preview_node_has_kind(tex->nodetree, active, TEX_OUTPUT_KIND_OUTPUT) ||
-      preview_node_has_kind(tex->nodetree, active, TEX_OUTPUT_KIND_IMAGE_OUTPUT))
-  {
-    return active;
-  }
-  if (const bNode *resolved = tex_output_resolve_target(tex->nodetree, nullptr)) {
-    return resolved;
+  if (const bNode *target = tex_output_resolve_target(tex->nodetree, active)) {
+    return target;
   }
   return ntreeTexFindViewer(tex->nodetree, nullptr);
 }
@@ -527,15 +497,12 @@ static void preview_prepare_pixels(float *r_rect,
   }
 }
 
-/* The selected Output drives the Image Editor. Viewer and other nodes use the
- * default Output's resolution. Old trees have zero in the unused custom fields. */
 bool ntreeTexPreviewEval(Tex *tex,
                          const int width,
                          const int height,
                          const int cfra,
                          float *r_rect,
-                         const bNode *viewer,
-                         const bNode *output,
+                         const bNode *target,
                          const bool *stop)
 {
   if (tex == nullptr || r_rect == nullptr || width <= 0 || height <= 0) {
@@ -571,7 +538,9 @@ bool ntreeTexPreviewEval(Tex *tex,
     return true;
   }
 
-  const bNode *target = preview_resolve_target(tex, viewer, output);
+  if (!target) {
+    target = tex_preview_resolve_target(tex);
+  }
   if (target == nullptr) {
     preview_fill_flat(r_rect, width, height);
     return true;

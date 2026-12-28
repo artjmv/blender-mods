@@ -469,7 +469,6 @@ static void inline_preview_startjob(void *customdata, wmJobWorkerStatus *worker_
                                          job->cfra,
                                          ibuf->float_data_for_write(),
                                          viewer,
-                                         nullptr,
                                          &worker_status->stop);
     if (!ok) {
       IMB_freeImBuf(ibuf);
@@ -792,10 +791,15 @@ void texture_viewer_previews_draw(const bContext &C,
     bNodeTree *ntree = snode->edittree != nullptr ? snode->edittree :
                                                     (tex != nullptr ? tex->nodetree : nullptr);
     const bNode *viewer = ntree != nullptr ? ntree->node_by_id(node_id) : nullptr;
-    const TexOutputSemantic semantic = (viewer != nullptr) ?
-                                           tex_output_semantic_get(ntree, viewer) :
-                                           TEX_OUTPUT_SEMANTIC_COLOR;
-    transform = tex_viewer_transform_resolve(snode->tex_viewer_display, semantic);
+    Vector<const bNode *> instances;
+    for (const bNodeTreePath &item : snode->treepath) {
+      if (item.prev && item.prev->nodetree->type == NTREE_TEXTURE) {
+        bNodeTree &parent = *item.prev->nodetree;
+        parent.ensure_topology_cache();
+        instances.append(bke::node_find_node_by_name(parent, item.node_name));
+      }
+    }
+    transform = tex_preview_transform(ntree, viewer, snode->tex_viewer_display, instances);
   }
 
   node_draw_texture_viewer_preview(C, preview, rect, transform);

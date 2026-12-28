@@ -1763,7 +1763,7 @@ void node_draw_texture_viewer_preview(const bContext &C,
     return;
   }
   /* The Texture Viewer displays the evaluated value with its own display transform, independent
-   * from the scene color management (see #tex_viewer_transform_resolve). */
+   * from the scene color management (see #tex_preview_transform). */
   ColorManagedViewSettings view_settings;
   ColorManagedDisplaySettings display_settings;
   tex_viewer_color_management_get(

@@ -92,9 +92,6 @@ struct ImageRuntime {
   int texture_viewer_source_uid = 0;
   int texture_viewer_width = 0;
   int texture_viewer_height = 0;
-  /** 0 = none, 1 = classic Output, 2 = Viewer. */
-  int texture_viewer_target_kind = 0;
-  int texture_viewer_target_id = 0;
   int texture_viewer_reference_output_id = 0;
   /** Resolved display transform of the displayed texture value (#TexViewerTransform as int). It is
    * owned by the Texture Viewer update and only read by the draw paths, so the semantic decision

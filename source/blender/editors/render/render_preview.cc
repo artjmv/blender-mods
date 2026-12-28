@@ -691,8 +691,14 @@ static Scene *preview_prepare_scene(
 
 /* new UI convention: draw is in pixel space already. */
 /* uses ButtonType::Roundbox button in block to get the rect */
-static bool ed_preview_draw_rect(
-    Scene *scene, const void *owner, int split, int first, const rcti *rect, rcti *newrect)
+static bool ed_preview_draw_rect(Scene *scene,
+                                 const void *owner,
+                                 int split,
+                                 int first,
+                                 const rcti *rect,
+                                 rcti *newrect,
+                                 Tex *texture = nullptr,
+                                 eTexViewerDisplay display = TEX_VIEWER_DISPLAY_AUTO)
 {
   Render *re;
   RenderView *rv;
@@ -742,8 +748,23 @@ static bool ed_preview_draw_rect(
         float fx = rect->xmin + offx;
         float fy = rect->ymin;
 
-        ED_draw_imbuf(
-            rv->ibuf, fx, fy, false, &scene->view_settings, &scene->display_settings, 1.0f, 1.0f);
+        ColorManagedViewSettings view;
+        ColorManagedDisplaySettings device;
+        const bool node_preview = texture && texture->use_nodes && texture->nodetree;
+        if (node_preview) {
+          const TexViewerTransform transform = tex_preview_transform(
+              texture->nodetree, tex_preview_resolve_target(texture), display);
+          tex_viewer_color_management_get(
+              transform, &scene->view_settings, &scene->display_settings, &view, &device);
+        }
+        ED_draw_imbuf(rv->ibuf,
+                      fx,
+                      fy,
+                      false,
+                      node_preview ? &view : &scene->view_settings,
+                      node_preview ? &device : &scene->display_settings,
+                      1.0f,
+                      1.0f);
 
         ok = true;
       }
@@ -783,7 +804,16 @@ void ED_preview_draw(
       ok &= ed_preview_draw_rect(scene, owner, 1, 0, rect, &newrect);
     }
     else {
-      ok = ed_preview_draw_rect(scene, owner, 0, 0, rect, &newrect);
+      Tex *texture = GS(id->name) == ID_TE ? reinterpret_cast<Tex *>(id) : nullptr;
+      const SpaceNode *snode = CTX_wm_space_node(C);
+      ok = ed_preview_draw_rect(scene,
+                                owner,
+                                0,
+                                0,
+                                rect,
+                                &newrect,
+                                texture,
+                                snode ? snode->tex_viewer_display : TEX_VIEWER_DISPLAY_AUTO);
     }
 
     if (ok) {
