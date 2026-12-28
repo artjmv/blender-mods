@@ -54,9 +54,10 @@ static void *group_initexec(bNodeExecContext *context, bNode *node, bNodeInstanc
 
 static void group_freeexec(void *nodedata)
 {
-  bNodeTreeExec *gexec = static_cast<bNodeTreeExec *>(nodedata);
-
-  ntreeTexEndExecTree_internal(gexec);
+  /* A group without a node tree has no execution data to free. */
+  if (nodedata != nullptr) {
+    ntreeTexEndExecTree_internal(static_cast<bNodeTreeExec *>(nodedata));
+  }
 }
 
 /* Copy inputs to the internal stack.
