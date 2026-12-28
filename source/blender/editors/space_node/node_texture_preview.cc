@@ -37,6 +37,7 @@
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
+#include "BKE_node_tree_update.hh"
 #include "BKE_scene.hh"
 
 #include "IMB_colormanagement.hh"
@@ -64,19 +65,21 @@ TextureViewerPreviews::~TextureViewerPreviews()
 
 static Tex *texture_from_space_node(const SpaceNode &snode, bNodeTree *ntree)
 {
-  if (snode.id != nullptr && GS(snode.id->name) == ID_TE) {
-    Tex *tex = id_cast<Tex *>(snode.id);
-    if (ntree == nullptr || tex->nodetree == ntree) {
-      return tex;
-    }
+  /* The texture can be entered from a shader editor, whose ID remains the material. */
+  const bNodeTreePath *root = snode.treepath.last();
+  if (!root || root->nodetree != ntree) {
+    return nullptr;
   }
-  if (snode.selected_texture != nullptr) {
-    Tex *tex = snode.selected_texture;
-    if (ntree == nullptr || tex->nodetree == ntree) {
-      return tex;
-    }
+  while (root->prev && root->prev->nodetree->type == NTREE_TEXTURE) {
+    root = root->prev;
   }
-  return nullptr;
+  Tex *tex = snode.id && GS(snode.id->name) == ID_TE ? id_cast<Tex *>(snode.id) :
+                                                      snode.selected_texture;
+  if (root->prev) {
+    const bNode *node = bke::node_find_node_by_name(*root->prev->nodetree, root->node_name);
+    tex = node && node->id && GS(node->id->name) == ID_TE ? id_cast<Tex *>(node->id) : nullptr;
+  }
+  return tex && tex->nodetree == root->nodetree ? tex : nullptr;
 }
 
 static TextureViewerPreviews &previews_ensure(const SpaceNode &snode)
@@ -282,6 +285,12 @@ void texture_viewer_preview_request(const bContext &C,
   uint64_t key = 0;
   key = preview_mix(key, uint64_t(int(tex->id.session_uid)));
   key = preview_mix(key, ntreeTexBranchState(&ntree, node.identifier, true));
+  if (tex->nodetree != &ntree) {
+    /* Inside a group the branch state of the group tree alone does not see the values wired
+     * into the group node instance in the parent tree, so include the root tree state. */
+    key = preview_mix(key, snode.treepath.last()->parent_key.value);
+    key = preview_mix(key, ntreeTexTreeState(tex->nodetree));
+  }
   key = preview_mix(key, uint64_t(ntree.id.session_uid));
   key = preview_mix(key, uint64_t(node.identifier));
   key = preview_mix(key, uint64_t(cfra));
@@ -332,6 +341,9 @@ void texture_viewer_preview_request(const bContext &C,
 
 struct InlinePreviewRequest {
   int node_id = 0;
+  /* Node to evaluate in the snapshot copy. Differs from `node_id` when the viewer lives inside
+   * a group: the snapshot then carries a temporary root Viewer routed out of the group. */
+  int eval_node_id = 0;
   int width = 0;
   int height = 0;
   uint64_t key = 0;
@@ -351,6 +363,7 @@ struct InlinePreviewJob {
   int tree_uid = 0;
   Tex *tex_copy = nullptr;
   Vector<Tex *> snapshot_copies;
+  /* Localized copies of group trees created for routing nested viewers; owned by the job. */
   int cfra = 1;
   Vector<InlinePreviewRequest> requests;
   Vector<InlinePreviewResult> results;
@@ -430,7 +443,8 @@ static void inline_preview_startjob(void *customdata, wmJobWorkerStatus *worker_
       prof_job.ok = false;
       break;
     }
-    bNode *viewer = find_viewer_node(job->tex_copy->nodetree, request.node_id);
+    bNode *viewer = find_viewer_node(
+        job->tex_copy->nodetree, request.eval_node_id != 0 ? request.eval_node_id : request.node_id);
     if (viewer == nullptr) {
       continue;
     }
@@ -546,6 +560,89 @@ static void inline_preview_canceled(void *customdata)
   }
 }
 
+/* node_tree_localize already owns a private copy of every group instance. Only route
+ * through the texture part of the editor path, never through its shader ancestors. */
+static bool route_group_viewer_to_root(Main &bmain,
+                                       bNodeTree &root,
+                                       const SpaceNode &snode,
+                                       const int viewer_id,
+                                       int &r_eval_id)
+{
+  struct Level {
+    bNodeTree *tree;
+    bNodeTree *parent;
+    bNode *group_node;
+  };
+  Vector<Level> levels;
+  bNodeTree *current = &root;
+  for (const bNodeTreePath &item : snode.treepath) {
+    if (!item.prev || item.prev->nodetree->type != NTREE_TEXTURE) {
+      continue;
+    }
+    bNode *group = bke::node_find_node_by_name(*current, item.node_name);
+    if (!group || !group->is_group() || !group->id || group->id == &item.nodetree->id) {
+      return false;
+    }
+    bNodeTree *child = id_cast<bNodeTree *>(group->id);
+    levels.append({child, current, group});
+    current = child;
+  }
+  bNode *viewer = find_viewer_node(current, viewer_id);
+  if (!viewer || levels.is_empty()) {
+    return false;
+  }
+  bNode *temp_viewer = bke::node_add_static_node(nullptr, root, TEX_NODE_VIEWER);
+  bNodeSocket *temp_input = temp_viewer->inputs.first();
+  bNodeSocket *viewer_input = viewer->inputs.first();
+  r_eval_id = temp_viewer->identifier;
+  if (!viewer_input->link) {
+    *temp_input->default_value_typed<bNodeSocketValueRGBA>() =
+        *viewer_input->default_value_typed<bNodeSocketValueRGBA>();
+    return true;
+  }
+
+  const std::string route_name = "__tex_preview_" + std::to_string(viewer_id);
+  bNode *source_node = viewer_input->link->fromnode;
+  bNodeSocket *source_socket = viewer_input->link->fromsock;
+  for (int i = levels.size() - 1; i >= 0; --i) {
+    const Level &level = levels[i];
+    bNodeTree &tree = *level.tree;
+    bNode *output_node = nullptr;
+    for (bNode &node : tree.nodes) {
+      if (node.is_group_output() && (node.flag & NODE_DO_OUTPUT)) {
+        output_node = &node;
+        break;
+      }
+    }
+    if (output_node == nullptr) {
+      output_node = bke::node_add_static_node(nullptr, tree, NODE_GROUP_OUTPUT);
+      output_node->flag |= NODE_DO_OUTPUT;
+    }
+    tree.tree_interface.add_socket(
+        route_name.c_str(), "", source_socket->idname, NODE_INTERFACE_SOCKET_OUTPUT, nullptr);
+    BKE_ntree_update_after_single_tree_change(bmain, tree);
+    bNodeSocket *out_socket = bke::node_find_enabled_input_socket(*output_node, route_name);
+    if (out_socket == nullptr) {
+      return false;
+    }
+    bke::node_add_link(tree, *source_node, *source_socket, *output_node, *out_socket);
+    BKE_ntree_update_after_single_tree_change(bmain, tree);
+
+    /* Refresh the instance declaration before looking up its new output, including
+     * the outermost instance in the texture root. */
+    source_node = level.group_node;
+    BKE_ntree_update_tag_node_property(level.parent, source_node);
+    BKE_ntree_update_after_single_tree_change(bmain, *level.parent);
+    source_socket = bke::node_find_enabled_output_socket(*source_node, route_name);
+    if (!source_socket) {
+      return false;
+    }
+  }
+  bke::node_add_link(root, *source_node, *source_socket, *temp_viewer, *temp_input);
+  BKE_ntree_update_after_single_tree_change(bmain, root);
+  return true;
+}
+
 void texture_viewer_previews_end_draw(const bContext &C,
                                       SpaceNode &snode,
                                       bNodeTree &ntree)
@@ -628,6 +725,26 @@ void texture_viewer_previews_end_draw(const bContext &C,
   job->snapshot_copies = std::move(snapshot_copies);
   job->cfra = scene != nullptr ? scene->r.cfra : 1;
   job->requests = std::move(requests);
+  if (tex->nodetree != &ntree) {
+    int eval_id = 0;
+    if (!route_group_viewer_to_root(
+            *CTX_data_main(&C), *tex_copy->nodetree, snode, job->requests.first().node_id, eval_id))
+    {
+      for (const InlinePreviewRequest &request : job->requests) {
+        if (TextureViewerPreviewEntry *entry = previews->entries.lookup_ptr(request.node_id)) {
+          if (entry->pending_key == request.key && entry->pending_token == request.token) {
+            entry->pending_key = 0;
+            entry->pending_token = 0;
+          }
+        }
+      }
+      inline_preview_job_free(job);
+      return;
+    }
+    for (InlinePreviewRequest &request : job->requests) {
+      request.eval_node_id = eval_id;
+    }
+  }
 
   wmJob *wm_job = WM_jobs_get(wm,
                               CTX_wm_window(&C),
@@ -667,8 +784,10 @@ void texture_viewer_previews_draw(const bContext &C,
    * Viewer of the Image Editor. */
   TexViewerTransform transform = TEX_VIEWER_TRANSFORM_SRGB;
   if (snode != nullptr) {
+    /* The viewer may live in a group tree; look it up in the displayed tree, not the root. */
     Tex *tex = texture_from_space_node(*snode, nullptr);
-    bNodeTree *ntree = tex != nullptr ? tex->nodetree : nullptr;
+    bNodeTree *ntree = snode->edittree != nullptr ? snode->edittree :
+                                                    (tex != nullptr ? tex->nodetree : nullptr);
     const bNode *viewer = ntree != nullptr ? ntree->node_by_id(node_id) : nullptr;
     const TexOutputSemantic semantic = (viewer != nullptr) ?
                                            tex_output_semantic_get(ntree, viewer) :

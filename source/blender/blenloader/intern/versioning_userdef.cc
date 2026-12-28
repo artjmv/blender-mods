@@ -271,6 +271,16 @@ static void do_versions_theme(const UserDef *userdef, bTheme *btheme)
     FROM_DEFAULT_V4_UCHAR(tui.panel_text);
   }
 
+  if (!USER_VERSION_ATLEAST(504, 25)) {
+    /* Texture nodes: orange (#79461D) -> complementary blue (#1D4679). */
+    FROM_DEFAULT_V4_UCHAR(space_node.nodeclass_texture);
+  }
+
+  if (!USER_VERSION_ATLEAST(504, 26)) {
+    /* Built-in texture node groups: green (#374725) -> complementary purple (#352547). */
+    FROM_DEFAULT_V4_UCHAR(space_node.nodeclass_texture_group);
+  }
+
   if (!USER_VERSION_ATLEAST(500, 29)) {
     FROM_DEFAULT_V4_UCHAR(space_node.console_output);
   }

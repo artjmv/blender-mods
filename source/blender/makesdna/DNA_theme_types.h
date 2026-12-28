@@ -377,6 +377,8 @@ typedef struct ThemeSpace {
   unsigned char nodeclass_vector[4], nodeclass_texture[4];
   unsigned char nodeclass_shader[4], nodeclass_script[4];
   unsigned char nodeclass_geometry[4], nodeclass_attribute[4];
+  unsigned char nodeclass_texture_group[4];
+  unsigned char _pad_nodeclass_texture_group[4];
 
   unsigned char node_zone_simulation[4];
   unsigned char node_zone_repeat[4];

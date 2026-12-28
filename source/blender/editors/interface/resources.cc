@@ -652,6 +652,9 @@ const uchar *get_color_ptr(const bTheme *btheme, int spacetype, int colorid)
         case TH_NODE_GROUP:
           cp = ts->syntaxc;
           break;
+        case TH_NODE_TEXTURE_GROUP:
+          cp = ts->nodeclass_texture_group;
+          break;
         case TH_NODE_INTERFACE:
           cp = ts->console_output;
           break;

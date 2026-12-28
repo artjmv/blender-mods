@@ -59,9 +59,21 @@ class NODE_OT_connect_to_output(Operator, NodeEditorBase):
 
     def ensure_viewer_socket(self, node_tree, socket_type, connect_socket=None):
         """Check if a viewer output already exists in a node group, otherwise create it"""
+        if node_tree.type == 'TEXTURE':
+            for socket in self.get_output_sockets(node_tree):
+                if not socket.is_inspect_output or socket.socket_type != socket_type:
+                    continue
+                if not self.has_socket_other_users(socket):
+                    return socket
+                # A shared output can be reused, but never redirect another instance's branch.
+                output = get_group_output_node(node_tree)
+                if output and connect_socket and any(
+                        link.from_socket == connect_socket for link in output.inputs[socket.identifier].links):
+                    return socket
+
         viewer_socket = None
         output_sockets = self.get_output_sockets(node_tree)
-        if len(output_sockets):
+        if node_tree.type != 'TEXTURE' and output_sockets:
             for i, socket in enumerate(output_sockets):
                 if socket.is_inspect_output:
                     # If viewer output is already used but leads to the same socket we can still use it.
@@ -123,13 +135,16 @@ class NODE_OT_connect_to_output(Operator, NodeEditorBase):
     def search_viewer_sockets_in_tree(cls, tree, r_sockets):
         """Recursively get all viewer sockets in a node tree"""
         for node in tree.nodes:
-            if hasattr(node, "node_tree"):
-                if node.node_tree is None:
-                    continue
-                for socket in cls.get_output_sockets(node.node_tree):
-                    if socket.is_inspect_output and (socket not in r_sockets):
-                        r_sockets.append(socket)
-                cls.search_viewer_sockets_in_tree(node.node_tree, r_sockets)
+            if node.bl_idname == 'ShaderNodeTexProcedural':
+                child = node.texture.node_tree if node.texture else None
+            else:
+                child = getattr(node, "node_tree", None)
+            if child is None or not child.is_editable:
+                continue
+            for socket in cls.get_output_sockets(child):
+                if socket.is_inspect_output and socket not in r_sockets:
+                    r_sockets.append(socket)
+            cls.search_viewer_sockets_in_tree(child, r_sockets)
 
     @staticmethod
     def remove_socket(tree, socket):
@@ -160,6 +175,17 @@ class NODE_OT_connect_to_output(Operator, NodeEditorBase):
 
     def has_socket_other_users(self, socket):
         """List the other users for this socket"""
+        if socket.id_data.type == 'TEXTURE':
+            # Texture groups may also be used by other independent textures. Check actual
+            # instance links, not the internal link feeding the Group Output socket.
+            from itertools import chain
+            roots = (tex.node_tree for tex in bpy.data.textures if tex.node_tree)
+            return any(
+                link.from_node.type == 'GROUP' and link.from_node.node_tree == socket.id_data and
+                link.from_socket.identifier == socket.identifier
+                for tree in chain(roots, bpy.data.node_groups) if tree.type == 'TEXTURE'
+                for link in tree.links
+            )
         if not hasattr(self, "other_viewer_sockets_users"):
             self.other_viewer_sockets_users = []
             if socket.id_data.type == 'COMPOSITE':
@@ -223,29 +249,75 @@ class NODE_OT_connect_to_output(Operator, NodeEditorBase):
         path = list(reversed(path))
         # Starting from the level of the active node.
         for path_index, path_element in enumerate(path[:-1]):
-            # Ensure there is a viewer node and it has an input.
             tree = path_element.node_tree
+            next_tree = path[path_index + 1].node_tree
+            link_start = node.outputs[active_node_socket_id]
+
+            # A texture tree pushed from the Shader editor has no GROUP node in the
+            # parent tree: the parent is the ShaderNodeTexProcedural referencing the
+            # texture. Route through the texture's classic Output node instead, which
+            # publishes a `tex_output_<id>` socket on that node.
+            if tree.type == 'TEXTURE':
+                texture_node = next(
+                    (n for n in next_tree.nodes
+                     if n.bl_idname == 'ShaderNodeTexProcedural'
+                     and n.texture is not None
+                     and n.texture.node_tree == tree),
+                    None,
+                )
+                if texture_node is not None:
+                    # Use a dedicated classic Output node for the viewer routing so the
+                    # texture's functional outputs are never rewired. Its published
+                    # socket on the Shader node carries the node's (unique) name.
+                    tex_output = next(
+                        (n for n in tree.nodes
+                         if n.bl_idname == 'TextureNodeOutput' and n.name == '(Viewer)'),
+                        None,
+                    )
+                    if tex_output is None:
+                        tex_output = tree.nodes.new('TextureNodeOutput')
+                        tex_output.name = '(Viewer)'
+                        loc_x, loc_y = get_output_location(tree)
+                        tex_output.location = (loc_x, loc_y)
+                    known_sockets = {o.identifier for o in texture_node.outputs}
+                    connect_sockets(link_start, tex_output.inputs['Color'])
+                    published = next(
+                        (o for o in texture_node.outputs if o.name == tex_output.name),
+                        None,
+                    )
+                    if published is None:
+                        published = next(
+                            (o for o in texture_node.outputs
+                             if o.identifier not in known_sockets),
+                            None,
+                        )
+                    if published is None:
+                        return None
+                    node = texture_node
+                    active_node_socket_id = published.identifier
+                    continue
+
+            # Ensure there is a viewer node and it has an input.
             viewer_socket = self.ensure_viewer_socket(
                 tree, socket_type,
-                connect_socket=node.outputs[active_node_socket_id]
-                if path_index == 0 else None,
+                connect_socket=link_start if path_index == 0 or tree.type == 'TEXTURE' else None,
             )
             if viewer_socket in self.delete_sockets:
                 self.delete_sockets.remove(viewer_socket)
 
             # Connect the current to its viewer.
-            link_start = node.outputs[active_node_socket_id]
             link_end = self.ensure_group_output(tree).inputs[viewer_socket.identifier]
             connect_sockets(link_start, link_end)
 
             # Go up in the node group hierarchy.
-            next_tree = path[path_index + 1].node_tree
             node = next(
-                n for n in next_tree.nodes
-                if n.type == 'GROUP' and
-                n.node_tree == tree
+                (n for n in next_tree.nodes
+                 if n.type == 'GROUP' and
+                 n.node_tree == tree),
+                None,
             )
-            tree = next_tree
+            if node is None:
+                return None
             active_node_socket_id = viewer_socket.identifier
         return node.outputs[active_node_socket_id]
 
@@ -379,6 +451,9 @@ class NODE_OT_connect_to_output(Operator, NodeEditorBase):
         if len(path) > 1:
             # Recursively connect inside nested node groups and get the one from base level.
             node_output = self.create_links(path, active, active_node_socket_index, socket_type)
+            if node_output is None:
+                self.cleanup()
+                return {'CANCELLED'}
         output_node_input = output_node.inputs[output_node_socket_index]
 
         # Connect at base level.

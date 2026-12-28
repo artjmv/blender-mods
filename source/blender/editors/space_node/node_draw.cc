@@ -1426,8 +1426,16 @@ static int node_get_colorid(TreeDrawContext &tree_draw_ctx, const bNode &node)
       return TH_NODE_VECTOR;
     case NODE_CLASS_OP_FILTER:
       return TH_NODE_FILTER;
-    case NODE_CLASS_GROUP:
+    case NODE_CLASS_GROUP: {
+      /* Texture node groups (including the built-in essentials, which are
+       * typically appended as local copies) use their complementary color,
+       * instead of the generic group color used by other editors. */
+      const bNodeTree *group_tree = reinterpret_cast<const bNodeTree *>(node.id);
+      if (group_tree && group_tree->type == NTREE_TEXTURE) {
+        return TH_NODE_TEXTURE_GROUP;
+      }
       return TH_NODE_GROUP;
+    }
     case NODE_CLASS_INTERFACE:
       return TH_NODE_INTERFACE;
     case NODE_CLASS_MATTE:

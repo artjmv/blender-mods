@@ -28,6 +28,7 @@
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
+#include "DNA_texture_types.h"
 #include "DNA_windowmanager_types.h"
 
 #include "BKE_context.hh"
@@ -654,6 +655,14 @@ void uiTemplateTextureShow(ui::Layout *layout,
   /* Only show the button if there is actually a texture assigned. */
   Tex *texture = static_cast<Tex *>(RNA_property_pointer_get(ptr, prop).data);
   if (texture == nullptr) {
+    return;
+  }
+
+  if (CTX_wm_space_node(C) && RNA_struct_is_a(ptr->type, RNA_ShaderNodeTexProcedural) &&
+      texture->nodetree)
+  {
+    layout->context_ptr_set("texture_edit_node", ptr);
+    layout->op("NODE_OT_group_edit", "", ICON_NODETREE);
     return;
   }
 

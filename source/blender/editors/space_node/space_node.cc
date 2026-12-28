@@ -1698,12 +1698,30 @@ static void node_foreach_id(SpaceLink *space_link, LibraryForeachIDData *data)
   if (path != nullptr) {
     for (path = path->next; path != nullptr; path = path->next) {
       BLI_assert(path->nodetree != nullptr);
-      if (allow_pointer_access) {
-        BLI_assert((path->nodetree->id.flag & ID_FLAG_EMBEDDED_DATA) == 0);
+      /* A procedural texture is entered like a group, but its tree is embedded in the
+       * texture ID. Resolve it from the remapped parent instead of looking it up as a
+       * standalone node group during undo. */
+      bNodeTree *parent = path->prev->nodetree;
+      const bNode *texture_node = nullptr;
+      if (!is_readonly && allow_pointer_access && parent && parent->type == NTREE_SHADER) {
+        const bNode *node = bke::node_find_node_by_name(*parent, path->node_name);
+        if (node && STREQ(node->idname, "ShaderNodeTexProcedural")) {
+          texture_node = node;
+        }
       }
-
-      BKE_LIB_FOREACHID_PROCESS_IDSUPER(
-          data, path->nodetree, IDWALK_CB_USER_ONE | IDWALK_CB_DIRECT_WEAK_LINK);
+      if (texture_node ||
+          (allow_pointer_access && (path->nodetree->id.flag & ID_FLAG_EMBEDDED_DATA)))
+      {
+        BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, path->nodetree, IDWALK_CB_EMBEDDED_NOT_OWNING);
+        if (!is_readonly) {
+          const Tex *texture = texture_node ? id_cast<Tex *>(texture_node->id) : nullptr;
+          path->nodetree = texture ? texture->nodetree : nullptr;
+        }
+      }
+      else {
+        BKE_LIB_FOREACHID_PROCESS_IDSUPER(
+            data, path->nodetree, IDWALK_CB_USER_ONE | IDWALK_CB_DIRECT_WEAK_LINK);
+      }
 
       if (path->nodetree == nullptr) {
         BLI_assert(!is_readonly);
@@ -1733,7 +1751,9 @@ static void node_foreach_id(SpaceLink *space_link, LibraryForeachIDData *data)
   else {
     /* Only process this pointer in readonly case, otherwise could lead to a bad
      * double-remapping e.g. */
-    if (is_embedded_nodetree && snode->edittree == snode->nodetree) {
+    if ((is_embedded_nodetree && snode->edittree == snode->nodetree) ||
+        (allow_pointer_access && snode->edittree &&
+         (snode->edittree->id.flag & ID_FLAG_EMBEDDED_DATA))) {
       BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, snode->edittree, IDWALK_CB_EMBEDDED_NOT_OWNING);
     }
     else {

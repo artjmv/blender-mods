@@ -3600,6 +3600,11 @@ static void rna_def_userdef_theme_space_node(BlenderRNA *brna)
       .label("Texture Node")
       .update("rna_userdef_theme_update");
 
+  srna.add_float_array("texture_group_node", 3, PROP_COLOR_GAMMA)
+      .sdna("nodeclass_texture_group")
+      .label("Texture Group Node")
+      .update("rna_userdef_theme_update");
+
   srna.add_float_array("shader_node", 3, PROP_COLOR_GAMMA)
       .sdna("nodeclass_shader")
       .label("Shader Node")

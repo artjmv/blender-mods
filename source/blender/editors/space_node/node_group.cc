@@ -11,6 +11,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "DNA_node_types.h"
+#include "DNA_texture_types.h"
 
 #include "BLI_math_vector_c.hh"
 #include "BLI_math_vector_types.hh"
@@ -66,6 +67,16 @@ namespace blender::ed::space_node {
 /** \name Local Utilities
  * \{ */
 
+static bNode *texture_edit_button_node(const bContext *C)
+{
+  const PointerRNA ptr = CTX_data_pointer_get_type(C, "texture_edit_node", RNA_ShaderNodeTexProcedural);
+  const SpaceNode *snode = CTX_wm_space_node(C);
+  if (!ptr.data || !snode || !snode->edittree || ptr.owner_id != &snode->edittree->id) {
+    return nullptr;
+  }
+  return static_cast<bNode *>(ptr.data);
+}
+
 static bool node_group_operator_active_poll(bContext *C)
 {
   if (ED_operator_node_active(C)) {
@@ -112,6 +123,25 @@ static StringRef group_ntree_idname(bContext *C)
 UString node_group_idname(const bContext *C)
 {
   SpaceNode *snode = CTX_wm_space_node(C);
+
+  /* When a tree was pushed (e.g. a texture tree pushed from the Shader
+   * editor, where the space stays a Shader space), base the group node
+   * idname on the tree actually being edited instead of the space type. */
+  if (snode->edittree && snode->treepath.last() != snode->treepath.first_) {
+    if (STREQ(snode->edittree->idname, ntreeType_Shader->idname.c_str())) {
+      return ntreeType_Shader->group_idname;
+    }
+    if (STREQ(snode->edittree->idname, ntreeType_Texture->idname.c_str())) {
+      return ntreeType_Texture->group_idname;
+    }
+    if (STREQ(snode->edittree->idname, ntreeType_Composite->idname.c_str())) {
+      return ntreeType_Composite->group_idname;
+    }
+    if (STREQ(snode->edittree->idname, ntreeType_Geometry->idname.c_str())) {
+      return ntreeType_Geometry->group_idname;
+    }
+    return ""_ustr;
+  }
 
   if (ED_node_is_shader(snode)) {
     return ntreeType_Shader->group_idname;
@@ -181,6 +211,23 @@ static wmOperatorStatus node_group_edit_exec(bContext *C, wmOperator *op)
 
   bNode *gnode = node_group_get_active(C, node_idname);
 
+  /* The inline button targets its own node, which need not be the active one. */
+  if (!exit && ED_node_is_shader(snode)) {
+    bNode *active = texture_edit_button_node(C);
+    if (!active) {
+      active = node_group_get_active(C, "ShaderNodeTexProcedural"_ustr);
+    }
+    if (active) {
+      Tex *texture = id_cast<Tex *>(active->id);
+      if (texture && texture->nodetree) {
+        ED_node_tree_push(region, snode, texture->nodetree, active);
+        WM_event_add_notifier(C, NC_SCENE | ND_NODES, nullptr);
+        WM_event_add_notifier(C, NC_NODE | ND_NODE_GIZMO, nullptr);
+        return OPERATOR_FINISHED;
+      }
+    }
+  }
+
   if (gnode && !exit) {
     bNodeTree *ngroup = id_cast<bNodeTree *>(gnode->id);
 
@@ -207,10 +254,15 @@ void NODE_OT_group_edit(wmOperatorType *ot)
 
   /* API callbacks. */
   ot->exec = node_group_edit_exec;
-  ot->poll = node_group_operator_active_poll;
+  ot->poll = [](bContext *C) {
+    return node_group_operator_active_poll(C) ||
+           (ED_operator_node_editable(C) && texture_edit_button_node(C));
+  };
 
-  /* flags */
-  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+  /* flags: entering/leaving groups only changes which tree the space edits,
+   * it does not modify any data-block, so navigation must not create undo
+   * steps (Ctrl+Z must never move up/down the tree path). */
+  ot->flag = OPTYPE_REGISTER;
 
   rna::StructBuilder srna = ot->srna;
   srna.add_bool("exit").label("Exit").skip_save();
@@ -241,6 +293,16 @@ static wmOperatorStatus node_group_enter_exit_invoke(bContext *C,
   if (!node || node->is_frame()) {
     node_tree_pop_or_return_to_shader(C, &region, &snode);
     return OPERATOR_FINISHED;
+  }
+  /* Double-click on a Texture node in the Shader editor enters its texture,
+   * like double-clicking a group node enters the group. */
+  if (STREQ(node->idname, "ShaderNodeTexProcedural")) {
+    Tex *texture = id_cast<Tex *>(node->id);
+    if (texture && texture->nodetree) {
+      ED_node_tree_push(&region, &snode, texture->nodetree, node);
+      return OPERATOR_FINISHED;
+    }
+    return OPERATOR_PASS_THROUGH;
   }
   if (!node->is_group()) {
     return OPERATOR_PASS_THROUGH;

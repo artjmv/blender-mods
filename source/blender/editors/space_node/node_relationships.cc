@@ -20,6 +20,8 @@
 #include "BLI_vector.hh"
 
 #include "BKE_context.hh"
+#include "BKE_lib_id.hh"
+#include "BKE_main.hh"
 #include "BKE_main_invariants.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
@@ -1317,6 +1319,53 @@ static void node_remove_existing_links_if_needed(bNodeLinkDrag &nldrag, bNodeTre
   }
 }
 
+/* Removing an inspection link can orphan the next level of a nested texture route.
+ * Only inspect groups in the edited tree, but count consumers in every texture. */
+static void prune_texture_inspect_outputs(Main &bmain, bNodeTree &tree)
+{
+  if (tree.type != NTREE_TEXTURE) {
+    return;
+  }
+  Set<bNodeTree *> groups;
+  for (bNode &node : tree.nodes) {
+    if (node.is_group() && node.id && BKE_id_is_editable(&bmain, node.id)) {
+      groups.add(id_cast<bNodeTree *>(node.id));
+    }
+  }
+  for (bNodeTree *group : groups) {
+    group->ensure_interface_cache();
+    Vector<bNodeTreeInterfaceSocket *> unused;
+    for (bNodeTreeInterfaceSocket *socket : group->interface_outputs()) {
+      if (socket->flag & NODE_INTERFACE_SOCKET_INSPECT) {
+        unused.append(socket);
+      }
+    }
+    if (unused.is_empty()) {
+      continue;
+    }
+    FOREACH_NODETREE_BEGIN (&bmain, parent, owner) {
+      if (parent->type != NTREE_TEXTURE) {
+        continue;
+      }
+      for (const bNodeLink &link : parent->links) {
+        if (link.fromnode->id == &group->id) {
+          unused.remove_if([&](const bNodeTreeInterfaceSocket *socket) {
+            return STREQ(socket->identifier, link.fromsock->identifier);
+          });
+        }
+      }
+    }
+    FOREACH_NODETREE_END;
+    if (!unused.is_empty()) {
+      for (bNodeTreeInterfaceSocket *socket : unused) {
+        group->tree_interface.remove_item(socket->item);
+      }
+      BKE_main_ensure_invariants(bmain, group->id);
+      prune_texture_inspect_outputs(bmain, *group);
+    }
+  }
+}
+
 static void add_dragged_links_to_tree(bContext &C, bNodeLinkDrag &nldrag)
 {
   Main *bmain = CTX_data_main(&C);
@@ -1380,6 +1429,7 @@ static void add_dragged_links_to_tree(bContext &C, bNodeLinkDrag &nldrag)
   clear_picking_highlight(&snode.edittree->links);
 
   snode.runtime->linkdrag.reset();
+  prune_texture_inspect_outputs(*bmain, ntree);
 }
 
 static void node_link_cancel(bContext *C, wmOperator *op)
@@ -1913,6 +1963,7 @@ static wmOperatorStatus cut_links_exec(bContext *C, wmOperator *op)
 
   BKE_main_ensure_invariants(*CTX_data_main(C), snode.edittree->id);
   if (found) {
+    prune_texture_inspect_outputs(*CTX_data_main(C), node_tree);
     return OPERATOR_FINISHED;
   }
 
@@ -2096,6 +2147,7 @@ static wmOperatorStatus detach_links_exec(bContext *C, wmOperator * /*op*/)
   }
 
   BKE_main_ensure_invariants(*CTX_data_main(C), ntree.id);
+  prune_texture_inspect_outputs(*CTX_data_main(C), ntree);
   return OPERATOR_FINISHED;
 }
 

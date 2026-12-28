@@ -32,8 +32,11 @@ class NODE_OT_nw_texture_preview(Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(texture_editor(context) and context.space_data.edit_tree == context.space_data.node_tree
-                    and context.region.type == 'WINDOW')
+        # Entering a texture from a shader keeps the space's root tree type.
+        space = context.space_data
+        tree = space.edit_tree if space and space.type == 'NODE_EDITOR' else None
+        return bool(tree and tree.bl_idname == 'TextureNodeTree' and tree.is_editable
+                    and context.region and context.region.type == 'WINDOW')
 
     def invoke(self, context, event):
         space = context.space_data
