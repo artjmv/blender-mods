@@ -92,7 +92,6 @@ bool node_is_color_source(const bNode &node)
   switch (node.type_legacy) {
     case TEX_NODE_CHECKER:
     case TEX_NODE_BRICKS:
-    case TEX_NODE_MIX_RGB:
     case TEX_NODE_VALTORGB:
     case TEX_NODE_CURVE_RGB:
     case TEX_NODE_INVERT:

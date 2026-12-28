@@ -64,7 +64,6 @@ void register_node_type_tex_modern_wave();
 void register_node_type_tex_modern_white_noise();
 void register_node_type_tex_switch();
 void register_node_type_tex_mix();
-void register_node_type_tex_mix_rgb();
 void register_node_type_tex_const_boolean();
 void register_node_type_tex_const_color();
 void register_node_type_tex_const_int();

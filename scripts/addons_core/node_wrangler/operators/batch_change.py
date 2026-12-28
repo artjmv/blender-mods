@@ -49,7 +49,7 @@ class NODE_OT_batch_change(Operator, NWBase):
         blend_type = self.blend_type
         operation = self.operation
         for node in context.selected_nodes:
-            if node.type == 'MIX_RGB' or (node.bl_idname == 'ShaderNodeMix' and node.data_type == 'RGBA'):
+            if node.type == 'MIX_RGB' or (node.bl_idname in {'ShaderNodeMix', 'TextureNodeMix'} and node.data_type == 'RGBA'):
                 if blend_type not in [nav[0] for nav in navs]:
                     node.blend_type = blend_type
                 else:

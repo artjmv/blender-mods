@@ -53,10 +53,9 @@ class NODE_OT_nw_texture_preview(Operator):
         sockets = visible_outputs(source)
         if not sockets:
             return {'PASS_THROUGH'}
-        viewers = [n for n in tree.nodes if n.type == 'VIEWER']
-        viewer = next((n for n in viewers if n.select), None)
+        viewer = next((n for n in tree.nodes if n.bl_idname == 'TextureNodeViewer'), None)
         if not viewer:
-            viewer = viewers[0] if viewers else add_after(tree, source, 'TextureNodeViewer', 260)
+            viewer = add_after(tree, source, 'TextureNodeViewer', 260)
         links = viewer.inputs[0].links
         index = 0
         if links and links[0].from_socket in sockets:

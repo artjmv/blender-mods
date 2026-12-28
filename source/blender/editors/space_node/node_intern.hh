@@ -310,6 +310,7 @@ struct SpaceNode_Runtime {
       tree_previews_per_context;
 
   /** Inline Texture Viewer previews for the displayed texture tree. */
+  uint32_t viewer_texture_uid = 0;
   std::unique_ptr<space_node::TextureViewerPreviews> texture_viewer_previews;
 
   /**

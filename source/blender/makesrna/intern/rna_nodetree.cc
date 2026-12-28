@@ -1029,6 +1029,11 @@ static bNode *rna_NodeTree_node_new(bNodeTree *ntree,
     }
   }
 
+  if (ntype->type_legacy == TEX_NODE_VIEWER) {
+    if (const bNode *viewer = ntreeTexFindViewer(ntree)) {
+      return const_cast<bNode *>(viewer);
+    }
+  }
   node = bke::node_add_node(C, *ntree, UString(type));
   BLI_assert(node && node->typeinfo);
 

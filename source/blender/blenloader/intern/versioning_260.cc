@@ -938,8 +938,6 @@ static const char *node_get_static_idname(int type, int treetype)
         return "TextureNodeBricks";
       case TEX_NODE_MATH:
         return "TextureNodeMath";
-      case TEX_NODE_MIX_RGB:
-        return "TextureNodeMixRGB";
       case TEX_NODE_RGBTOBW:
         return "TextureNodeRGBToBW";
       case TEX_NODE_VALTORGB:

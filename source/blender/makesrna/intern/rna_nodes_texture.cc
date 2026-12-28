@@ -1864,7 +1864,7 @@ static void def_tex_mix(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 
   srna.add_enum("data_type")
       .sdna("data_type")
-      .funcs(nullptr, nullptr, "rna_TextureNodeMix_data_type_itemf")
+      .funcs("rna_TextureNodeMix_data_type_get", "rna_TextureNodeMix_data_type_set", "rna_TextureNodeMix_data_type_itemf")
       .items(rna_enum_node_socket_data_type_items)
       .default_value(SOCK_FLOAT)
       .label("Data Type")
@@ -1959,7 +1959,6 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeImageOutput", def_tex_image_output);
   define("TextureNode", "TextureNodeInvert");
   define("TextureNode", "TextureNodeMath", def_math);
-  define("TextureNode", "TextureNodeMixRGB", def_mix_rgb);
   define("TextureNode", "TextureNodeBoolean");
   define("TextureNode", "TextureNodeColor");
   define("TextureNode", "TextureNodeInteger");
@@ -2043,6 +2042,130 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
 #  include "NOD_texture.h"
 
 namespace blender {
+
+static int rna_TextureNodeMix_data_type_get(PointerRNA *ptr)
+{
+  bNode *node = static_cast<bNode *>(ptr->data);
+  const NodeShaderMix *data = static_cast<const NodeShaderMix *>(node->storage);
+  return data ? int(data->data_type) : int(SOCK_FLOAT);
+}
+
+/* Changing the Mix data type must not drop the A/B input links or the Result output
+ * link: the sockets of the other types stay declared but hidden, so without migrating
+ * the links they would keep pointing at hidden sockets and be silently ignored.
+ * Move the links (and convert the unlinked default values) to the sockets of the new
+ * type: A_Float/A_Vector/A_Color, B_* and Result_*. */
+static void rna_TextureNodeMix_data_type_set(PointerRNA *ptr, const int value)
+{
+  bNodeTree *ntree = id_cast<bNodeTree *>(ptr->owner_id);
+  bNode *node = static_cast<bNode *>(ptr->data);
+  NodeShaderMix *data = static_cast<NodeShaderMix *>(node->storage);
+  if (data == nullptr || ntree == nullptr) {
+    return;
+  }
+  const eNodeSocketDatatype old_type = data->data_type;
+  const eNodeSocketDatatype new_type = eNodeSocketDatatype(value);
+  data->data_type = new_type;
+  if (!ELEM(old_type, SOCK_FLOAT, SOCK_VECTOR, SOCK_RGBA) ||
+      !ELEM(new_type, SOCK_FLOAT, SOCK_VECTOR, SOCK_RGBA) || old_type == new_type) {
+    return;
+  }
+  auto suffix = [](const eNodeSocketDatatype type) -> const char * {
+    return type == SOCK_FLOAT ? "Float" : (type == SOCK_VECTOR ? "Vector" : "Color");
+  };
+  auto find_socket = [&](bNodeSocket *first, const char *identifier) -> bNodeSocket * {
+    for (bNodeSocket *sock = first; sock != nullptr; sock = sock->next) {
+      if (STREQ(sock->identifier, identifier)) {
+        return sock;
+      }
+    }
+    return nullptr;
+  };
+  const char *old_suf = suffix(old_type);
+  const char *new_suf = suffix(new_type);
+  for (const char *prefix : {"A", "B"}) {
+    char old_id[64], new_id[64];
+    SNPRINTF(old_id, "%s_%s", prefix, old_suf);
+    SNPRINTF(new_id, "%s_%s", prefix, new_suf);
+    bNodeSocket *old_sock = find_socket(node->inputs.first(), old_id);
+    bNodeSocket *new_sock = find_socket(node->inputs.first(), new_id);
+    if (old_sock == nullptr || new_sock == nullptr) {
+      continue;
+    }
+    /* Move every link feeding the old socket to the new socket. */
+    Vector<bNodeLink *> to_move;
+    for (bNodeLink &link : ntree->links.items_mutable()) {
+      if (link.tosock == old_sock) {
+        to_move.append(&link);
+      }
+    }
+    if (!to_move.is_empty()) {
+      for (bNodeLink *link : to_move) {
+        bNode *from_node = link->fromnode;
+        bNodeSocket *from_sock = link->fromsock;
+        bke::node_remove_link(ntree, *link);
+        bke::node_add_link(*ntree, *from_node, *from_sock, *node, *new_sock);
+      }
+    }
+    else if (old_sock->default_value != nullptr &&
+             new_sock->default_value != nullptr)
+    {
+      const float *src = static_cast<const float *>(old_sock->default_value);
+      float *dst = static_cast<float *>(new_sock->default_value);
+      float rgba[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+      if (old_type == SOCK_FLOAT) {
+        rgba[0] = rgba[1] = rgba[2] = src[0];
+      }
+      else if (old_type == SOCK_VECTOR) {
+        rgba[0] = src[0];
+        rgba[1] = src[1];
+        rgba[2] = src[2];
+      }
+      else {
+        rgba[0] = src[0];
+        rgba[1] = src[1];
+        rgba[2] = src[2];
+        rgba[3] = src[3];
+      }
+      if (new_type == SOCK_FLOAT) {
+        dst[0] = rgba[0];
+      }
+      else if (new_type == SOCK_VECTOR) {
+        dst[0] = rgba[0];
+        dst[1] = rgba[1];
+        dst[2] = rgba[2];
+      }
+      else {
+        dst[0] = rgba[0];
+        dst[1] = rgba[1];
+        dst[2] = rgba[2];
+        dst[3] = rgba[3];
+      }
+    }
+  }
+  /* Result output: move downstream links to the new type's output socket. */
+  {
+    char old_id[64], new_id[64];
+    SNPRINTF(old_id, "Result_%s", old_suf);
+    SNPRINTF(new_id, "Result_%s", new_suf);
+    bNodeSocket *old_sock = find_socket(node->outputs.first(), old_id);
+    bNodeSocket *new_sock = find_socket(node->outputs.first(), new_id);
+    if (old_sock != nullptr && new_sock != nullptr) {
+      Vector<bNodeLink *> to_move;
+      for (bNodeLink &link : ntree->links.items_mutable()) {
+        if (link.fromsock == old_sock) {
+          to_move.append(&link);
+        }
+      }
+      for (bNodeLink *link : to_move) {
+        bNode *to_node = link->tonode;
+        bNodeSocket *to_sock = link->tosock;
+        bke::node_remove_link(ntree, *link);
+        bke::node_add_link(*ntree, *node, *new_sock, *to_node, *to_sock);
+      }
+    }
+  }
+}
 
 static Span<EnumPropertyItem> rna_TextureNodeMix_data_type_itemf(
     bContext * /*C*/, PointerRNA * /*ptr*/, PropertyRNA * /*prop*/, Vector<EnumPropertyItem> &r_items)

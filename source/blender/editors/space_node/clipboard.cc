@@ -24,6 +24,8 @@
 #include "BKE_main_idmap.hh"
 #include "BKE_main_invariants.hh"
 #include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "NOD_texture.h"
 #include "BKE_node_runtime.hh"
 #include "BKE_report.hh"
 
@@ -338,6 +340,9 @@ static int node_copy_local(bContext *C,
   Vector<std::string> dropped_names;
 
   for (bNode *node : get_selected_nodes(from_tree)) {
+    if (node->type_legacy == TEX_NODE_VIEWER && ntreeTexFindViewer(&to_tree)) {
+      continue;
+    }
     bNode *new_node = nullptr;
     if (!node->typeinfo->poll_instance ||
         node->typeinfo->poll_instance(node, &to_tree, &disabled_hint))

@@ -62,6 +62,7 @@
 #include "SEQ_sequencer.hh"
 
 #include "NOD_defaults.hh"
+#include "NOD_texture.h"
 
 #include "WM_api.hh"
 #include "WM_types.hh"
@@ -93,6 +94,13 @@ bNode *add_node(const bContext &C, const UString idname, const float2 &location)
 
   node_deselect_all(node_tree);
 
+  if (idname == "TextureNodeViewer"_ustr) {
+    if (bNode *viewer = const_cast<bNode *>(ntreeTexFindViewer(&node_tree))) {
+      bke::node_set_selected(*viewer, true);
+      ED_node_set_active(&bmain, &snode, &node_tree, viewer, nullptr);
+      return viewer;
+    }
+  }
   bNode *node = bke::node_add_node(&C, node_tree, idname);
   BLI_assert(node && node->typeinfo);
 
@@ -113,6 +121,9 @@ bNode *add_static_node(const bContext &C, int type, const float2 &location)
 
   node_deselect_all(node_tree);
 
+  if (type == TEX_NODE_VIEWER) {
+    return add_node(C, "TextureNodeViewer"_ustr, location);
+  }
   bNode *node = bke::node_add_static_node(&C, node_tree, type);
   BLI_assert(node && node->typeinfo);
 

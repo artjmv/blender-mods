@@ -176,7 +176,7 @@ class NODE_OT_merge_selected(Operator, NWBase):
         elif merge_hide == 'NON_SHADER':
             do_hide = True
 
-        tree_type = context.space_data.node_tree.type
+        tree_type = context.space_data.edit_tree.type
         if tree_type == 'GEOMETRY':
             node_type = 'GeometryNode'
         if tree_type == 'COMPOSITING':
@@ -333,7 +333,8 @@ class NODE_OT_merge_selected(Operator, NWBase):
             for i in range(the_range):
                 if nodes_list == selected_mix:
                     if tree_type == 'TEXTURE':
-                        add = nodes.new('TextureNodeMixRGB')
+                        add = nodes.new('TextureNodeMix')
+                        add.data_type = 'RGBA'
                     else:
                         add = nodes.new('ShaderNodeMix')
                         add.data_type = 'RGBA'
@@ -401,7 +402,7 @@ class NODE_OT_merge_selected(Operator, NWBase):
             # Multi-input nodes don't need socket numbers and the do_hide check.
 
             socket_dict = {
-                'TextureNodeMixRGB': [1, 2],
+                'TextureNodeMix': [6, 7],
                 'TextureNodeMath': [0, 1],
                 'ShaderNodeMix': [6, 7],
                 'ShaderNodeMath': [0, 1],

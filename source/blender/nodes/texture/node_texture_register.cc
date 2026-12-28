@@ -53,7 +53,6 @@ void register_texture_nodes()
   register_node_type_tex_image_output();
   register_node_type_tex_invert();
   register_node_type_tex_math();
-  register_node_type_tex_mix_rgb();
   register_node_type_tex_modern_brick();
   register_node_type_tex_normal_intensity();
   register_node_type_tex_normal_format_convert();

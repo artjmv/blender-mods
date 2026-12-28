@@ -55,7 +55,6 @@
 #include "../../nodes/texture/node_texture_profiler.hh"
 
 #include "ED_image.hh" /* own include */
-#include "ED_node.hh"
 #include "ED_mesh.hh"
 #include "ED_screen.hh"
 #include "ED_uvedit.hh"
@@ -421,81 +420,6 @@ static bNode *texture_viewer_find_node(bNodeTree &ntree,
   return nullptr;
 }
 
-static Tex *texture_viewer_scan_screen(bScreen *screen, const int wanted_uid)
-{
-  if (screen == nullptr) {
-    return nullptr;
-  }
-  Tex *first = nullptr;
-  for (ScrArea &area : screen->areabase) {
-    if (area.spacetype != SPACE_NODE) {
-      continue;
-    }
-    SpaceNode *snode = area.spacedata.first_as<SpaceNode>();
-    if (snode == nullptr) {
-      continue;
-    }
-    Tex *tex = ed::space_node::texture_from_space_node(*snode, snode->edittree);
-    if (!tex && ED_node_is_texture(snode) && snode->texfrom == SNODE_TEX_WORLD) {
-      /* The editor path may not be initialized on the first draw. */
-      tex = snode->selected_texture;
-    }
-    if (tex == nullptr) {
-      continue;
-    }
-    if (wanted_uid != 0 && int(tex->id.session_uid) == wanted_uid) {
-      return tex;
-    }
-    if (first == nullptr) {
-      first = tex;
-    }
-  }
-  return first;
-}
-
-static Tex *texture_viewer_source_get(const bContext *C, const Image *ima)
-{
-  Main *bmain = CTX_data_main(C);
-  if (bmain == nullptr) {
-    return nullptr;
-  }
-  const int wanted_uid = ima != nullptr ? ima->runtime->texture_viewer_source_uid : 0;
-  if (Tex *tex = texture_viewer_scan_screen(CTX_wm_screen(C), wanted_uid)) {
-    return tex;
-  }
-  if (wanted_uid != 0) {
-    for (Tex &tex : bmain->textures) {
-      if (int(tex.id.session_uid) == wanted_uid) {
-        return &tex;
-      }
-    }
-  }
-  bScreen *current_screen = CTX_wm_screen(C);
-  for (bScreen &screen : bmain->screens) {
-    if (&screen == current_screen) {
-      continue;
-    }
-    if (Tex *tex = texture_viewer_scan_screen(&screen, wanted_uid)) {
-      return tex;
-    }
-  }
-  Tex *fallback = nullptr;
-  for (Tex &tex : bmain->textures) {
-    if (!tex.use_nodes || tex.nodetree == nullptr) {
-      continue;
-    }
-    if (fallback == nullptr) {
-      fallback = &tex;
-    }
-    if (ntreeTexDefaultOutput(tex.nodetree) != nullptr ||
-        ntreeTexFindViewer(tex.nodetree, nullptr) != nullptr)
-    {
-      return &tex;
-    }
-  }
-  return fallback;
-}
-
 static uint64_t texture_viewer_mix(uint64_t hash, const uint64_t value)
 {
   hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
@@ -713,7 +637,7 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
   if (ima == nullptr || ima->type != IMA_TYPE_TEXTURE_VIEWER) {
     return;
   }
-  Tex *tex = texture_viewer_source_get(C, ima);
+  Tex *tex = ima->viewer_texture;
   if (tex == nullptr) {
     return;
   }
@@ -721,6 +645,7 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
   const int source_uid = int(tex->id.session_uid);
   if (rt.texture_viewer_source_uid != source_uid) {
     rt.texture_viewer_source_uid = source_uid;
+    rt.texture_viewer_target_id = 0;
     rt.texture_viewer_reference_output_id = 0;
     rt.texture_viewer_pending_key = 0;
     rt.texture_viewer_dirty = true;
@@ -748,7 +673,26 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
     }
   }
 
+  /* Selecting an upstream node edits the graph, not the preview destination. Resolve the
+   * identifier on each draw so deleting a Viewer or undoing an edit cannot leave a stale pointer. */
   const bNode *target = tex_preview_resolve_target(tex);
+  if (active && active == target) {
+    rt.texture_viewer_target_id = active->identifier;
+  }
+  else if (ntree) {
+    const bNode *previous = ntree->node_by_id(rt.texture_viewer_target_id);
+    if (previous && tex_output_resolve_target(ntree, previous) == previous) {
+      target = previous;
+    }
+    else {
+      /* Runtime state is empty after file load. An ordinary selection must not cause
+       * the default Output to take precedence over the texture's Viewer. */
+      if (const bNode *viewer = ntreeTexFindViewer(ntree)) {
+        target = viewer;
+      }
+      rt.texture_viewer_target_id = target ? target->identifier : 0;
+    }
+  }
   const int target_id = target ? target->identifier : 0;
   rt.texture_viewer_transform = int(
       tex_preview_transform(ntree, target, sima->tex_viewer_display));

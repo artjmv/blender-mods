@@ -64,7 +64,6 @@ class NODE_MT_texture_node_color_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "TextureNodeValueRange")
         self.node_operator(layout, "TextureNodeHueSaturation")
         self.node_operator(layout, "TextureNodeInvert")
-        self.node_operator(layout, "TextureNodeMixRGB")
         self.node_operator(layout, "TextureNodeMix")
         self.node_operator(layout, "TextureNodeHeightBlend")
         self.node_operator(layout, "TextureNodeCurveRGB")

@@ -1042,10 +1042,6 @@ static void node_texture_set_butfunc(bke::bNodeType *ntype)
         ntype->draw_buttons = node_buts_math;
         break;
 
-      case TEX_NODE_MIX_RGB:
-        ntype->draw_buttons = node_buts_mix_rgb;
-        break;
-
       case TEX_NODE_VALTORGB:
         ntype->draw_buttons = node_buts_colorramp;
         break;

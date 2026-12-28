@@ -987,6 +987,9 @@ static wmOperatorStatus node_duplicate_exec(bContext *C, wmOperator *op)
   node_select_paired(*ntree);
 
   for (bNode *node : get_selected_nodes(*ntree)) {
+    if (node->type_legacy == TEX_NODE_VIEWER) {
+      continue;
+    }
     bNode *new_node = bke::node_copy_with_mapping(
         ntree, *node, LIB_ID_COPY_DEFAULT, std::nullopt, std::nullopt, socket_map);
     node_map.add_new(node, new_node);
@@ -1013,7 +1016,7 @@ static wmOperatorStatus node_duplicate_exec(bContext *C, wmOperator *op)
   for (bNodeLink &link : ntree->links) {
     /* This creates new links between copied nodes. If keep_inputs is set, also copies input links
      * from unselected (when fromnode is null)! */
-    if (link.tonode && link.tonode->is_selected() &&
+    if (link.tonode && node_map.contains(link.tonode) &&
         (keep_inputs || (link.fromnode && link.fromnode->is_selected())))
     {
       bNodeLink *newlink = MEM_new<bNodeLink>("bNodeLink");

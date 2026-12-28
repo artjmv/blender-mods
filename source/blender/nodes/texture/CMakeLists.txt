@@ -66,7 +66,6 @@ set(SRC
   nodes/node_texture_math.cc
   nodes/node_texture_mix.cc
   nodes/node_texture_constants.cc
-  nodes/node_texture_mixRgb.cc
   nodes/node_texture_modern.cc
   nodes/node_texture_normal_intensity.cc
   nodes/node_texture_normal_to_curvature.cc

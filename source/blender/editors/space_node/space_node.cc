@@ -24,6 +24,7 @@
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
 #include "DNA_texture_types.h"
+#include "DNA_image_types.h"
 #include "DNA_windowmanager_types.h"
 
 #include "MEM_guardedalloc.h"
@@ -804,10 +805,7 @@ static void node_area_listener(const wmSpaceTypeListenerParams *params)
         }
       }
     }
-    if (params->bmain) {
-      Image *viewer_image = BKE_image_ensure_texture_viewer(const_cast<Main *>(params->bmain));
-      BKE_image_texture_viewer_tag_dirty(viewer_image);
-    }
+
   }
 
   /* preview renders */
@@ -951,9 +949,48 @@ static void node_area_listener(const wmSpaceTypeListenerParams *params)
   }
 }
 
-static void node_area_refresh(const bContext *C, ScrArea * /*area*/)
+/* Only image editors following a texture viewer participate. Never replace a pinned image,
+ * a regular image, or a viewer in a different window. */
+static bool texture_viewer_follow(bScreen &screen, Tex &texture, Main *bmain, Image *viewer)
+{
+  for (ScrArea &area : screen.areabase) {
+    if (area.spacetype != SPACE_IMAGE) {
+      continue;
+    }
+    SpaceImage *sima = area.spacedata.first_as<SpaceImage>();
+    if (sima->pin || !sima->image || sima->image->type != IMA_TYPE_TEXTURE_VIEWER ||
+        sima->image->viewer_texture == &texture)
+    {
+      continue;
+    }
+    if (!viewer) {
+      return true;
+    }
+    ED_space_image_set(bmain, sima, viewer, true);
+    ED_area_tag_redraw(&area);
+  }
+  return false;
+}
+
+static void node_area_refresh(const bContext *C, ScrArea *area)
 {
   snode_set_context(*C);
+  SpaceNode *snode = area->spacedata.first_as<SpaceNode>();
+  Tex *texture = texture_from_space_node(*snode, nullptr);
+  if (!texture) {
+    snode->runtime->viewer_texture_uid = 0;
+    return;
+  }
+  Main *bmain = CTX_data_main(C);
+  Image *viewer = BKE_image_ensure_texture_viewer(bmain, *texture);
+  bScreen *screen = CTX_wm_screen(C);
+  const bool entered = snode->runtime->viewer_texture_uid != texture->id.session_uid;
+  snode->runtime->viewer_texture_uid = texture->id.session_uid;
+  const ARegion *region = BKE_area_find_region_type(area, RGN_TYPE_WINDOW);
+  if (screen && region && region->winy > HEADERY && (entered || screen->active_region == region))
+  {
+    texture_viewer_follow(*screen, *texture, bmain, viewer);
+  }
 }
 
 static SpaceLink *node_duplicate(SpaceLink *sl)
@@ -1009,7 +1046,14 @@ static void node_cursor(wmWindow *win, ScrArea *area, ARegion *region)
 {
   SpaceNode *snode = area->spacedata.first_as<SpaceNode>();
 
-  /* convert mouse coordinates to v2d space */
+  if (region->winy > HEADERY) {
+    if (Tex *texture = texture_from_space_node(*snode, nullptr)) {
+      if (texture_viewer_follow(*WM_window_get_active_screen(win), *texture, nullptr, nullptr)) {
+        ED_area_tag_refresh(area);
+      }
+    }
+  }
+  /* Convert mouse coordinates to view space. */
   ui::view2d_region_to_view(&region->v2d,
                             win->runtime->eventstate->xy[0] - region->winrct.xmin,
                             win->runtime->eventstate->xy[1] - region->winrct.ymin,
@@ -1052,6 +1096,12 @@ static void node_main_region_init(wmWindowManager *wm, ARegion *region)
 static void node_main_region_draw(const bContext *C, ARegion *region)
 {
   node_draw_space(*C, *region);
+  /* Path changes (including entering a texture from Shader) need not send a node edit. */
+  const SpaceNode &snode = *CTX_wm_space_node(C);
+  const Tex *texture = texture_from_space_node(snode, nullptr);
+  if (snode.runtime->viewer_texture_uid != (texture ? texture->id.session_uid : 0)) {
+    ED_area_tag_refresh(CTX_wm_area(C));
+  }
 }
 
 /* ************* dropboxes ************* */

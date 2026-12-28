@@ -76,12 +76,10 @@ Tex *texture_from_space_node(const SpaceNode &snode, bNodeTree *ntree)
   while (root->prev && root->prev->nodetree->type == NTREE_TEXTURE) {
     root = root->prev;
   }
-  Tex *tex = snode.id && GS(snode.id->name) == ID_TE ? id_cast<Tex *>(snode.id) :
-                                                      snode.selected_texture;
-  if (root->prev) {
-    const bNode *node = bke::node_find_node_by_name(*root->prev->nodetree, root->node_name);
-    tex = node && node->id && GS(node->id->name) == ID_TE ? id_cast<Tex *>(node->id) : nullptr;
-  }
+  /* The embedded tree identifies its texture even when the shader path was entered
+   * without a parent node name, or that node has since been renamed. */
+  ID *owner = root->nodetree->owner_id;
+  Tex *tex = owner && GS(owner->name) == ID_TE ? id_cast<Tex *>(owner) : nullptr;
   return tex && tex->nodetree == root->nodetree ? tex : nullptr;
 }
 

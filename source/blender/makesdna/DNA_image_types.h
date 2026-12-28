@@ -347,6 +347,8 @@ struct Image {
   ListBaseT<ImageView> views = {nullptr, nullptr};
   struct Stereo3dFormat *stereo3d_format = nullptr;
 
+  /** Weak owner of a texture viewer. Remapped on undo, file load and deletion. */
+  struct Tex *viewer_texture = nullptr;
   bke::ImageRuntime *runtime = nullptr;
 };
 

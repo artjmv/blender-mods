@@ -36,7 +36,6 @@ constexpr int TEX_NODE_CHECKER = 402;
 constexpr int TEX_NODE_TEXTURE = 403;
 constexpr int TEX_NODE_BRICKS = 404;
 constexpr int TEX_NODE_MATH = 405;
-constexpr int TEX_NODE_MIX_RGB = 406;
 constexpr int TEX_NODE_RGBTOBW = 407;
 constexpr int TEX_NODE_VALTORGB = 408;
 constexpr int TEX_NODE_IMAGE = 409;
@@ -141,7 +140,6 @@ static_assert(TEX_NODE_CHECKER == 402);
 static_assert(TEX_NODE_TEXTURE == 403);
 static_assert(TEX_NODE_BRICKS == 404);
 static_assert(TEX_NODE_MATH == 405);
-static_assert(TEX_NODE_MIX_RGB == 406);
 static_assert(TEX_NODE_RGBTOBW == 407);
 static_assert(TEX_NODE_VALTORGB == 408);
 static_assert(TEX_NODE_IMAGE == 409);
@@ -476,7 +474,6 @@ OpClassInfo classify_node(const int type_id)
     /* Values computed pointwise from sockets only. */
     case SH_NODE_VALUE:
     case TEX_NODE_MATH:
-    case TEX_NODE_MIX_RGB:
     case TEX_NODE_RGBTOBW:
     case TEX_NODE_VALTORGB:
     case TEX_NODE_CURVE_RGB:

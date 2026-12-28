@@ -3074,37 +3074,6 @@ class TexTreeLower {
         outs[0] = float_val(m->outputs[0]);
         break;
       }
-      case TEX_NODE_MIX_RGB: {
-        ShaderOutput *fac = as_float_input(in(0));
-        const TVal c1 = as_color(in(1));
-        const TVal c2 = as_color(in(2));
-        TextureClassicNode *cls = create_classic(12);
-        cls->set_stype(int(node.custom1));
-        int flags = (node.custom2 & 1) ? 4 : 0;
-        cls->set_flags(flags);
-        graph_->connect(coord, cls->input("Vector"));
-        graph_->connect(c1.value, cls->input("Color1"));
-        graph_->connect(c2.value, cls->input("Color2"));
-        graph_->connect(fac, cls->input("F1"));
-        graph_->connect(alpha_or_one(c2), cls->input("F2"));
-        ShaderOutput *out_color = cls->output("Color");
-        ShaderOutput *fac_eff = fac;
-        if (node.custom2 & 1) {
-          fac_eff = math_out(NODE_MATH_MULTIPLY, fac, alpha_or_one(c2));
-        }
-        fac_eff = clamp_float(fac_eff, 0.0f, 1.0f);
-        ShaderOutput *alpha = nullptr;
-        if (int(node.custom1) == 0) {
-          if (c1.alpha != nullptr || c2.alpha != nullptr) {
-            alpha = mix_float(fac_eff, alpha_or_one(c1), alpha_or_one(c2));
-          }
-        }
-        else {
-          alpha = c1.alpha;
-        }
-        outs[0] = color_val(out_color, alpha);
-        break;
-      }
       case TEX_NODE_CLAMP: {
         ClampNode *clamp = graph_->create_node<ClampNode>();
         clamp->set_clamp_type((NodeClampType)node.custom1);

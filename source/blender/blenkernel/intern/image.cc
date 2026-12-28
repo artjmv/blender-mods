@@ -60,6 +60,8 @@
 #include "DNA_userdef_types.h"
 #include "DNA_windowmanager_types.h"
 #include "DNA_world_types.h"
+#include "DNA_texture_types.h"
+#include "BKE_lib_query.hh"
 
 #include "BLI_math_vector_c.hh"
 #include "BLI_mempool.hh"
@@ -513,10 +515,16 @@ static void image_blend_read_after_liblink(BlendLibReader *reader, ID *id)
   }
 }
 
+static void image_foreach_id(ID *id, LibraryForeachIDData *data)
+{
+  Image *image = reinterpret_cast<Image *>(id);
+  BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, image->viewer_texture, IDWALK_CB_NOP);
+}
+
 IDTypeInfo IDType_ID_IM = {
     .id_code = Image::id_type,
     .id_filter = FILTER_ID_IM,
-    .dependencies_id_types = 0,
+    .dependencies_id_types = FILTER_ID_TE,
     .main_listbase_index = INDEX_ID_IM,
     .struct_size = sizeof(Image),
     .name = "Image",
@@ -530,7 +538,7 @@ IDTypeInfo IDType_ID_IM = {
     .free_data = image_free_data,
     .sanitize_data = nullptr,
     .make_local = nullptr,
-    .foreach_id = nullptr,
+    .foreach_id = image_foreach_id,
     .foreach_cache = image_foreach_cache,
     .foreach_path = image_foreach_path,
     .foreach_working_space_color = nullptr,
@@ -595,22 +603,23 @@ Image *image_alloc(Main *bmain,
   return ima;
 }
 
-Image *BKE_image_ensure_texture_viewer(Main *bmain)
+Image *BKE_image_ensure_texture_viewer(Main *bmain, Tex &texture)
 {
-  Image *ima = nullptr;
-  for (ima = bmain->images.first(); ima; ima = static_cast<Image *>(ima->id.next)) {
-    if (ima->source == IMA_SRC_VIEWER && ima->type == IMA_TYPE_TEXTURE_VIEWER) {
-      break;
+  const std::string name = std::string(texture.id.name + 2) + " Viewer";
+  for (Image &image : bmain->images) {
+    if (image.type == IMA_TYPE_TEXTURE_VIEWER && image.viewer_texture == &texture &&
+        !ID_IS_LINKED(&image))
+    {
+      if (name != image.id.name + 2) {
+        BKE_id_rename(*bmain, image.id, name);
+      }
+      return &image;
     }
   }
-  if (ima == nullptr) {
-    ima = image_alloc(
-        bmain, std::nullopt, "Texture Viewer Node", IMA_SRC_VIEWER, IMA_TYPE_TEXTURE_VIEWER);
-  }
-  if (ima->id.us == 0) {
-    id_us_ensure_real(&ima->id);
-  }
-  return ima;
+  Image *image = image_alloc(
+      bmain, nullptr, name.c_str(), IMA_SRC_VIEWER, IMA_TYPE_TEXTURE_VIEWER);
+  image->viewer_texture = &texture;
+  return image;
 }
 
 void BKE_image_texture_viewer_set_ibuf(Image *ima,

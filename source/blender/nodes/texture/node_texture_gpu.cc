@@ -2065,7 +2065,6 @@ class ProgramBuilder {
       case TEX_NODE_UVMAP:
       case TEX_NODE_CHECKER:
       case TEX_NODE_MATH:
-      case TEX_NODE_MIX_RGB:
       case TEX_NODE_COMBINE_COLOR:
       case TEX_NODE_SEPARATE_COLOR:
       case TEX_NODE_RGBTOBW:
@@ -7790,20 +7789,6 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       }
       case TEX_NODE_MATH: {
         fn(0, math_body(node, vars));
-        break;
-      }
-      case TEX_NODE_MIX_RGB: {
-        std::string body;
-        body += "  float fac = " + vars[0] + ";\n";
-        body += "  vec4 col1 = " + vars[1] + ";\n";
-        body += "  vec4 col2 = " + vars[2] + ";\n";
-        if (node->custom2 & 1) {
-          body += "  fac *= col2.a;\n";
-        }
-        body += "  fac = clamp(fac, 0.0, 1.0);\n";
-        body += "  return bl_ramp_blend(" + std::to_string(int(node->custom1)) +
-                ", col1, fac, col2);\n";
-        fn(0, body);
         break;
       }
       case TEX_NODE_COMBINE_COLOR: {

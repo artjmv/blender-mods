@@ -139,6 +139,14 @@ class NodeOperator:
         space = context.space_data
         tree = space.edit_tree
 
+        if node_type == 'TextureNodeViewer':
+            viewer = next((n for n in tree.nodes if n.bl_idname == node_type), None)
+            if viewer:
+                if hasattr(self, "use_transform"):
+                    self.use_transform = False
+                viewer.select = True
+                tree.nodes.active = viewer
+                return viewer
         try:
             node = tree.nodes.new(type=node_type)
         except RuntimeError as ex:

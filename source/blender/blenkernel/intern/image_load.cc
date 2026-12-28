@@ -733,7 +733,7 @@ static ImBuf *image_acquire_ibuf(Image *ima,
           ibuf = image_cache_get(ima, key, nullptr);
           if (!ibuf) {
             /* Filled in by the Image Editor from the Texture Node Editor output. */
-            ibuf = IMB_allocImBuf(0, 0, ImBufFlags::ByteData | ImBufFlags::FloatData);
+            ibuf = IMB_allocImBuf(1, 1, ImBufFlags::FloatData);
             image_cache_put(ima, key, ibuf);
           }
         }

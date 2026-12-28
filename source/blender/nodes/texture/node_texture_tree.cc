@@ -19,7 +19,6 @@
 #include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
-#include "BKE_image.hh"
 #include "BKE_layer.hh"
 #include "BKE_linestyle.h"
 #include "BKE_node.hh"
@@ -50,7 +49,6 @@ static void texture_get_from_context(const bContext *C,
   /* Reuse the historical World slot, which had no texture provider. */
   if (snode->texfrom == SNODE_TEX_WORLD) {
     if (Tex *texture = snode->selected_texture) {
-      BKE_image_ensure_texture_viewer(const_cast<Main *>(bmain));
       *r_id = &texture->id;
       *r_ntree = texture->use_nodes ? texture->nodetree : nullptr;
     }

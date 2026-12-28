@@ -40,6 +40,7 @@ struct ImageView;
 struct ImbFormatOptions;
 struct Library;
 struct Main;
+struct Tex;
 struct RenderData;
 struct Scene;
 enum eImageAlphaMode : char;
@@ -92,6 +93,8 @@ struct ImageRuntime {
   int texture_viewer_source_uid = 0;
   int texture_viewer_width = 0;
   int texture_viewer_height = 0;
+  /* Last explicit preview destination, independent of the output providing its resolution. */
+  int texture_viewer_target_id = 0;
   int texture_viewer_reference_output_id = 0;
   /** Resolved display transform of the displayed texture value (#TexViewerTransform as int). It is
    * owned by the Texture Viewer update and only read by the draw paths, so the semantic decision
@@ -258,9 +261,9 @@ bool BKE_image_has_loaded_ibuf(Image *image);
  */
 ImBuf *BKE_image_acquire_ibuf(Image *ima, ImageUser *iuser, void **r_lock);
 /**
- * Ensures the singleton Image data-block used by the Texture Node Editor's Viewer output.
+ * Ensures one local viewer image per texture, shared by all its editors.
  */
-Image *BKE_image_ensure_texture_viewer(Main *bmain);
+Image *BKE_image_ensure_texture_viewer(Main *bmain, Tex &texture);
 /**
  * Replace the live buffer of the Texture Viewer Node image.
  */
