@@ -780,21 +780,6 @@ static void def_tex_auto_levels(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p34.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-/** Edge Detect uses custom1 for inversion and custom2 for periodic sampling. */
-static void def_tex_edge_detect(BlenderRNA * /*brna*/, rna::StructBuilder srna)
-{
-  auto p43 = srna.add_bool("tileable", PROP_NONE);;
-  p43.sdna("custom2", TEX_TILE_ON);
-  p43.default_value(true);
-  p43.label("Tileable").description("Wrap samples across tile boundaries");
-  p43.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p44 = srna.add_bool("invert", PROP_NONE);;
-  p44.sdna("custom1", 1);
-  p44.label("Invert").description("Swap black and white in the edge mask");
-  p44.update(NC_NODE | NA_EDITED, "rna_Node_update");
-}
-
 static void def_tex_dirt(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   auto p45 = srna.add_bool("tileable", PROP_NONE);;
@@ -1947,7 +1932,6 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeDilateErode", def_tex_dilate_erode);
   define("TextureNode", "TextureNodeDistanceTransform", def_tex_distance_transform);
   define("TextureNode", "TextureNodeTextureResolution", def_tex_texture_resolution);
-  define("TextureNode", "TextureNodeEdgeDetect", def_tex_edge_detect);
   define("TextureNode", "TextureNodeDirt", def_tex_dirt);
   define("TextureNode", "TextureNodeHeightToNormal", def_tex_height_to_normal);
   define("TextureNode", "TextureNodeValueToAO", def_tex_value_to_ao);

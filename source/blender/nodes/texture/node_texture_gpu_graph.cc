@@ -88,7 +88,6 @@ constexpr int TEX_NODE_SLOPE_BLUR = 459;
 constexpr int TEX_NODE_DISTANCE_TRANSFORM = 460;
 constexpr int TEX_NODE_FLOOD_FILL = 461;
 constexpr int TEX_NODE_AUTO_LEVELS = 463;
-constexpr int TEX_NODE_EDGE_DETECT = 464;
 constexpr int TEX_NODE_EDGE_WEAR = 468;
 constexpr int TEX_NODE_CURVATURE = 475;
 constexpr int TEX_NODE_NORMAL_TO_CURVATURE = 476;
@@ -193,7 +192,6 @@ static_assert(TEX_NODE_SLOPE_BLUR == 459);
 static_assert(TEX_NODE_DISTANCE_TRANSFORM == 460);
 static_assert(TEX_NODE_FLOOD_FILL == 461);
 static_assert(TEX_NODE_AUTO_LEVELS == 463);
-static_assert(TEX_NODE_EDGE_DETECT == 464);
 static_assert(TEX_NODE_DIRT == 467);
 static_assert(TEX_NODE_CURVATURE == 475);
 static_assert(TEX_NODE_NORMAL_TO_CURVATURE == 476);
@@ -696,13 +694,6 @@ OpClassInfo classify_node(const int type_id)
      * rules (Repeat when Tileable, Extend otherwise). Radius/Strength/Bias are read at the
      * pixel center. */
     case TEX_NODE_NORMAL_TO_AO: {
-      OpClassInfo info;
-      info.cls = OpClass::Global;
-      info.radius = RADIUS_NONE;
-      return info;
-    }
-
-    case TEX_NODE_EDGE_DETECT: {
       OpClassInfo info;
       info.cls = OpClass::Global;
       info.radius = RADIUS_NONE;

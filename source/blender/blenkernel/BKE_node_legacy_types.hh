@@ -352,7 +352,7 @@
 #define TEX_NODE_AUTO_LEVELS 463
 /* Edge Detect (DST03): mask contours from the COM04 Sobel gradient, thresholded, with a
  * pixel Width ramp from the DST01 exact Distance Transform and optional pre-smoothing. */
-#define TEX_NODE_EDGE_DETECT 464
+/* 464 was TEX_NODE_EDGE_DETECT (replaced by the Edge Detect Essentials asset). */
 /* Flood Fill to Random Color (REG02): deterministic per-region color from the REG01 labels and
  * a Seed, with Background preserved for pixels outside the mask. */
 #define TEX_NODE_FLOOD_FILL_RANDOM_COLOR 465

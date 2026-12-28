@@ -2028,7 +2028,6 @@ class ProgramBuilder {
         node->type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP ||
         node->type_legacy == TEX_NODE_SLOPE_BLUR ||
         node->type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
-        node->type_legacy == TEX_NODE_EDGE_DETECT ||
         node->type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
         node->type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
         node->type_legacy == TEX_NODE_VALUE_TO_AO ||
@@ -2908,149 +2907,6 @@ class CodeGenerator {
     for (size_t k = 0; k < outputs.size(); k++) {
       const PassOutputSpec &spec = outputs[k];
       std::string expr = "dt_dist";
-      if (spec.is_target) {
-        if (spec.source_type != spec.target_channel) {
-          expr = convert_expr(expr, spec.source_type, spec.target_channel);
-        }
-        expr = convert_expr(expr, spec.target_channel, VType::Color);
-      }
-      else {
-        expr = convert_expr(expr, spec.source_type, VType::Color);
-      }
-      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
-    }
-    out += "}\n";
-    return out;
-  }
-
-  /** Edge Detect (DST03): scalar helper for the Mask input using the node's own border rule
-   * (Repeat when Tileable, Extend otherwise), matching the CPU reference tap wrapping. */
-  std::string emit_edge_detect_mask_helper(const CInput &in, const int tileable) const
-  {
-    const std::string ext = tileable ? "2" : "1";
-    std::string body = "float ed_mask_at(ivec2 px)\n{\n";
-    if (in.is_pass_input) {
-      const GPassInput &pi = prog_.pass_inputs[in.pass_input_index];
-      const std::string sampler = "img_pass" + std::to_string(in.pass_input_index);
-      const std::string sample = "bl_ts_sample_pixel_center(" + sampler +
-                                 ", vec2(px), ivec2(int(params[0] + 0.5), int(params[1] + 0.5)), " +
-                                 std::to_string(pi.halo) + ", " + std::to_string(pi.read) +
-                                 ", 0, " + ext + ", " + ext + ")";
-      std::string decoded;
-      if (in.type == VType::Color) {
-        decoded = "(" + sample + ")";
-      }
-      else if (in.type == VType::Float) {
-        decoded = "(" + sample + ").x";
-      }
-      else {
-        decoded = "(" + sample + ").xyz";
-      }
-      body += "  return " + convert_expr(decoded, in.type, VType::Float) + ";\n";
-    }
-    else if (in.is_const) {
-      body += "  return " + convert_expr(const_expr(in), in.type, VType::Float) + ";\n";
-    }
-    else {
-      body += "  return 0.0;\n";
-    }
-    body += "}\n\n";
-    return body;
-  }
-
-  std::string generate_edge_detect_stage1()
-  {
-    const CNode &cn = prog_.nodes[0];
-    const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
-    std::string out;
-    if (!prog_.pass_inputs.is_empty()) {
-      out += tex_gpu_graph::glsl_library();
-    }
-    const CInput mask_in = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
-    const CInput tvr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
-    const CInput width_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
-    const CInput round_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
-    out += emit_edge_detect_mask_helper(mask_in, tileable);
-    out += emit_distance_transform_scalar_helper(tvr_in, "ed_threshold_at");
-    out += emit_distance_transform_scalar_helper(width_in, "ed_width_at");
-    out += emit_distance_transform_scalar_helper(round_in, "ed_roundness_at");
-    out += R"GLSL(
-void main()
-{
-  ivec2 gid = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, tex_row_offset);
-  ivec2 dims = ivec2(params[0] + 0.5, params[1] + 0.5);
-  if (any(greaterThanEqual(gid, dims))) { return; }
-  float round_in = ed_roundness_at(gid);
-  float width_in = ed_width_at(gid);
-  float round_uv = round_in >= 0.0 ? min(round_in * 0.01, 0.0625) : 0.0;
-  float half_gap = (width_in >= 0.0 ? min(width_in * 0.01, 0.0625) : 0.0) * 0.5;
-  float reach = round_uv + half_gap;
-  float pixel_uv = 1.0 / float(min(dims.x, dims.y));
-  float search = reach + pixel_uv;
-  float search2 = search * search;
-  int rx = int(ceil(search * float(dims.x)));
-  int ry = int(ceil(search * float(dims.y)));
-  float ref_value = ed_mask_at(gid);
-  float tol = ed_threshold_at(gid) * 0.01;
-  float coverage = 0.0;
-  for (int j = -ry; j <= ry && coverage < 1.0 && half_gap > 0.0; ++j) {
-    float vv = float(j) / float(dims.y);
-    if (vv * vv > search2) { continue; }
-    int span = min(rx, int(floor(sqrt(search2 - vv * vv) * float(dims.x))));
-    for (int i = -span; i <= span; ++i) {
-      if (abs(ed_mask_at(gid + ivec2(i,j)) - ref_value) > tol) {
-        float uu = float(i) / float(dims.x);
-        float dist = sqrt(uu * uu + vv * vv);
-        coverage = max(coverage, (reach + pixel_uv - dist) / pixel_uv);
-        if (coverage >= 1.0) { break; }
-      }
-    }
-  }
-  imageStore(img_output0, gid, vec4(min(coverage, min(1.0, half_gap / pixel_uv)), ref_value, round_uv, tol));
-}
-)GLSL";
-    return out;
-  }
-
-  std::string generate_edge_detect_stage2(const std::vector<PassOutputSpec> &outputs)
-  {
-    const bool tile = (prog_.nodes[0].node->custom2 & TEX_TILE_ON) != 0;
-    std::string out = R"GLSL(
-void main()
-{
-  ivec2 gid = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, tex_row_offset);
-  ivec2 dims = ivec2(params[0] + 0.5, params[1] + 0.5);
-  if (any(greaterThanEqual(gid, dims))) { return; }
-  vec4 own = texelFetch(img_pass0, gid, 0);
-  float round_uv = own.z;
-  float round2 = round_uv * round_uv;
-  int rx = int(ceil(round_uv * float(dims.x)));
-  int ry = int(ceil(round_uv * float(dims.y)));
-  float edge_strength = own.x;
-  for (int j = -ry; j <= ry && edge_strength > 0.0; ++j) {
-    float vv = float(j) / float(dims.y);
-    if (vv * vv > round2) { continue; }
-    int span = min(rx, int(floor(sqrt(round2 - vv * vv) * float(dims.x))));
-    for (int i = -span; i <= span; ++i) {
-      ivec2 q = gid + ivec2(i,j);
-)GLSL";
-    out += tile ? "      q = (q + dims) % dims;\n" :
-                  "      q = clamp(q, ivec2(0), dims - 1);\n";
-    out += R"GLSL(
-      vec4 neighbor = texelFetch(img_pass0, q, 0);
-      if (abs(neighbor.y - own.y) <= own.w) {
-        edge_strength = min(edge_strength, neighbor.x);
-        if (edge_strength <= 0.0) { break; }
-      }
-    }
-  }
-)GLSL";
-    out += (prog_.nodes[0].node->custom1 & 1) ?
-               "  float ed_value = 1.0 - edge_strength;\n" :
-               "  float ed_value = edge_strength;\n";
-    for (size_t k = 0; k < outputs.size(); k++) {
-      const PassOutputSpec &spec = outputs[k];
-      std::string expr = "ed_value";
       if (spec.is_target) {
         if (spec.source_type != spec.target_channel) {
           expr = convert_expr(expr, spec.source_type, spec.target_channel);
@@ -6778,23 +6634,6 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       const std::string in_val = cn.inputs.is_empty() ?
                                      "0.0" :
                                      read_input(cn.inputs[0], VType::Float, "co", "dirt_in", decls);
-      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
-      out += decls;
-      out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
-      out += "}\n\n";
-      return;
-    }
-    if (node->type_legacy == TEX_NODE_EDGE_DETECT) {
-      if ((node->custom2 & TEX_DT_DIFFERENT) != 0 && !material_mode()) {
-        emit_different_value(idx, cn, out);
-        return;
-      }
-      /* Material code generation has no pixel grid; pass the mask through as a diagnostic
-       * fallback (same policy as DST01). */
-      std::string decls;
-      const std::string in_val = cn.inputs.is_empty() ?
-                                     "0.0" :
-                                     read_input(cn.inputs[0], VType::Float, "co", "ed_in", decls);
       out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
       out += decls;
       out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
@@ -11841,146 +11680,6 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           }
         }
       };
-      const bool ed_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
-                           pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
-                           pass.nodes[0] < int(plan_nodes.size()) &&
-                           plan_nodes[size_t(pass.nodes[0])] != nullptr &&
-                           plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
-                               TEX_NODE_EDGE_DETECT;
-      if (ed_pass) {
-        /* Shrink regions by gap/2 + radius, then restore only the radius. */
-        CodeGenerator gen1(builder);
-        const std::string glsl1 = gen1.generate_edge_detect_stage1();
-        CodeGenerator gen2(builder);
-        const std::string glsl2 = gen2.generate_edge_detect_stage2(outputs);
-        stats.nodes_evaluated += int(builder.nodes.size());
-        bool hit1 = false;
-        bool hit2 = false;
-        ShaderCacheEntry *entry1 = acquire_shader(glsl1,
-                                                  1,
-                                                  0,
-                                                  int(builder.pass_inputs.size()),
-                                                  stats,
-                                                  hit1,
-                                                  r_fallback,
-                                                  r_error);
-        if (entry1 == nullptr) {
-          allocator.abort();
-          success = false;
-          break;
-        }
-        ShaderCacheEntry *entry2 = acquire_shader(glsl2,
-                                                  int(outputs.size()),
-                                                  0,
-                                                  1,
-                                                  stats,
-                                                  hit2,
-                                                  r_fallback,
-                                                  r_error);
-        if (entry2 == nullptr) {
-          allocator.abort();
-          success = false;
-          break;
-        }
-        if (!hit1 || !hit2) {
-          compiled_any = true;
-        }
-        std::vector<float> buffer;
-        fill_param_buffer(options, builder.params, buffer);
-        gpu::StorageBuf *ssbo = GPU_storagebuf_create_ex(
-            buffer.size() * sizeof(float), buffer.data(), GPU_USAGE_STATIC, "tex_edge_params");
-        if (ssbo == nullptr) {
-          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-          r_error = "Failed to create GPU parameter buffer";
-          allocator.abort();
-          success = false;
-          break;
-        }
-        const int ed_w = std::max(options.width, 1);
-        const int ed_h = std::max(options.height, 1);
-        gpu::Texture *scratch = GPU_texture_create_2d("tex_edge_detect_scratch",
-                                                       uint(ed_w),
-                                                       uint(ed_h),
-                                                       1,
-                                                       gpu::TextureFormat::SFLOAT_32_32_32_32,
-                                                       GPU_TEXTURE_USAGE_GENERAL,
-                                                       nullptr);
-        bool ed_ok = scratch != nullptr;
-        if (!ed_ok) {
-          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-          r_error = "Edge Detect scratch texture allocation failed";
-        }
-        const uint groups_x = (uint(ed_w) + 7) / 8;
-        const uint groups_y = (uint(ed_h) + 7) / 8;
-        if (ed_ok) {
-          GPU_shader_bind(entry1->shader);
-          GPU_storagebuf_bind(ssbo, entry1->ssbo_binding);
-          GPU_texture_image_bind(scratch, entry1->image_bindings[0]);
-          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
-            const int image_id = builder.pass_inputs[int(i)].plan_image;
-            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
-            if (tex == nullptr) {
-              ed_ok = false;
-              break;
-            }
-            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
-                             entry1->pass_sampler_bindings[int(i)]);
-          }
-          if (ed_ok) {
-            dispatch_rows(entry1->shader, groups_x, groups_y, G.background ? groups_y : 2u);
-          }
-          GPU_shader_unbind();
-          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
-                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
-          GPU_finish();
-        }
-        if (ed_ok) {
-          GPU_shader_bind(entry2->shader);
-          GPU_storagebuf_bind(ssbo, entry2->ssbo_binding);
-          GPU_texture_bind(scratch, entry2->pass_sampler_bindings[0]);
-          for (size_t k = 0; k < pass.outputs.size(); k++) {
-            const tex_gpu_pool::AcquiredTexture *tex =
-                allocator.image_texture(pass.outputs[k]);
-            if (tex == nullptr) {
-              ed_ok = false;
-              break;
-            }
-            GPU_texture_image_bind(static_cast<gpu::Texture *>(tex->backend_handle),
-                                   entry2->image_bindings[int(k)]);
-          }
-          if (ed_ok) {
-            dispatch_rows(entry2->shader, groups_x, groups_y, G.background ? groups_y : 2u);
-          }
-          GPU_shader_unbind();
-          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
-                             GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
-          GPU_finish();
-        }
-        if (scratch != nullptr) {
-          GPU_texture_unbind(scratch);
-          GPU_texture_free(scratch);
-        }
-        GPU_storagebuf_unbind(ssbo);
-        GPU_storagebuf_free(ssbo);
-        if (!ed_ok) {
-          if (r_error.empty()) {
-            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-            r_error = "Edge Detect GPU dispatch failed";
-          }
-          allocator.abort();
-          success = false;
-          break;
-        }
-        if (!allocator.end_pass(pass_index, &pool_status)) {
-          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-          r_error = "Pass end: " + pool_status.message;
-          allocator.abort();
-          success = false;
-          break;
-        }
-        profile_completed_pass();
-        continue;
-      }
       const bool ff_any_pass = pass.kind == tex_gpu_graph::OpClass::Global &&
                                pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
                                pass.nodes[0] < int(plan_nodes.size()) &&
@@ -12617,7 +12316,6 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP ||
       node.type_legacy == TEX_NODE_SLOPE_BLUR ||
       node.type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
-      node.type_legacy == TEX_NODE_EDGE_DETECT ||
       node.type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
       node.type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
       node.type_legacy == TEX_NODE_VALUE_TO_AO ||
@@ -13008,7 +12706,6 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_MULTI_DIRECTIONAL_WARP &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_SLOPE_BLUR &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DISTANCE_TRANSFORM &&
-               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_EDGE_DETECT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_HEIGHT_TO_NORMAL &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_VALUE_TO_NORMAL &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_VALUE_TO_AO &&

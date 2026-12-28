@@ -112,7 +112,6 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP ||
       node.type_legacy == TEX_NODE_SLOPE_BLUR ||
       node.type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
-      node.type_legacy == TEX_NODE_EDGE_DETECT ||
       node.type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
       node.type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
       node.type_legacy == TEX_NODE_VALUE_TO_AO ||

@@ -213,7 +213,6 @@ class NODE_MT_texture_node_filter_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "TextureNodeDilateErode")
         self.node_operator(layout, "TextureNodeDistanceTransform")
         self.draw_assets_for_catalog(layout, self.bl_label)
-        self.node_operator(layout, "TextureNodeEdgeDetect")
         layout.separator()
         self.node_operator(layout, "TextureNodeDirt")
         self.node_operator(layout, "TextureNodeEdgeWear")
