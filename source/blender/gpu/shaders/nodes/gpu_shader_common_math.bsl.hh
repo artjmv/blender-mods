@@ -110,6 +110,12 @@ void math_greater_than(float a, float b, float /*c*/, float &result)
 }
 
 [[node]]
+void math_step(float a, float b, float /*c*/, float &result)
+{
+  result = (a >= b) ? 1.0f : 0.0f;
+}
+
+[[node]]
 void math_round(float a, float /*b*/, float /*c*/, float &result)
 {
   result = floor(a + 0.5f);

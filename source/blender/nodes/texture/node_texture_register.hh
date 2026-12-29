@@ -41,7 +41,6 @@ void register_node_type_tex_curve_vector();
 void register_node_type_tex_normal_blend();
 void register_node_type_tex_shape();
 void register_node_type_tex_random_transform();
-void register_node_type_tex_polygon();
 void register_node_type_tex_brightcontrast();
 void register_node_type_tex_separate_xyz();
 void register_node_type_tex_hue_sat();

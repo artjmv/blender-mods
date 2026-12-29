@@ -55,6 +55,7 @@ static void sh_node_math_declare(NodeDeclarationBuilder &b)
             return IFACE_("Multiplier");
           case NODE_MATH_LESS_THAN:
           case NODE_MATH_GREATER_THAN:
+          case NODE_MATH_STEP:
             return IFACE_("Threshold");
           case NODE_MATH_PINGPONG:
             return IFACE_("Scale");
@@ -378,6 +379,10 @@ NODE_SHADER_MATERIALX_BEGIN
           break;
         case NODE_MATH_GREATER_THAN:
           res = x.if_else(NodeItem::CompareOp::Greater, y, val(1.0f), val(0.0f));
+          break;
+        case NODE_MATH_STEP:
+          /* Equivalent to GLSL/OSL step(edge, x): 0 if x < edge, else 1. */
+          res = x.if_else(NodeItem::CompareOp::GreaterEq, y, val(1.0f), val(0.0f));
           break;
         case NODE_MATH_MODULO:
           res = x % y;

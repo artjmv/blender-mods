@@ -111,6 +111,7 @@ static const EnumPropertyItem rna_enum_node_math_items_data[] = {
     {NODE_MATH_MAXIMUM, "MAXIMUM", 0, "Maximum", "The maximum from A and B"},
     {NODE_MATH_LESS_THAN, "LESS_THAN", 0, "Less Than", "1 if A < B else 0"},
     {NODE_MATH_GREATER_THAN, "GREATER_THAN", 0, "Greater Than", "1 if A > B else 0"},
+    {NODE_MATH_STEP, "STEP", 0, "Step", "1 if A >= B else 0"},
     {NODE_MATH_SIGN, "SIGN", 0, "Sign", "Returns the sign of A"},
     {NODE_MATH_COMPARE, "COMPARE", 0, "Compare", "1 if (A == B) within tolerance C else 0"},
     {NODE_MATH_SMOOTH_MIN,

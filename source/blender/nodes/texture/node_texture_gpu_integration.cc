@@ -706,7 +706,7 @@ void add_node_storage_params(const bNode &node, std::vector<tex_gpu_graph::Param
         break;
       }
       case TEX_NODE_SHAPE:
-      case TEX_NODE_POLYGON: {
+      case 438: { /* Polygon node removed. */
         /* Generator nodes share #NodeTexBase for the tiling bits and the invert toggle. */
         const NodeTexBase &base = *static_cast<const NodeTexBase *>(node.storage);
         StorageHasher h;

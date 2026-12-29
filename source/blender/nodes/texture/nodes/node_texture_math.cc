@@ -159,6 +159,15 @@ static void valuefn(float *out, TexParams *p, bNode *node, bNodeStack **in, shor
       break;
     }
 
+    case NODE_MATH_STEP: {
+      if (in0 >= in1) {
+        *out = 1.0f;
+      }
+      else {
+        *out = 0.0f;
+      }
+      break;
+    }
     case NODE_MATH_GREATER_THAN: {
       if (in0 > in1) {
         *out = 1.0f;
@@ -343,6 +352,7 @@ static void node_update(bNodeTree *ntree, bNode *node)
       break;
     case NODE_MATH_LESS_THAN:
     case NODE_MATH_GREATER_THAN:
+    case NODE_MATH_STEP:
       node_sock_label(sock2, "Threshold");
       break;
     case NODE_MATH_PINGPONG:

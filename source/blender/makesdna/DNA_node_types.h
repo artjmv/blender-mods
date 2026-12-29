@@ -783,6 +783,7 @@ enum NodeMathOperation {
   NODE_MATH_SMOOTH_MIN = 38,
   NODE_MATH_SMOOTH_MAX = 39,
   NODE_MATH_FLOORED_MODULO = 40,
+  NODE_MATH_STEP = 41,
 };
 
 enum NodeVectorMathOperation {

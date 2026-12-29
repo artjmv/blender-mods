@@ -112,6 +112,8 @@ const FloatMathOperationInfo *get_float_math_operation_info(const int operation)
       RETURN_OPERATION_INFO("Less Than", "math_less_than", "float(float < float)"_ustr);
     case NODE_MATH_GREATER_THAN:
       RETURN_OPERATION_INFO("Greater Than", "math_greater_than", "float(float > float)"_ustr);
+    case NODE_MATH_STEP:
+      RETURN_OPERATION_INFO("Step", "math_step", "float(float >= float)"_ustr);
     case NODE_MATH_MODULO:
       RETURN_OPERATION_INFO("Modulo", "math_modulo", "float % float"_ustr);
     case NODE_MATH_FLOORED_MODULO:

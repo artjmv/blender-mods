@@ -235,7 +235,6 @@ class NODE_MT_texture_node_generator_base(node_add_menu.NodeMenu):
     def draw(self, _context):
         layout = self.layout
         self.node_operator(layout, "TextureNodeShape")
-        self.node_operator(layout, "TextureNodePolygon")
         self.node_operator(layout, "TextureNodeRandomTransform")
         self.node_operator(layout, "TextureNodePattern")
         self.node_operator(layout, "TextureNodePatternMaker")

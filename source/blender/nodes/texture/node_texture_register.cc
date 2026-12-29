@@ -43,7 +43,6 @@ void register_texture_nodes()
   register_node_type_tex_pattern_maker();
   register_node_type_tex_shape();
   register_node_type_tex_random_transform();
-  register_node_type_tex_polygon();
   register_node_type_tex_curve_vector();
   register_node_type_tex_normal_blend();
   register_node_type_tex_brightcontrast();

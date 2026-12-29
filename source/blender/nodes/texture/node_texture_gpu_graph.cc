@@ -66,7 +66,6 @@ constexpr int TEX_NODE_CURVE_VECTOR = 434;
 constexpr int TEX_NODE_VECTOR_ROTATE = 435;
 constexpr int TEX_NODE_SHAPE = 436;
 constexpr int TEX_NODE_NORMAL_BLEND = 437;
-constexpr int TEX_NODE_POLYGON = 438;
 constexpr int TEX_NODE_NORMAL_INTENSITY = 439;
 constexpr int TEX_NODE_LEVELS = 440;
 constexpr int TEX_NODE_PATTERN = 442;
@@ -170,7 +169,6 @@ static_assert(TEX_NODE_CURVE_VECTOR == 434);
 static_assert(TEX_NODE_VECTOR_ROTATE == 435);
 static_assert(TEX_NODE_SHAPE == 436);
 static_assert(TEX_NODE_NORMAL_BLEND == 437);
-static_assert(TEX_NODE_POLYGON == 438);
 static_assert(TEX_NODE_NORMAL_INTENSITY == 439);
 static_assert(TEX_NODE_LEVELS == 440);
 static_assert(TEX_NODE_PATTERN == 442);
@@ -465,7 +463,7 @@ OpClassInfo classify_node(const int type_id)
     case TEX_NODE_TEXTURE:
     case TEX_NODE_IMAGE:
     case TEX_NODE_SHAPE:
-    case TEX_NODE_POLYGON:
+    case 438: /* Legacy Polygon node removed. */
     case TEX_NODE_PATTERN:
     case TEX_NODE_RANDOM_TRANSFORM:
       return pointwise(true);

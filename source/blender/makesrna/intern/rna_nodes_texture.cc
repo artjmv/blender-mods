@@ -323,31 +323,6 @@ static void def_tex_random_transform(BlenderRNA * /*brna*/, rna::StructBuilder s
   p16.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
-/** Polygon generator: side count in custom2, uniform Tiling count in custom1. */
-static void def_tex_polygon(BlenderRNA * /*brna*/, rna::StructBuilder srna)
-{
-  auto p17 = srna.add_int("sides", PROP_NONE);;
-  p17.sdna("custom2");
-  p17.default_value(6);
-  p17.range(3, 64);
-  p17.label("Sides").description("Number of sides of the regular polygon");
-  p17.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p18 = srna.add_int("tiling", PROP_NONE);;
-  p18.sdna("custom1");
-  p18.default_value(1);
-  p18.range(1, 64);
-  p18.label("Tiling").description("Number of uniform cells along each axis, each with one centered polygon");
-  p18.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  srna.sdna_from("NodeTexBase", "storage");
-
-  auto p19 = srna.add_bool("invert", PROP_NONE);;
-  p19.sdna("invert", 1);
-  p19.label("Invert").description("Swap inside and outside: complement Mask and negate SDF");
-  p19.update(NC_NODE | NA_EDITED, "rna_Node_update");
-}
-
 /** Normal Blend (PBR04): blend_mode in `custom1`; per-input and per-output Normal Format
  * selectors in `custom2` bit 0 (Normal A), bit 1 (Normal B) and bit 2 (Output), 0 OpenGL +Y and
  * 1 DirectX -Y. The bit layout must match `node_texture_normal_blend_math.hh` and the GPU / Cycles
@@ -2005,7 +1980,6 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeNormalBlend", def_tex_normal_blend);
   define("TextureNode", "TextureNodeShape", def_tex_shape);
   define("TextureNode", "TextureNodeRandomTransform", def_tex_random_transform);
-  define("TextureNode", "TextureNodePolygon", def_tex_polygon);
   define("TextureNode", "TextureNodeNormalIntensity", def_tex_normal_intensity);
   define("TextureNode", "TextureNodeNormalFormatConvert", def_tex_normal_format_convert);
   define("TextureNode", "TextureNodeNormalCombine", def_tex_normal_combine);

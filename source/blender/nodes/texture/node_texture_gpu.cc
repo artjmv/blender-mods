@@ -8870,6 +8870,9 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       case NODE_MATH_GREATER_THAN:
         body += "  r = (in0 > in1) ? 1.0 : 0.0;\n";
         break;
+      case NODE_MATH_STEP:
+        body += "  r = (in0 >= in1) ? 1.0 : 0.0;\n";
+        break;
       case NODE_MATH_MODULO:
         body += "  r = (in1 == 0.0) ? 0.0 : (in0 - trunc(in0 / in1) * in1);\n";
         break;

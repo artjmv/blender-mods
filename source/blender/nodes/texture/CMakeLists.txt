@@ -74,7 +74,6 @@ set(SRC
   nodes/node_texture_output.cc
   nodes/node_texture_pattern.cc
   nodes/node_texture_pattern_maker.cc
-  nodes/node_texture_polygon.cc
   nodes/node_texture_proc.cc
   nodes/node_texture_rotate.cc
   nodes/node_texture_scale.cc
