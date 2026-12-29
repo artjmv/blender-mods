@@ -226,6 +226,14 @@ static ScatterResult evaluate(TexParams *p,
     while (grid.overlap > 0 && reach < 2 * grid.overlap - 1) {
       grid.overlap--;
     }
+    /* A large tile also reaches points from cells beyond the requested rings: with
+     * Size 6 the tile covers cells up to 5 rings away, so visiting only the requested
+     * Overlap (1) clipped it with straight rectangular edges. Ring r can contribute
+     * while 2*r-1 <= reach, so raise Overlap to cover the reach (the socket acts as a
+     * minimum). Only valid under the same uniform conditions as the prune above. */
+    const int needed = int(std::clamp(
+        std::floor((reach + 1.0f) * 0.5f), 0.0f, float(texture_tile_sampler::kMaxOverlap)));
+    grid.overlap = std::max(grid.overlap, needed);
   }
   auto place = [&](auto &cell, const auto &params, float cx, float cy) {
     float co[3] = {0, 0, p->co[2]};

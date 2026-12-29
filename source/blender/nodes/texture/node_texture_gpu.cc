@@ -6162,7 +6162,7 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     pre += "  float ts_acc_rot = 0.0;\n";
     pre += "  float ts_acc_scl = 0.0;\n";
     pre += "  float ts_acc_w = 0.0;\n";
-    /* Mirror ts_evaluate's integer order keys. Insertion sort is bounded by 9x9 cells. */
+    /* Mirror ts_evaluate's integer order keys. Insertion sort is bounded by 13x13 cells. */
     constexpr int pitch = 2 * texture_tile_sampler::kMaxOverlap + 1;
     pre += "  int ts_order[" + std::to_string(pitch * pitch) + "];\n";
     /* Mirror Scatter's conservative ring bound. Only uniform maps are valid here,
@@ -6173,6 +6173,10 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       pre += "    float reach = ts_posr + 2.0 * abs(" + vars[15] + " * " + vars[16] +
              ") + 1.415 * ts_size * max(0.0, " + vars[13] + ") + 1.0e-5;\n";
       pre += "    while (ts_ov > 0 && reach < float(2 * ts_ov - 1)) { --ts_ov; }\n";
+      /* Mirror Scatter CPU: a large tile reaches in from cells beyond the requested
+       * rings, so Overlap is a minimum raised to cover the reach (else it clips). */
+      pre += "    ts_ov = max(ts_ov, int(clamp(floor((reach + 1.0) * 0.5), 0.0, " +
+             glsl_float(float(texture_tile_sampler::kMaxOverlap)) + ")));\n";
       pre += "  }\n";
     }
     pre += "  int ts_side = 2 * ts_ov + 1;\n";
@@ -6193,14 +6197,15 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     }
     pre += "      int rnd = int(tg_rand(h.x, h.y, ts_seed, 8.0) * " + glsl_float(kOutMod) + " + 0.5);\n";
     pre += "      int key = ((1024 - ts_amount) * (y * " + std::to_string(pitch) +
-           " + x) * 100 + ts_amount * rnd) * 128 + i;\n";
+           " + x) * 100 + ts_amount * rnd) * " + std::to_string(pitch * pitch) + " + i;\n";
     pre += "      int j = i;\n";
     pre += "      while (j > 0 && ts_order[j - 1] > key) { ts_order[j] = ts_order[j - 1]; --j; }\n";
     pre += "      ts_order[j] = key;\n";
     pre += "    }\n";
     pre += "  }\n";
     pre += "  for (int ts_i = 0; ts_i < ts_count; ++ts_i) {\n";
-    pre += "      int ts_idx = ts_amount > 0 && ts_count > 1 ? ts_order[ts_i] % 128 : ts_i;\n";
+    pre += "      int ts_idx = ts_amount > 0 && ts_count > 1 ? ts_order[ts_i] % " +
+           std::to_string(pitch * pitch) + " : ts_i;\n";
     pre += "      int ts_ox = ts_idx % ts_side - ts_ov;\n";
     pre += "      int ts_oy = ts_idx / ts_side - ts_ov;\n";
     pre += "      float ts_cx = ts_bcx + float(ts_ox);\n";
@@ -7781,6 +7786,14 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         std::vector<std::string> v;
         emit_inputs(cn, "co", d, v, 0);
         d += "  vec3 nco = (co - " + v[2] + ") * " + v[1] + " + " + v[2] + ";\n";
+        if (node->custom2 == 1) {
+          /* Repeat X/Y: wrap into the base tile of this route (compute/Viewer [-1,1),
+           * material [0,1)); GLSL mod() is floor-based, so negatives wrap correctly. */
+          const float lo = material_mode() ? 0.0f : -1.0f;
+          const float period = material_mode() ? 1.0f : 2.0f;
+          d += "  nco.xy = vec2(" + glsl_float(lo) + ") + mod(nco.xy - vec2(" +
+               glsl_float(lo) + "), vec2(" + glsl_float(period) + "));\n";
+        }
         const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
         out += begin_fn(0);
         out += d;

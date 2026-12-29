@@ -38,6 +38,16 @@ static void def_tex_transform_vector(rna::StructBuilder srna, const bool scale)
 
 static void def_tex_scale(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
+  static const EnumPropertyItem sampling_items[] = {
+      {0, "CONTINUOUS", 0, "Continuous", "Sample the Color input at the scaled coordinate as-is"},
+      {1, "REPEAT_XY", 0, "Repeat X/Y", "Wrap the scaled X/Y into the base tile before sampling"},
+  };
+  auto p0 = srna.add_enum("sampling_mode", PROP_NONE);;
+  p0.sdna("custom2");
+  p0.items(sampling_items);
+  p0.default_value(0);
+  p0.label("Sampling").description("How the scaled coordinate samples the Color input");
+  p0.update(NC_NODE | NA_EDITED, "rna_Node_update");
   auto p2 = srna.add_bool("lock_proportions", PROP_NONE);;
   p2.sdna("custom1", 1);
   p2.label("Lock Proportions").description("Scale all axes by the same ratio when editing");

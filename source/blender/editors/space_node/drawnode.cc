@@ -1526,6 +1526,7 @@ static void std_node_socket_draw(
               sock->index() == 1)
           {
             draw_texture_transform_actions(*column, ptr, false);
+            column->prop(node_ptr, "sampling_mode", DEFAULT_FLAGS, IFACE_("Sampling"), ICON_NONE);
             column->prop(node_ptr,
                          "lock_proportions",
                          DEFAULT_FLAGS,

@@ -3681,6 +3681,16 @@ class TexTreeLower {
         ShaderOutput *local = vec_math(NODE_VECTOR_MATH_SUBTRACT, coord, pivot)->output("Vector");
         ShaderOutput *scaled = vec_math(NODE_VECTOR_MATH_MULTIPLY, local, s.value)->output("Vector");
         ShaderOutput *nco = vec_math(NODE_VECTOR_MATH_ADD, scaled, pivot)->output("Vector");
+        if (node.custom2 == 1) {
+          /* Repeat X/Y (material route): wrap X/Y into [0, 1), period 1; Z unchanged. */
+          ShaderOutput *qx, *qy, *qz;
+          separate_xyz(nco, qx, qy, qz);
+          auto wrap01 = [&](ShaderOutput *v) {
+            ShaderOutput *floored = math_out(NODE_MATH_FLOOR, v);
+            return math_out(NODE_MATH_SUBTRACT, v, floored);
+          };
+          nco = combine_xyz(wrap01(qx), wrap01(qy), qz);
+        }
         outs[0] = as_color(lower_input_index(node, 0, nco, allow_params));
         break;
       }

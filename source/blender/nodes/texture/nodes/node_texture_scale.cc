@@ -10,6 +10,7 @@
 
 #include "BKE_node.hh"
 
+#include "node_texture_polygon_math.hh"
 #include "node_texture_util.hh"
 
 namespace blender {
@@ -26,7 +27,7 @@ static bke::bNodeSocketTemplate outputs[] = {
     {-1, ""},
 };
 
-static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in, short thread)
+static void colorfn(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
 {
   float scale[3], new_co[3];
   TexParams np = *p;
@@ -40,6 +41,12 @@ static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in,
   sub_v3_v3v3(new_co, p->co, pivot);
   mul_v3_v3(new_co, scale);
   add_v3_v3(new_co, pivot);
+
+  if (node && node->custom2 == 1) {
+    /* Repeat X/Y: wrap into the base tile [-1, 1) (CPU/Viewer domain), period 2. */
+    new_co[0] = texture_polygon::wrap_axis(new_co[0]);
+    new_co[1] = texture_polygon::wrap_axis(new_co[1]);
+  }
 
   tex_input_rgba(out, in[0], &np, thread);
 }

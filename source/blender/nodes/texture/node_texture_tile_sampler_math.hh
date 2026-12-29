@@ -19,8 +19,13 @@ namespace texture_tile_sampler {
 
 using namespace texture_distribution;
 
-/** Maximum overlap ring radius (cells sampled in every direction). */
-constexpr int kMaxOverlap = 4;
+/** Maximum overlap ring radius (cells sampled in every direction).
+ *
+ * Sized so the largest tile (Size 8 at the default Scale Map of 1, plus full position
+ * random) is fully covered: its reach is about 12.3 local units, which needs 6 rings.
+ * Scatter auto-expands \a Overlap to that requirement; a smaller user value would clip
+ * tiles coming from cells beyond the visited rings. */
+constexpr int kMaxOverlap = 6;
 
 /** Parameters of one point evaluation. */
 struct TileSamplerParams {
@@ -222,7 +227,7 @@ TileSamplerResult ts_evaluate(const float coord_x,
    * boundaries. The low bits break ties in row order and recover the original offset.
    * Keep the fixed row pitch independent of the number of neighbors being visited. */
   constexpr int pitch = 2 * kMaxOverlap + 1;
-  static_assert(pitch * pitch <= 128);
+  static_assert(pitch * pitch <= 256);
   const int side = 2 * overlap + 1;
   const int count = side * side;
   const int amount = int(std::clamp(raw.order_random, 0.0f, 1.0f) * 1024.0f + 0.5f);
@@ -236,13 +241,13 @@ TileSamplerResult ts_evaluate(const float coord_x,
       hy = raw.tileable ? tg_wrap_int(hy, prm.amount_y) : std::clamp(hy, -kMaxCellIndex, kMaxCellIndex);
       const int random = int(tg_rand(hx, hy, prm.seed, 8.0f) * kOutMod + 0.5f);
       const int priority = (1024 - amount) * (y * pitch + x) * 100 + amount * random;
-      order[i] = priority * 128 + i;
+      order[i] = priority * (pitch * pitch) + i;
     }
     std::sort(order, order + count);
   }
 
   for (int i = 0; i < count; i++) {
-    const int offset = amount && count > 1 ? order[i] % 128 : i;
+    const int offset = amount && count > 1 ? order[i] % (pitch * pitch) : i;
     const int ox = offset % side - overlap;
     const int oy = offset / side - overlap;
     const float cell_x = base_cell_x + float(ox);
