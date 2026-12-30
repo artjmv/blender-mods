@@ -158,6 +158,10 @@ static void evaluate_impl(
         width, height, center_x, center_y, tileable, threshold, sample_at,
         tex_input_value(in[2], p, thread));
   }
+  else if (signed_mode && (node->custom2 & TEX_DT_SUBPIXEL) != 0) {
+    pixels = subpixel_contour_distance(
+        width, height, center_x, center_y, tileable, threshold, sample_at);
+  }
   else if (signed_mode) {
     pixels = texture_distance_transform::exact_signed_distance_transform_pixels(
         width, height, center_x, center_y, tileable, threshold, sample_at);

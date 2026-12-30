@@ -226,6 +226,80 @@ float exact_signed_distance_transform_pixels(const int width,
   return inside ? -pixels : pixels;
 }
 
+
+/** Refine the nearest opposite texel against contour segments in its adjacent cells. */
+template<typename Sample>
+float subpixel_contour_distance(const int width,
+                                const int height,
+                                const int x,
+                                const int y,
+                                const bool tileable,
+                                const float threshold,
+                                Sample sample_at)
+{
+  const bool inside = sample_at(x, y) > threshold;
+  int seed[2] = {-1, -1};
+  const float grid_distance = exact_distance_transform_pixels(
+      width, height, x, y, tileable, threshold, !inside, sample_at, seed);
+  if (seed[0] < 0) {
+    return inside ? -grid_distance : grid_distance;
+  }
+
+  if (tileable) {
+    seed[0] = x + wrap_index(seed[0] - x + width / 2, width) - width / 2;
+    seed[1] = y + wrap_index(seed[1] - y + height / 2, height) - height / 2;
+  }
+  float best = grid_distance * grid_distance;
+  const int corner_x[] = {0, 1, 1, 0};
+  const int corner_y[] = {0, 0, 1, 1};
+  for (int cy = seed[1] - 1; cy <= seed[1]; cy++) {
+    for (int cx = seed[0] - 1; cx <= seed[0]; cx++) {
+      if (!tileable && (cx < -1 || cx >= width || cy < -1 || cy >= height)) {
+        continue;
+      }
+      float field[4];
+      for (int i = 0; i < 4; i++) {
+        const int px = cx + corner_x[i];
+        const int py = cy + corner_y[i];
+        field[i] = sample_at(tileable ? wrap_index(px, width) : std::clamp(px, 0, width - 1),
+                             tileable ? wrap_index(py, height) : std::clamp(py, 0, height - 1)) -
+                   threshold;
+      }
+      float crossing_x[4], crossing_y[4];
+      int count = 0;
+      for (int i = 0; i < 4; i++) {
+        const int j = (i + 1) % 4;
+        if ((field[i] > 0.0f) == (field[j] > 0.0f)) {
+          continue;
+        }
+        const float t = field[i] / (field[i] - field[j]);
+        crossing_x[count] = float(cx - x + corner_x[i]) + t * (corner_x[j] - corner_x[i]);
+        crossing_y[count] = float(cy - y + corner_y[i]) + t * (corner_y[j] - corner_y[i]);
+        count++;
+      }
+      const bool alternate = count == 4 &&
+                             ((field[0] > 0.0f) ==
+                              (field[0] + field[1] + field[2] + field[3] > 0.0f));
+      for (int i = 0; i < count; i += 2) {
+        const int a = (i + int(alternate)) % 4;
+        const int b = (a + 1) % 4;
+        const float dx = crossing_x[b] - crossing_x[a];
+        const float dy = crossing_y[b] - crossing_y[a];
+        const float length_sq = dx * dx + dy * dy;
+        const float t = length_sq > 0.0f ?
+                            std::clamp(-(crossing_x[a] * dx + crossing_y[a] * dy) / length_sq,
+                                       0.0f,
+                                       1.0f) :
+                            0.0f;
+        const float px = crossing_x[a] + t * dx;
+        const float py = crossing_y[a] + t * dy;
+        best = std::min(best, px * px + py * py);
+      }
+    }
+  }
+  return (inside ? -1.0f : 1.0f) * std::sqrt(best);
+}
+
 /** Visit each offset once, stopping when the next square cannot improve the result. */
 template<typename Sample>
 float exact_distance_to_different_pixels(const int width,

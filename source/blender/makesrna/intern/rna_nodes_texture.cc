@@ -735,6 +735,12 @@ static void def_tex_distance_transform(BlenderRNA * /*brna*/, rna::StructBuilder
   p34.label("Different Value");
   p34.description("Distance to the closest pixel whose value differs from the center pixel by more than Threshold");
   p34.update(NC_NODE | NA_EDITED, "rna_Node_update");
+
+  auto subpixel = srna.add_bool("subpixel", PROP_NONE);
+  subpixel.sdna("custom2", TEX_DT_SUBPIXEL);
+  subpixel.label("Subpixel Contour").description(
+      "In signed mode, refine the distance using interpolated mask crossings");
+  subpixel.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 /** Auto Levels (MSK04): Color socket, method in `custom1` bit 0 (#eTex_AutoLevelsMethod) and
@@ -1091,14 +1097,14 @@ static void def_tex_non_uniform_blur(BlenderRNA * /*brna*/, rna::StructBuilder s
       .range(1, 16)
       .default_value(16)
       .label("Samples")
-      .description("Number of samples in the aperture")
+      .description("Number of radial samples per blade")
       .update(NC_NODE | NA_EDITED, "rna_Node_update");
   srna.add_int("blades", PROP_NONE)
       .sdna("custom2")
-      .range(3, 9)
+      .range(1, 9)
       .default_value(9)
       .label("Blades")
-      .description("Number of sides of the aperture")
+      .description("Number of directions of the blur")
       .update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 

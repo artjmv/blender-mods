@@ -25,6 +25,7 @@ static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_FLOAT, N_("Anisotropy"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_FACTOR},
     {SOCK_FLOAT, N_("Asymmetry"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_FACTOR},
     {SOCK_FLOAT, N_("Angle"), 0.0f, 0.0f, 0.0f, 0.0f, -6.283185f, 6.283185f, PROP_ANGLE},
+    {SOCK_BOOLEAN, N_("No Tiling"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
     {-1, ""},
 };
 
@@ -33,16 +34,19 @@ static bke::bNodeSocketTemplate outputs[] = {
     {-1, ""},
 };
 
-static float sample_grid(const TexEvalGridBuffer &grid, const float x, const float y, const int channel = 0)
+static float sample_grid(const TexEvalGridBuffer &grid,
+                         const float x,
+                         const float y,
+                         const bool tileable)
 {
   const int x0 = int(std::floor(x));
   const int y0 = int(std::floor(y));
   const float fx = x - float(x0);
   const float fy = y - float(y0);
   const auto read = [&](const int ix, const int iy) {
-    const int tx = texture_blur::grid_resolve(ix, grid.width, true);
-    const int ty = texture_blur::grid_resolve(iy, grid.height, true);
-    return grid.values[(size_t(ty) * grid.width + tx) * 2 + channel];
+    const int tx = texture_blur::grid_resolve(ix, grid.width, tileable);
+    const int ty = texture_blur::grid_resolve(iy, grid.height, tileable);
+    return grid.values[size_t(ty) * grid.width + tx];
   };
   const float a = read(x0, y0) * (1.0f - fx) + read(x0 + 1, y0) * fx;
   const float b = read(x0, y0 + 1) * (1.0f - fx) + read(x0 + 1, y0 + 1) * fx;
@@ -54,18 +58,14 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const int samples = std::clamp(int(node->custom1), 1, max_samples);
   const float strength = clamped_field(tex_input_value(in[2], p, thread), max_intensity);
   const float map = clamped_field(tex_input_value(in[1], p, thread), 1.0f);
-  const bool linked_map = tex_socket_is_connected(node->input_sockets()[1]);
-  if (samples == 1 || strength == 0.0f || (!linked_map && map == 0.0f)) {
+  const float radius = std::min(max_radius, map * strength * intensity_scale);
+  if (radius == 0.0f) {
     out[0] = tex_input_value(in[0], p, thread);
     return;
   }
 
   const int width = texture_blur::grid_extent(p->resolution_x);
   const int height = texture_blur::grid_extent(p->resolution_y);
-  const bNodeSocket *image_socket = node->input_sockets()[0];
-  const bNodeSocket *map_socket = node->input_sockets()[1];
-  const bool shared_input = linked_map && tex_socket_is_connected(image_socket) &&
-                            image_socket->link->fromsock == map_socket->link->fromsock;
   const TexEvalGridFill fill = [&](std::vector<float> &values) {
     for (int y = 0; y < height; y++) {
       if (tex_eval_is_cancelled()) {
@@ -77,87 +77,45 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
                        p->co[2]};
         TexParams params = *p;
         params.co = params.previewco = co;
-        const size_t index = (size_t(y) * width + x) * 2;
-        values[index] = tex_input_value(in[0], &params, thread);
-        values[index + 1] = shared_input ? values[index] : tex_input_value(in[1], &params, thread);
+        values[size_t(y) * width + x] = tex_input_value(in[0], &params, thread);
       }
     }
     return true;
   };
-  const auto grid = tex_eval_grid_get_or_local(p, node, TEX_EVAL_GRID_VALUE, width, height, 2, fill);
+  const auto grid = tex_eval_grid_get_or_local(p, node, TEX_EVAL_GRID_VALUE, width, height, 1, fill);
   if (!grid) {
     out[0] = 0.0f;
     return;
   }
 
-  const int blades = std::clamp(int(node->custom2), 3, max_blades);
+  const int blades = std::clamp(int(node->custom2), 1, max_blades);
   const float stretch = 1.0f - clamped_field(tex_input_value(in[3], p, thread), 1.0f);
   const float shift = clamped_field(tex_input_value(in[4], p, thread), 1.0f);
   const float raw_angle = tex_input_value(in[5], p, thread);
+  const bool tileable = tex_input_value(in[6], p, thread) == 0.0f;
   const float angle = std::isfinite(raw_angle) ? raw_angle : 0.0f;
   const float c = std::cos(angle);
   const float s = std::sin(angle);
   const float center_x = float(texture_blur::grid_index(p->co[0], width));
   const float center_y = float(texture_blur::grid_index(p->co[1], height));
-  const Aperture &offsets = aperture(samples, blades);
-
-  const float center = grid->values[(size_t(center_y) * width + int(center_x)) * 2];
-  const float radius = std::min(max_radius, map * strength * intensity_scale);
-  float feather = center;
-  float blend = 0.0f;
-  bool inside_edge = false;
-  if (linked_map) {
-    const float step = std::min(max_radius, strength * intensity_scale) *
-                       (feather_extent / float(feather_half_taps));
-    float map_sum = 0.0f;
-    float gray_sum = 0.0f;
-    float local_min = center;
-    for (int y = -feather_half_taps; y <= feather_half_taps; y++) {
-      for (int x = -feather_half_taps; x <= feather_half_taps; x++) {
-        const float px = center_x + float(x) * step * float(width);
-        const float py = center_y + float(y) * step * float(height);
-        const float weight = float((feather_half_taps + 1 - std::abs(x)) *
-                                   (feather_half_taps + 1 - std::abs(y)));
-        const float gray = sample_grid(*grid, px, py);
-        const float mask = shared_input ? gray : sample_grid(*grid, px, py, 1);
-        map_sum += weight * clamped_field(mask, 1.0f);
-        gray_sum += weight * gray;
-        local_min = std::min(local_min, gray);
-      }
-    }
-    feather = local_min + (gray_sum / feather_weight - local_min) * feather_gain;
-    const float map_delta = map - map_sum / feather_weight;
-    inside_edge = map_delta > 0.0f;
-    const float t = std::clamp((std::abs(map_delta) - feather_low) /
-                                   (feather_high - feather_low),
-                               0.0f,
-                               1.0f);
-    blend = t * t * (3.0f - 2.0f * t);
-  }
-  if (radius == 0.0f) {
-    out[0] = center + (feather - center) * blend;
-    return;
-  }
-  const int directions = samples * directions_per_sample;
-  float sum = 0.0f;
-  for (int i = 0; i < directions; i++) {
-    const float x = offsets[i].x + shift;
-    const float y = offsets[i].y * stretch;
+  const Aperture &offsets = aperture(blades);
+  const float center = grid->values[size_t(center_y) * width + int(center_x)];
+  float sum = center;
+  for (int blade = 0; blade < blades; blade++) {
+    const float x = offsets[blade].x + shift;
+    const float y = offsets[blade].y * stretch;
     const float dx = (c * x - s * y) * radius * float(width);
     const float dy = (s * x + c * y) * radius * float(height);
     float ray = center;
-    /* Keep the darkest value crossed by the ray so a dark joint blocks light from a
-     * neighboring shape. Annular weights integrate the area of the aperture. */
-    for (int j = 0; j < radial_samples; j++) {
-      const float t = (float(j) + 0.5f) / float(radial_samples);
-      ray = std::min(ray, sample_grid(*grid, center_x + dx * t, center_y + dy * t));
-      sum += float(2 * j + 1) * ray;
+    /* Increasing the sample count adds radial taps to each blade. Retain the lowest
+     * value along the ray so an intervening dark gap cannot light the near shape. */
+    for (int sample = 1; sample <= samples; sample++) {
+      const float t = std::sqrt(float(sample) / float(samples));
+      ray = std::min(ray, sample_grid(*grid, center_x + dx * t, center_y + dy * t, tileable));
+      sum += ray;
     }
   }
-  const float blurred = sum / float(directions * radial_samples * radial_samples);
-  /* Feather into the background without adding a bright rim inside the mask. */
-  const float edge = inside_edge ? std::min(feather, blurred) : feather;
-  out[0] = blurred + (edge - blurred) * blend;
+  out[0] = sum / float(1 + blades * samples);
 }
 
 static void exec(void *data,

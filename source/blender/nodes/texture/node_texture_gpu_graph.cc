@@ -1058,8 +1058,110 @@ Plan plan_passes(const PlanRequest &request)
     uf.unite(producer, consumer);
   }
 
-  /* Provisional passes: one per component. Only pointwise nodes are ever united, so a
-   * component is either a fused pointwise group or a single Neighborhood/Global node. */
+  /* 5b. Fusion into a Global/Neighborhood consumer: a pointwise chain feeding a socket
+   * that the consumer emitter evaluates through `read_input` (once per pixel at the
+   * center coordinate, or at texel-center neighbor coordinates), or taps at texel
+   * centers through a tap-through helper (Dilate/Erode), is compiled inside the
+   * consumer pass, reading the already-materialized textures of its own inputs, instead
+   * of materializing the chain image. Sockets sampled at fractional coordinates, and
+   * consumers with specialized single-node passes (Auto Levels, Distance Transform,
+   * Normal to Height, Flood Fill) keep the cut. Chains containing a coordinate remapper
+   * also keep the cut. */
+  auto fusible_gn_socket = [](const int type_id, const int socket) -> bool {
+    switch (type_id) {
+      case TEX_NODE_FILTER:
+        return socket == 1;
+      case TEX_NODE_WARP:
+        return socket == 2; /* Socket 1 is read at 4 neighbor texels: keep the cut. */
+      case TEX_NODE_DIRECTIONAL_WARP:
+      case TEX_NODE_MULTI_DIRECTIONAL_WARP:
+        return socket >= 1 && socket <= 3;
+      case TEX_NODE_NON_UNIFORM_BLUR:
+        return socket >= 1 && socket <= 5;
+      case TEX_NODE_SLOPE_BLUR:
+        return socket == 1; /* Read via read_input at neighbor texel centers. */
+      /* Blur is excluded: its specialized two-stage pass rounds differently from the
+       * generic single-pass emitter, so fusion would change the last bits. */
+      case TEX_NODE_DILATE_ERODE:
+        return socket == 0 || socket == 1 || socket == 2;
+      case TEX_NODE_BILATERAL_BLUR:
+        return socket == 2 || socket == 3;
+      case TEX_NODE_DIRT:
+      case TEX_NODE_EDGE_WEAR:
+        return socket >= 1 && socket <= 4;
+      case TEX_NODE_CURVATURE:
+        return socket >= 1 && socket <= 3;
+      case TEX_NODE_HEIGHT_TO_NORMAL:
+      case TEX_NODE_VALUE_TO_NORMAL:
+        return socket == 1 || socket == 2;
+      case TEX_NODE_NORMAL_TO_CURVATURE:
+        return socket == 1;
+      case TEX_NODE_VALUE_TO_AO:
+      case TEX_NODE_NORMAL_TO_AO:
+        return socket >= 1 && socket <= 3;
+      default:
+        return false;
+    }
+  };
+  for (int li = 0; li < link_count; li++) {
+    const Link &link = request.links[li];
+    if (!reachable[link.to_node]) {
+      continue;
+    }
+    const int producer = link.from_node;
+    const int consumer = link.to_node;
+    if (producer == consumer || info[producer].cls != OpClass::Pointwise) {
+      continue;
+    }
+    if (info[consumer].cls != OpClass::Global && info[consumer].cls != OpClass::Neighborhood) {
+      continue;
+    }
+    const SocketKey key{producer, link.from_socket};
+    if (edge_demand[key] != 1 || target_demand.count(key) != 0) {
+      continue; /* Shared or targeted value: materialize once and reuse. */
+    }
+    if (!fusible_gn_socket(request.nodes[consumer].type_id, link.to_socket)) {
+      continue;
+    }
+    /* The producer component must be a pure pointwise chain (no remapper, no
+     * Global/Neighborhood member already fused in) and the consumer component must not
+     * already contain a different Global/Neighborhood node. */
+    const int producer_root = uf.find(producer);
+    const int consumer_root = uf.find(consumer);
+    if (producer_root == consumer_root) {
+      continue;
+    }
+    /* Neighbor/tap sockets evaluate the chain at coordinates derived from the pixel
+     * index, which can differ by ULPs from the materialized pass center coordinates;
+     * chains reading the implicit procedural coordinate would change in the last bits.
+     * Center-coordinate sockets reuse the exact pass coordinate and are unaffected. */
+    const int consumer_type = request.nodes[consumer].type_id;
+    const bool neighbor_socket = (consumer_type == TEX_NODE_SLOPE_BLUR && link.to_socket == 1) ||
+                                 (consumer_type == TEX_NODE_DILATE_ERODE && link.to_socket == 0);
+    bool fusible = true;
+    for (int i = 0; i < node_count && fusible; i++) {
+      if (!reachable[i]) {
+        continue;
+      }
+      const int root = uf.find(i);
+      if (root == producer_root &&
+          (info[i].cls != OpClass::Pointwise || info[i].remaps_input_coords ||
+           (neighbor_socket && info[i].uses_implicit_coords))) {
+        fusible = false;
+      }
+      else if (root == consumer_root && i != consumer &&
+               (info[i].cls == OpClass::Global || info[i].cls == OpClass::Neighborhood)) {
+        fusible = false;
+      }
+    }
+    if (fusible) {
+      uf.unite(producer, consumer);
+    }
+  }
+
+  /* Provisional passes: one per component. A component is a fused pointwise group, a
+   * single Neighborhood/Global node, or a pointwise chain fused into one such consumer
+   * (section 5b). */
   std::map<int, int> root_to_pass;
   std::vector<OpClass> pass_kind;
   for (int i = 0; i < node_count; i++) {
@@ -1071,6 +1173,11 @@ Plan plan_passes(const PlanRequest &request)
       const int index = static_cast<int>(root_to_pass.size());
       root_to_pass[root] = index;
       pass_kind.push_back(info[i].cls);
+    }
+    else if (info[i].cls == OpClass::Global || info[i].cls == OpClass::Neighborhood) {
+      /* A chain fused into a Global/Neighborhood consumer (5b): the pass takes the
+       * consumer's class regardless of member index order. */
+      pass_kind[root_to_pass[root]] = info[i].cls;
     }
   }
   const int pass_count = static_cast<int>(root_to_pass.size());

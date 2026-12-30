@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "BKE_node.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_node_tree_update.hh"
 #include "CLG_log.h"
 
@@ -2398,6 +2400,25 @@ void BKE_blendfile_library_relocate(BlendfileLinkAppendContext *lapp_context,
    * etc. See #93353. */
   BKE_lib_override_library_main_operations_create(bmain, true, nullptr);
 
+  /* Socket declarations of context-dependent nodes (e.g. group instances) reference
+   * declarations owned by the IDs being reloaded. Clear them before freeing those IDs so
+   * no socket keeps a dangling declaration pointer; they are rebuilt by the node tree
+   * update at the end of this function. */
+  for (bNodeTree &ntree : bmain->nodetrees) {
+    for (bNode &node : ntree.nodes) {
+      for (bNodeSocket *socket : node.input_sockets()) {
+        if (socket->runtime != nullptr) {
+          socket->runtime->declaration = nullptr;
+        }
+      }
+      for (bNodeSocket *socket : node.output_sockets()) {
+        if (socket->runtime != nullptr) {
+          socket->runtime->declaration = nullptr;
+        }
+      }
+    }
+  }
+
   /* Remove all IDs to be reloaded from Main. */
   MainListsArray lbarray = BKE_main_lists_get(*bmain);
   int lba_idx = lbarray.size();
@@ -2511,6 +2532,14 @@ void BKE_blendfile_library_relocate(BlendfileLinkAppendContext *lapp_context,
 
   /* Update and resync liboverrides of reloaded linked data-blocks. */
   blendfile_relocate_postprocess_liboverrides(*lapp_context, new_to_old_libraries_map, reports);
+
+  /* Reloading frees the old group interfaces, while group-instance sockets in other trees still
+   * reference declarations owned by them. Tag every tree and run the update now so every socket
+   * declaration is re-resolved against the new interfaces before anything draws them. */
+  for (bNodeTree &ntree : bmain->nodetrees) {
+    BKE_ntree_update_tag_all(&ntree);
+  }
+  BKE_ntree_update(*bmain);
 
   BKE_main_collection_sync(bmain);
 }

@@ -6079,10 +6079,38 @@ std::string node_label(const bNodeTree &ntree, const bNode &node)
   return IFACE_(node.typeinfo->ui_name);
 }
 
+/* A socket's cached declaration can outlive the node declaration that owns it (e.g. when a
+ * library is reloaded and the old group interface is freed before instance sockets are
+ * rebuilt). Only trust the pointer when it is still part of the owner node's current
+ * declaration; comparing pointers does not dereference the stale one. */
+static const nodes::SocketDeclaration *current_socket_declaration(const bNodeSocket &sock)
+{
+  if (sock.runtime == nullptr || sock.runtime->declaration == nullptr) {
+    return nullptr;
+  }
+  const bNode &node = sock.owner_node();
+  if (node.runtime == nullptr || node.runtime->declaration == nullptr) {
+    return nullptr;
+  }
+  const nodes::SocketDeclaration *decl = sock.runtime->declaration;
+  const nodes::NodeDeclaration &node_decl = *node.runtime->declaration;
+  for (const nodes::SocketDeclaration *candidate : node_decl.inputs) {
+    if (candidate == decl) {
+      return decl;
+    }
+  }
+  for (const nodes::SocketDeclaration *candidate : node_decl.outputs) {
+    if (candidate == decl) {
+      return decl;
+    }
+  }
+  return nullptr;
+}
+
 std::optional<StringRefNull> node_socket_short_label(const bNodeSocket &sock)
 {
-  if (sock.runtime->declaration != nullptr) {
-    const UString short_label = sock.runtime->declaration->short_label;
+  if (const nodes::SocketDeclaration *decl = current_socket_declaration(sock)) {
+    const UString short_label = decl->short_label;
     if (!short_label.is_empty()) {
       return short_label.ref();
     }
@@ -6093,11 +6121,12 @@ std::optional<StringRefNull> node_socket_short_label(const bNodeSocket &sock)
 StringRefNull node_socket_label(const bNodeSocket &sock)
 {
   /* The node is not explicitly defined. */
-  if (sock.runtime->declaration == nullptr) {
+  const nodes::SocketDeclaration *decl = current_socket_declaration(sock);
+  if (decl == nullptr) {
     return (sock.label[0] != '\0') ? sock.label : sock.name;
   }
-  if (sock.runtime->declaration->label_fn) {
-    return (*sock.runtime->declaration->label_fn)(sock.owner_node());
+  if (decl->label_fn) {
+    return (*decl->label_fn)(sock.owner_node());
   }
   return sock.name;
 }
@@ -6105,12 +6134,12 @@ StringRefNull node_socket_label(const bNodeSocket &sock)
 const char *node_socket_translation_context(const bNodeSocket &sock)
 {
   /* The node is not explicitly defined. */
-  if (sock.runtime->declaration == nullptr) {
+  const nodes::SocketDeclaration *decl = current_socket_declaration(sock);
+  if (decl == nullptr) {
     return nullptr;
   }
 
-  const std::optional<std::string> &translation_context =
-      sock.runtime->declaration->translation_context;
+  const std::optional<std::string> &translation_context = decl->translation_context;
 
   /* Default context. */
   if (!translation_context.has_value()) {

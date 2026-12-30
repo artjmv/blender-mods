@@ -371,7 +371,11 @@ void flush_session_pending(TexProfilerSession *api)
     else {
       stat.inclusive_available = false;
     }
-    stat.shared_cost = stat.shared_cost || p.shared_cost;
+    /* shared_cost means the recorded time is not individually attributable on this
+     * node. Once a node has any individually attributed time, it is not shared. */
+    stat.shared_cost = (stat.self_ms > 0.0 || p.self_ms > 0.0) ?
+                           false :
+                           (stat.shared_cost || p.shared_cost);
     stat.evaluations += p.evaluations;
     stat.samples += p.samples;
     if (p.backend != TEX_PROF_BACKEND_UNKNOWN) {
@@ -531,7 +535,13 @@ void tex_profiler_session_end(TexProfilerSession *api,
       }
       cumulative_node_ms += stat.self_ms;
     }
+    /* cpu_ms must never exceed the real session total: node self times are a
+     * partition (or a subset, for shared/0 ms fused nodes) of the elapsed time,
+     * and wrapper/job rows carry 0 self_ms, so clamp defensively. */
     session->cpu_ms = cpu_ms > 0.0 ? cpu_ms : cumulative_node_ms;
+    if (session->cpu_ms > session->total_ms) {
+      session->cpu_ms = session->total_ms;
+    }
     if (note) {
       session->note = note;
     }
@@ -605,7 +615,7 @@ double tex_profiler_node_end(TexProfilerSession *api,
   }
   PendingNode &p = pending_node(api, key);
   p.self_ms += final_self;
-  p.shared_cost = p.shared_cost || shared_cost;
+  p.shared_cost = (p.self_ms > 0.0) ? false : (p.shared_cost || shared_cost);
   if (inclusive_available) {
     p.inclusive_ms += final_inclusive;
   }
@@ -886,8 +896,11 @@ void tex_profiler_job_event(TexProfilerSession *api,
                   (event == 4) ? TEX_PROF_STATUS_ERROR : TEX_PROF_STATUS_COMPLETED;
     api->session->active_jobs = std::max(0, api->session->active_jobs - 1);
     stat.evaluations++;
+    /* Container/wrapper row (e.g. job:OutputMaterialization): its inclusive time is
+     * the whole job, already accounted by the child node rows. Keep self_ms at 0 and
+     * mark it shared so it is excluded from cpu_ms and from cost rankings. */
     stat.inclusive_ms += ms;
-    stat.self_ms += ms;
+    stat.shared_cost = stat.self_ms <= 0.0;
     api->session->jobs++;
   }
 }
@@ -1017,6 +1030,10 @@ void tex_profiler_snapshot(TexProfilerSnapshot *r_snapshot)
     stats.push_back(&selected->nodes.at(key));
   }
   std::stable_sort(stats.begin(), stats.end(), [](const NodeStat *a, const NodeStat *b) {
+    /* Shared-cost rows have no attributable time and never outrank attributed nodes. */
+    if (a->shared_cost != b->shared_cost) {
+      return !a->shared_cost;
+    }
     if (a->inclusive_ms != b->inclusive_ms) {
       return a->inclusive_ms > b->inclusive_ms;
     }

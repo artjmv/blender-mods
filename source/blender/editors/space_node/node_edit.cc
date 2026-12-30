@@ -1666,20 +1666,47 @@ static wmOperatorStatus node_mute_exec(bContext *C, wmOperator * /*op*/)
 static wmOperatorStatus node_levels_output_invert_exec(bContext *C, wmOperator *op)
 {
   SpaceNode &snode = *CTX_wm_space_node(C);
+  Main *bmain = CTX_data_main(C);
   char node_name[64] = "";
   RNA_string_get(op->ptr, "node_name", node_name);
-  for (bNode *node : snode.edittree->all_nodes()) {
-    if (node->type_legacy == TEX_NODE_LEVELS && STREQ(node->name, node_name)) {
-      bNodeSocket *out_min_sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, 4));
-      bNodeSocket *out_max_sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, 5));
-      if (out_min_sock && out_max_sock && out_min_sock->default_value &&
-          out_max_sock->default_value)
-      {
-        float *out_min = &static_cast<bNodeSocketValueFloat *>(out_min_sock->default_value)->value;
-        float *out_max = &static_cast<bNodeSocketValueFloat *>(out_max_sock->default_value)->value;
-        std::swap(*out_min, *out_max);
-        DEG_id_tag_update(&snode.edittree->id, ID_RECALC_ALL);
-        return OPERATOR_FINISHED;
+  /* The edited tree is searched first; the top-level tree is the fallback so
+   * the button also works when the Levels node lives in the root tree while
+   * a group is being edited (and vice versa). */
+  bNodeTree *trees[] = {snode.edittree, snode.nodetree};
+  for (bNodeTree *tree : trees) {
+    if (tree == nullptr) {
+      continue;
+    }
+    for (bNode *node : tree->all_nodes()) {
+      /* Name match first; empty name (button without node_name) falls back
+       * to the active Levels node, like the texture bake operator. */
+      const bool name_match = STREQ(node->name, node_name);
+      const bool active_match = node_name[0] == '\0' && node == bke::node_get_active(*tree);
+      if (node->type_legacy == TEX_NODE_LEVELS && (name_match || active_match)) {
+        bNodeSocket *out_min_sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, 4));
+        bNodeSocket *out_max_sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, 5));
+        if (out_min_sock && out_max_sock && out_min_sock->default_value &&
+            out_max_sock->default_value)
+        {
+          float *out_min = &static_cast<bNodeSocketValueFloat *>(out_min_sock->default_value)->value;
+          float *out_max = &static_cast<bNodeSocketValueFloat *>(out_max_sock->default_value)->value;
+          std::swap(*out_min, *out_max);
+          /* Direct socket writes bypass RNA update callbacks: notify like
+           * every other node-property op, otherwise the texture preview
+           * job keeps showing the pre-invert result. Tag the top-level
+           * tree too, since the preview is generated from it when the
+           * node lives inside a group. */
+          ED_preview_kill_jobs(CTX_wm_manager(C), bmain);
+          BKE_ntree_update_tag_node_property(tree, node);
+          if (snode.nodetree != nullptr && snode.nodetree != tree) {
+            BKE_ntree_update_tag_node_property(snode.nodetree, node);
+          }
+          DEG_id_tag_update(&tree->id, ID_RECALC_ALL);
+          if (snode.nodetree != nullptr && snode.nodetree != tree) {
+            DEG_id_tag_update(&snode.nodetree->id, ID_RECALC_ALL);
+          }
+          return OPERATOR_FINISHED;
+        }
       }
     }
   }
@@ -1696,7 +1723,10 @@ void NODE_OT_levels_output_invert(wmOperatorType *ot)
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 
   rna::StructBuilder srna = ot->srna;
-  srna.add_string("node_name").label("Node Name").description("Name of the Levels node");
+  srna.add_string("node_name")
+      .label("Node Name")
+      .description("Name of the Levels node")
+      .maxlength(64);
 }
 
 /** \} */

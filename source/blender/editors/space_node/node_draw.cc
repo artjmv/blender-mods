@@ -431,15 +431,43 @@ const char *node_socket_get_label(const bNodeSocket *socket, const char *panel_l
   return translated_socket_label;
 }
 
+/* The cached socket declaration may be stale after a library reload (see
+ * `current_socket_declaration` in blenkernel node.cc). Only use it when it still belongs
+ * to the owner node's current declaration. */
+static const nodes::SocketDeclaration *current_socket_declaration(const bNodeSocket &socket)
+{
+  if (socket.runtime == nullptr || socket.runtime->declaration == nullptr) {
+    return nullptr;
+  }
+  const bNode &node = socket.owner_node();
+  if (node.runtime == nullptr || node.runtime->declaration == nullptr) {
+    return nullptr;
+  }
+  const nodes::SocketDeclaration *decl = socket.runtime->declaration;
+  const nodes::NodeDeclaration &node_decl = *node.runtime->declaration;
+  for (const nodes::SocketDeclaration *candidate : node_decl.inputs) {
+    if (candidate == decl) {
+      return decl;
+    }
+  }
+  for (const nodes::SocketDeclaration *candidate : node_decl.outputs) {
+    if (candidate == decl) {
+      return decl;
+    }
+  }
+  return nullptr;
+}
+
 const char *node_socket_get_description(const bNodeSocket *socket)
 {
-  if (socket->runtime->declaration == nullptr) {
+  const nodes::SocketDeclaration *decl = current_socket_declaration(*socket);
+  if (decl == nullptr) {
     if (socket->description[0]) {
       return TIP_(socket->description);
     }
     return nullptr;
   }
-  const nodes::SocketDeclaration &socket_decl = *socket->runtime->declaration;
+  const nodes::SocketDeclaration &socket_decl = *decl;
   if (!socket_decl.description.empty()) {
     return TIP_(socket_decl.description.c_str());
   }
@@ -456,7 +484,7 @@ static void draw_socket_layout(TreeDrawContext &tree_draw_ctx,
                                PointerRNA &socket_ptr,
                                const char *panel_label)
 {
-  const nodes::SocketDeclaration *socket_decl = socket.runtime->declaration;
+  const nodes::SocketDeclaration *socket_decl = current_socket_declaration(socket);
   const StringRefNull label = node_socket_get_label(&socket, panel_label);
   nodes::CustomSocketDrawParams params{C,
                                        layout,
