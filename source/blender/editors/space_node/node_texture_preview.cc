@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "DNA_image_types.h"
 #include "DNA_node_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
@@ -49,6 +50,7 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "ED_image.hh"
 #include "ED_node.hh"
 
 #include "node_intern.hh"
@@ -271,15 +273,7 @@ void texture_viewer_preview_request(const bContext &C,
   int node_width, node_height;
   texture_viewer_node_resolution(snode, ntree, node, node_width, node_height);
   int width, height;
-  if (ntreeTexViewerResolutionPinned(&node)) {
-    /* A pinned Viewer evaluates its branch at exactly the selected resolution and the thumbnail
-     * draws that buffer scaled to fit the node. */
-    width = node_width;
-    height = node_height;
-  }
-  else {
-    preview_thumbnail_size(node_width, node_height, node.width, width, height);
-  }
+  preview_thumbnail_size(node_width, node_height, node.width, width, height);
 
   const Scene *scene = CTX_data_scene(&C);
   const int cfra = scene != nullptr ? scene->r.cfra : 1;
@@ -313,6 +307,51 @@ void texture_viewer_preview_request(const bContext &C,
     entry->pending_key = 0;
     entry->pending_token = 0;
     entry->tree_uid = tree_uid;
+  }
+  /* Use the Viewer image as the shared result, including before an Image Editor opens it. */
+  Image *image = nullptr;
+  SpaceImage *image_space = nullptr;
+  if (CTX_wm_screen(&C)) {
+    for (const ScrArea &area : CTX_wm_screen(&C)->areabase) {
+      if (area.spacetype != SPACE_IMAGE) {
+        continue;
+      }
+      SpaceImage *space = reinterpret_cast<SpaceImage *>(area.spacedata.first());
+      if (space->image && space->image->type == IMA_TYPE_TEXTURE_VIEWER &&
+          space->image->viewer_texture == tex) {
+        image = space->image;
+        image_space = space;
+        break;
+      }
+    }
+  }
+  if (!image) {
+    image = BKE_image_ensure_texture_viewer(CTX_data_main(&C), *tex);
+  }
+  const uint64_t request = ED_texture_viewer_request(&C, image, image_space, &node, &snode);
+  if (request) {
+    key = preview_mix(key, request);
+    previews.cancel_stale_job |= entry->pending_token != 0;
+    entry->pending_key = 0;
+    entry->pending_token = 0;
+    if (entry->key != key && image->runtime->texture_viewer_request_key == request) {
+      void *lock = nullptr;
+      ImBuf *source = BKE_image_acquire_ibuf(image, nullptr, &lock);
+      ImBuf *scaled = nullptr;
+      if (source) {
+        preview_thumbnail_size(source->x, source->y, node.width, width, height);
+        scaled = IMB_scale_into_new(source, width, height, IMBScaleFilter::Box);
+      }
+      BKE_image_release_ibuf(image, source, lock);
+      if (scaled) {
+        if (entry->ibuf) {
+          IMB_freeImBuf(entry->ibuf);
+        }
+        entry->ibuf = scaled;
+        entry->key = key;
+      }
+    }
+    return;
   }
   if (entry->key == key) {
     entry->pending_key = 0;

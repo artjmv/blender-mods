@@ -21,6 +21,8 @@
 
 #include "RNA_access.hh"
 
+#include "UI_resources.hh"
+
 namespace blender {
 
 static void copy_stack(bNodeStack *to, bNodeStack *from)
@@ -157,6 +159,7 @@ void register_node_type_tex_group()
    * to the shared #NODE_GROUP integer type id. */
 
   bke::node_type_base_custom(ntype, "TextureNodeGroup", "Group", "GROUP", NODE_CLASS_GROUP);
+  ntype.ui_icon = ICON_NODETREE;
   ntype.enum_name_legacy = "GROUP";
   ntype.type_legacy = NODE_GROUP;
   ntype.poll = tex_node_poll_default;

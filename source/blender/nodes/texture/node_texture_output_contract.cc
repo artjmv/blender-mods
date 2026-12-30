@@ -102,6 +102,9 @@ bool node_is_tileable(const bNode &node)
   if (node.type_legacy == TEX_NODE_GPU_TEST) {
     return (node.custom1 & 1) != 0;
   }
+  if (node.type_legacy == TEX_NODE_NON_UNIFORM_BLUR) {
+    return true;
+  }
   if (node.type_legacy == TEX_NODE_PATTERN_MAKER) {
     /* The cell grid wraps every cell-local coordinate, so the output is always periodic. */
     return true;
@@ -122,8 +125,6 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_CURVATURE ||
       node.type_legacy == TEX_NODE_NORMAL_TO_CURVATURE ||
       node.type_legacy == TEX_NODE_FLOOD_FILL ||
-      node.type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
-      node.type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT ||
       node.type_legacy == TEX_NODE_SCATTER)
   {
     /* Tileable flag stored in `custom2` with the same bit layout as the modern nodes. */

@@ -124,9 +124,6 @@ bool node_is_color_source(const bNode &node)
 bool node_is_data_source(const bNode &node)
 {
   switch (node.type_legacy) {
-    /* Random color IDs per region: a data map stored in RGBA. */
-    case TEX_NODE_FLOOD_FILL_RANDOM_COLOR:
-      return true;
     /* Constant literals are standalone values, not color maps. */
     case TEX_NODE_CONST_BOOLEAN:
     case TEX_NODE_CONST_COLOR:

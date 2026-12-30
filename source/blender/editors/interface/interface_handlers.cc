@@ -19,6 +19,7 @@
 
 #include "DNA_brush_types.h"
 #include "DNA_curveprofile_types.h"
+#include "DNA_node_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
 
@@ -8935,6 +8936,148 @@ static bool numedit_but_HISTOGRAM(Button *but, HandleButtonData *data, int mx, i
   return changed;
 }
 
+
+/* Levels histogram: dragsel stores handle+1 (1=in_min, 2=gamma, 3=in_max, 4=out_min, 5=out_max). */
+static float *levels_socket_value_ptr(bNode *node, const int index)
+{
+  bNodeSocket *sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, index));
+  return (sock != nullptr && sock->default_value != nullptr) ?
+             &static_cast<bNodeSocketValueFloat *>(sock->default_value)->value :
+             nullptr;
+}
+
+static bool numedit_but_LEVELSHISTOGRAM(Button *but, HandleButtonData *data, const int mx)
+{
+  bNode *node = reinterpret_cast<bNode *>(but->poin);
+  float *in_min = levels_socket_value_ptr(node, 1);
+  float *in_max = levels_socket_value_ptr(node, 2);
+  float *gamma = levels_socket_value_ptr(node, 3);
+  float *out_min = levels_socket_value_ptr(node, 4);
+  float *out_max = levels_socket_value_ptr(node, 5);
+  if (in_min == nullptr || in_max == nullptr || gamma == nullptr || out_min == nullptr ||
+      out_max == nullptr)
+  {
+    return false;
+  }
+  const float width = float(BLI_rctf_size_x(&but->rect));
+  if (width <= 0.0f) {
+    return false;
+  }
+  const float fx = std::clamp((mx - but->rect.xmin) / width, 0.0f, 1.0f);
+  const int handle = data->dragsel - 1;
+  switch (handle) {
+    case 0:
+      *in_min = std::min(fx, *in_max);
+      break;
+    case 1: {
+      const float span = *in_max - *in_min;
+      if (span == 0.0f) {
+        return false;
+      }
+      const float frac = std::clamp((fx - *in_min) / span, 0.01f, 0.99f);
+      *gamma = std::clamp(logf(0.5f) / logf(frac), 0.001f, 10.0f);
+      break;
+    }
+    case 2:
+      *in_max = std::max(fx, *in_min);
+      break;
+    case 3:
+      *out_min = std::min(fx, *out_max);
+      break;
+    case 4:
+      *out_max = std::max(fx, *out_min);
+      break;
+    default:
+      return false;
+  }
+  data->draglastx = mx;
+  return true;
+}
+
+static int do_but_LEVELSHISTOGRAM(
+    bContext *C, Block *block, Button *but, HandleButtonData *data, const wmEvent *event)
+{
+  bNode *node = reinterpret_cast<bNode *>(but->poin);
+  /* Value Scan/Range: feedback ramp is read-only; their sliders drive it. */
+  if (STREQ(node->idname, "TextureNodeValueScan") || STREQ(node->idname, "TextureNodeValueRange")) {
+    return WM_UI_HANDLER_CONTINUE;
+  }
+  int mx = event->xy[0];
+  int my = event->xy[1];
+  window_to_block(data->region, block, &mx, &my);
+
+  if (data->state == BUTTON_STATE_HIGHLIGHT) {
+    if (event->type == LEFTMOUSE && event->val == KM_PRESS) {
+      float *in_min = levels_socket_value_ptr(node, 1);
+      float *in_max = levels_socket_value_ptr(node, 2);
+      float *gamma = levels_socket_value_ptr(node, 3);
+      float *out_min = levels_socket_value_ptr(node, 4);
+      float *out_max = levels_socket_value_ptr(node, 5);
+      if (in_min == nullptr || in_max == nullptr || gamma == nullptr || out_min == nullptr ||
+          out_max == nullptr)
+      {
+        return WM_UI_HANDLER_CONTINUE;
+      }
+      const float width = float(BLI_rctf_size_x(&but->rect));
+      const float height = float(BLI_rctf_size_y(&but->rect));
+      const auto x_pix = [&but, width](const float v) {
+        return but->rect.xmin + std::clamp(v, 0.0f, 1.0f) * width;
+      };
+      const float span = *in_max - *in_min;
+      const float gamma_pos = (span == 0.0f) ? *in_min :
+                                               *in_min + span * powf(0.5f, *gamma > 0.0f ? *gamma : 1.0f);
+      /* Top handles live in the top margin, bottom ones in the bottom margin;
+       * clicks on the bar itself may grab the nearest handle of either row. */
+      const bool top_zone = my > but->rect.ymin + height * 0.71f;
+      const bool bottom_zone = my < but->rect.ymin + height * 0.29f;
+      const float cand[5] = {x_pix(*in_min), x_pix(gamma_pos), x_pix(*in_max), x_pix(*out_min), x_pix(*out_max)};
+      const int first = bottom_zone ? 3 : 0;
+      const int last = top_zone ? 2 : 4;
+      int best = -1;
+      float best_dist = std::max(14.0f, height * 0.30f);
+      for (int i = first; i <= last; i++) {
+        const float dist = std::abs(cand[i] - float(mx));
+        if (dist < best_dist) {
+          best_dist = dist;
+          best = i;
+        }
+      }
+      if (best == -1) {
+        return WM_UI_HANDLER_CONTINUE;
+      }
+      data->dragsel = best + 1;
+      data->dragstartx = mx;
+      data->dragstarty = my;
+      data->draglastx = mx;
+      data->draglasty = my;
+      button_activate_state(C, but, BUTTON_STATE_NUM_EDITING);
+      if (numedit_but_LEVELSHISTOGRAM(but, data, mx)) {
+        numedit_apply(C, block, but, data);
+      }
+      return WM_UI_HANDLER_BREAK;
+    }
+  }
+  else if (data->state == BUTTON_STATE_NUM_EDITING) {
+    if (event->type == EVT_ESCKEY && event->val == KM_PRESS) {
+      data->cancel = true;
+      data->escapecancel = true;
+      button_activate_state(C, but, BUTTON_STATE_EXIT);
+    }
+    else if (event->type == MOUSEMOVE) {
+      if (mx != data->draglastx || my != data->draglasty) {
+        if (numedit_but_LEVELSHISTOGRAM(but, data, mx)) {
+          numedit_apply(C, block, but, data);
+        }
+      }
+    }
+    else if (event->type == LEFTMOUSE && event->val == KM_RELEASE) {
+      button_activate_state(C, but, BUTTON_STATE_EXIT);
+    }
+    return WM_UI_HANDLER_BREAK;
+  }
+  return WM_UI_HANDLER_CONTINUE;
+}
+
 static int do_but_HISTOGRAM(
     bContext *C, Block *block, Button *but, HandleButtonData *data, const wmEvent *event)
 {
@@ -9365,6 +9508,9 @@ static int do_button(bContext *C, Block *block, Button *but, const wmEvent *even
       break;
     case ButtonType::CurveProfile:
       retval = do_but_CURVEPROFILE(C, block, but, data, event);
+      break;
+    case ButtonType::LevelsHistogram:
+      retval = do_but_LEVELSHISTOGRAM(C, block, but, data, event);
       break;
     case ButtonType::HsvCube:
       retval = do_but_HSVCUBE(C, block, but, data, event);
@@ -9819,7 +9965,11 @@ static void button_activate_init(bContext *C,
   copy_v2_fl(data->ungrab_mval, FLT_MAX);
 #endif
 
-  if (ELEM(but->type, ButtonType::Curve, ButtonType::CurveProfile, ButtonType::SearchMenu)) {
+  if (ELEM(but->type,
+           ButtonType::Curve,
+           ButtonType::CurveProfile,
+           ButtonType::LevelsHistogram,
+           ButtonType::SearchMenu)) {
     /* XXX curve is temp */
   }
   else {

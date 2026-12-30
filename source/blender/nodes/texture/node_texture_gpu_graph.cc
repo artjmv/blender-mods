@@ -73,6 +73,7 @@ constexpr int TEX_NODE_NORMAL_COMBINE = 443;
 constexpr int TEX_NODE_VALUE_SCAN = 444;
 constexpr int TEX_NODE_RANDOM_TRANSFORM = 445;
 constexpr int TEX_NODE_VALUE_RANGE = 446;
+constexpr int TEX_NODE_VALUE_SELECT = 487;
 constexpr int TEX_NODE_HEIGHT_BLEND = 447;
 constexpr int TEX_NODE_GPU_TEST = 448;
 constexpr int TEX_NODE_BLUR = 449;
@@ -84,6 +85,7 @@ constexpr int TEX_NODE_DIRECTIONAL_WARP = 455;
 constexpr int TEX_NODE_SCATTER = 457;
 constexpr int TEX_NODE_MULTI_DIRECTIONAL_WARP = 458;
 constexpr int TEX_NODE_SLOPE_BLUR = 459;
+constexpr int TEX_NODE_NON_UNIFORM_BLUR = 488;
 constexpr int TEX_NODE_DISTANCE_TRANSFORM = 460;
 constexpr int TEX_NODE_FLOOD_FILL = 461;
 constexpr int TEX_NODE_AUTO_LEVELS = 463;
@@ -107,8 +109,6 @@ constexpr int TEX_NODE_CONST_VALUE = 484;
 constexpr int TEX_NODE_CONST_VECTOR = 485;
 constexpr int TEX_NODE_TEXTURE_RESOLUTION = 486;
 constexpr int TEX_NODE_DIRT = 467;
-constexpr int TEX_NODE_FLOOD_FILL_RANDOM_COLOR = 465;
-constexpr int TEX_NODE_FLOOD_FILL_GRADIENT = 466;
 constexpr int TEX_NODE_PROC = 500;
 constexpr int TEX_NODE_PROC_MAX = 600;
 constexpr int TEX_NODE_MODERN_FIRST = 601;
@@ -176,6 +176,7 @@ static_assert(TEX_NODE_NORMAL_COMBINE == 443);
 static_assert(TEX_NODE_VALUE_SCAN == 444);
 static_assert(TEX_NODE_RANDOM_TRANSFORM == 445);
 static_assert(TEX_NODE_VALUE_RANGE == 446);
+static_assert(TEX_NODE_VALUE_SELECT == 487);
 static_assert(TEX_NODE_HEIGHT_BLEND == 447);
 static_assert(TEX_NODE_GPU_TEST == 448);
 static_assert(TEX_NODE_BLUR == 449);
@@ -193,8 +194,6 @@ static_assert(TEX_NODE_AUTO_LEVELS == 463);
 static_assert(TEX_NODE_DIRT == 467);
 static_assert(TEX_NODE_CURVATURE == 475);
 static_assert(TEX_NODE_NORMAL_TO_CURVATURE == 476);
-static_assert(TEX_NODE_FLOOD_FILL_RANDOM_COLOR == 465);
-static_assert(TEX_NODE_FLOOD_FILL_GRADIENT == 466);
 static_assert(TEX_NODE_PATTERN_MAKER == 469);
 static_assert(TEX_NODE_HEIGHT_TO_NORMAL == 470);
 static_assert(TEX_NODE_VALUE_TO_AO == 471);
@@ -497,6 +496,7 @@ OpClassInfo classify_node(const int type_id)
     case TEX_NODE_NORMAL_COMBINE:
     case TEX_NODE_VALUE_SCAN:
     case TEX_NODE_VALUE_RANGE:
+    case TEX_NODE_VALUE_SELECT:
     case TEX_NODE_HEIGHT_BLEND:
     case TEX_NODE_TEXTURE_RESOLUTION:
       return pointwise(false);
@@ -598,6 +598,7 @@ OpClassInfo classify_node(const int type_id)
     /* Slope Blur (WRP04): iterative bilinear Color samples along the Slope gradient direction,
      * combined channel-wise. Like Warp (WRP01) it is a Global pass without halo that reads
      * Slope neighbor taps and samples the materialized Color image whole. */
+    case TEX_NODE_NON_UNIFORM_BLUR:
     case TEX_NODE_SLOPE_BLUR: {
       OpClassInfo info;
       info.cls = OpClass::Global;
@@ -630,22 +631,8 @@ OpClassInfo classify_node(const int type_id)
      * deterministic color per region ID and Seed, with Background for background pixels. Mask,
      * Seed and Background can be read over the whole image, so it is a Global pass. The GPU
      * evaluator reuses the REG01 label propagation and maps labels in its final stage. */
-    case TEX_NODE_FLOOD_FILL_RANDOM_COLOR: {
-      OpClassInfo info;
-      info.cls = OpClass::Global;
-      info.radius = RADIUS_NONE;
-      return info;
-    }
-
     /* Flood Fill to Gradient (REG03): reuses the REG01 connected-component labels and adds
      * local periodic per-region gradient mapping (Angle, Seed variation, Invert property). */
-    case TEX_NODE_FLOOD_FILL_GRADIENT: {
-      OpClassInfo info;
-      info.cls = OpClass::Global;
-      info.radius = RADIUS_NONE;
-      return info;
-    }
-
     /* Auto Levels (MSK04): global minimum/maximum reduction of the input image, either by
      * luminance or per RGB channel, followed by normalization. Color is read over the whole
      * image (materialized without halo), so it is a Global pass. The GPU evaluator runs three

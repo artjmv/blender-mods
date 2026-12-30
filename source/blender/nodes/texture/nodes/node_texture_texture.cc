@@ -108,6 +108,7 @@ void register_node_type_tex_texture()
   bke::node_type_socket_templates(&ntype, inputs, outputs);
   ntype.exec_fn = exec;
   ntype.flag |= NODE_PREVIEW;
+  ntype.poll = tex_node_poll_hidden;
 
   bke::node_register_type(ntype);
 }

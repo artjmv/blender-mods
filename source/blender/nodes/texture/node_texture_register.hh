@@ -30,6 +30,7 @@ void register_node_type_tex_levels();
 void register_node_type_tex_auto_levels();
 void register_node_type_tex_value_scan();
 void register_node_type_tex_value_range();
+void register_node_type_tex_value_select();
 void register_node_type_tex_height_blend();
 void register_node_type_tex_height_to_normal();
 void register_node_type_tex_value_to_normal();
@@ -101,13 +102,12 @@ void register_node_type_tex_curvature();
 void register_node_type_tex_normal_to_curvature();
 void register_node_type_tex_normal_to_ao();
 void register_node_type_tex_flood_fill();
-void register_node_type_tex_flood_fill_random_color();
-void register_node_type_tex_flood_fill_gradient();
 void register_node_type_tex_filter();
 void register_node_type_tex_warp();
 void register_node_type_tex_directional_warp();
 void register_node_type_tex_multi_directional_warp();
 void register_node_type_tex_slope_blur();
+void register_node_type_tex_non_uniform_blur();
 void register_node_type_tex_scatter();
 
 }  // namespace blender

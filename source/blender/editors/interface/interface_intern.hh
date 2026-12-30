@@ -583,6 +583,11 @@ struct ButtonCurveProfile : public Button {
   CurveProfile *edit_profile = nullptr;
 };
 
+/** Derived struct for #ButtonType::LevelsHistogram. `poin` is the `bNode`. */
+struct ButtonLevelsHistogram : public Button {
+  int active_handle = -1;
+};
+
 /** Derived struct for #ButtonType::Curve. */
 struct ButtonCurveMapping : public Button {
   CurveMapping *edit_cumap = nullptr;
@@ -1365,6 +1370,7 @@ void draw_but_CURVE(ARegion *region, Button *but, const uiWidgetColors *wcol, co
 /**
  * Draws the curve profile widget. Somewhat similar to draw_but_CURVE.
  */
+void draw_but_LEVELSHISTOGRAM(ARegion *region, Button *but, const uiWidgetColors *wcol, const rcti *rect);
 void draw_but_CURVEPROFILE(ARegion *region,
                            Button *but,
                            const uiWidgetColors *wcol,

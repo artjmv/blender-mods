@@ -1660,6 +1660,51 @@ static wmOperatorStatus node_mute_exec(bContext *C, wmOperator * /*op*/)
   return OPERATOR_FINISHED;
 }
 
+
+/* Texture Levels (Invert button): swap Output Min / Output Max of the Levels node. */
+
+static wmOperatorStatus node_levels_output_invert_exec(bContext *C, wmOperator *op)
+{
+  SpaceNode &snode = *CTX_wm_space_node(C);
+  char node_name[64] = "";
+  RNA_string_get(op->ptr, "node_name", node_name);
+  for (bNode *node : snode.edittree->all_nodes()) {
+    if (node->type_legacy == TEX_NODE_LEVELS && STREQ(node->name, node_name)) {
+      bNodeSocket *out_min_sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, 4));
+      bNodeSocket *out_max_sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, 5));
+      if (out_min_sock && out_max_sock && out_min_sock->default_value &&
+          out_max_sock->default_value)
+      {
+        float *out_min = &static_cast<bNodeSocketValueFloat *>(out_min_sock->default_value)->value;
+        float *out_max = &static_cast<bNodeSocketValueFloat *>(out_max_sock->default_value)->value;
+        std::swap(*out_min, *out_max);
+        DEG_id_tag_update(&snode.edittree->id, ID_RECALC_ALL);
+        return OPERATOR_FINISHED;
+      }
+    }
+  }
+  return OPERATOR_CANCELLED;
+}
+
+void NODE_OT_levels_output_invert(wmOperatorType *ot)
+{
+  ot->name = "Invert Levels Output";
+  ot->description = "Swap Output Min and Output Max of the Levels node";
+  ot->idname = "NODE_OT_levels_output_invert";
+  ot->exec = node_levels_output_invert_exec;
+  ot->poll = ED_operator_node_editable;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  rna::StructBuilder srna = ot->srna;
+  srna.add_string("node_name").label("Node Name").description("Name of the Levels node");
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Node Mute Operator
+ * \{ */
+
 void NODE_OT_mute_toggle(wmOperatorType *ot)
 {
   /* identifiers */

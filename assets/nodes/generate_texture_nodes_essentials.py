@@ -4549,7 +4549,686 @@ HEART_SDF = {'catalog_id': '50b737f5-5d7b-48cf-9932-9f5919a3aeb3',
  'tree_type': 'TextureNodeTree'}
 ARROW_SDF = {'name': 'Arrow SDF', 'tree_type': 'TextureNodeTree', 'catalog_id': '50b737f5-5d7b-48cf-9932-9f5919a3aeb3', 'description': 'Arrow signed distance field (SDF): mask [0,1] and signed distance [-1,1] (shape positive inside) of an arrow made of a rectangle shaft and triangular head, with Scale, Size X/Y, Rotation and Offset X/Y.', 'interface': [{'name': 'Mask [0,1]', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}, {'name': 'SDF [-1, 1]', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}, {'name': 'Softness', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.07999999821186066}, {'name': 'Scale', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 1.0}, {'name': 'Size X', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.699999988079071}, {'name': 'Size Y', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.699999988079071}, {'name': 'Rotation', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}, {'name': 'Offset X', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}, {'name': 'Offset Y', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}], 'nodes': [{'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [-581.5447998046875, -317.4742126464844], 'output_defaults': {'0': 0.07999999821186066, '1': 1.0, '2': 0.699999988079071, '3': 0.699999988079071, '4': 0.0, '5': 0.0, '6': 0.0}}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [6223.31982421875, -322.1340026855469], 'props': {'is_active_output': True}, 'input_defaults': {'0': 0.0, '1': 0.0}}, {'name': 'UV', 'bl_idname': 'TextureNodeUVMap', 'label': '', 'location': [30.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'output_defaults': {'0': [0.0, 0.0, 0.0]}}, {'name': 'Tile UV', 'bl_idname': 'TextureNodeVectorMath', 'label': '', 'location': [198.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'operation': 'FRACTION', 'input_defaults': {'0': [0.0, 0.0, 0.0], '1': [0.0, 0.0, 0.0], '2': [0.0, 0.0, 0.0], '3': 1.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0], '1': 0.0}}, {'name': 'Separate UV', 'bl_idname': 'TextureNodeSeparateXYZ', 'label': '', 'location': [366.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'input_defaults': {'0': [0.0, 0.0, 0.0]}, 'output_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}}, {'name': 'c-c', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.4552001953125, -36.474212646484375], 'parent': '02 Shaft', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.3199999928474426, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '|c-c|', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.4552001953125, -36.474212646484375], 'parent': '02 Shaft', 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'q', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [366.4552001953125, -36.474212646484375], 'parent': '02 Shaft', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.3199999928474426, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'c-c.001', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.4552001953125, -256.4742126464844], 'parent': '02 Shaft', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '|c-c|.001', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.4552001953125, -256.4742126464844], 'parent': '02 Shaft', 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'q.001', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [366.4552001953125, -256.4742126464844], 'parent': '02 Shaft', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.09000000357627869, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'max(q)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.4552001953125, -36.474212646484375], 'parent': '02 Shaft', 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'in', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.455322265625, -36.474212646484375], 'parent': '02 Shaft', 'operation': 'MINIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'qx+', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.4552001953125, -256.4742126464844], 'parent': '02 Shaft', 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'qy+', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.4552001953125, -476.4742431640625], 'parent': '02 Shaft', 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'px2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.455322265625, -256.4742126464844], 'parent': '02 Shaft', 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'py2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.455322265625, -476.4742431640625], 'parent': '02 Shaft', 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'l2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [870.455322265625, -36.474212646484375], 'parent': '02 Shaft', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'len', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1038.455322265625, -36.474212646484375], 'parent': '02 Shaft', 'operation': 'SQRT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'rect d', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1206.455322265625, -36.474212646484375], 'parent': '02 Shaft', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'union', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'MINIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'd/2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [366.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 2.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '|s|', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '1+|s|', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 1.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 's/(1+|s|)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [870.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'SDF out', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1038.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': -0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'soft_safe', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.455322265625, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 9.999999747378752e-05, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'd/soft', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [366.455078125, -256.4742126464844], 'parent': '04 Union SDF Mask', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 't raw', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.455078125, -256.4742126464844], 'parent': '04 Union SDF Mask', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '2t-1', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.455078125, -256.4742126464844], 'parent': '04 Union SDF Mask', 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 2.0, '2': -1.0}, 'output_defaults': {'0': 0.0}}, {'name': '|u|', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [870.455078125, -256.4742126464844], 'parent': '04 Union SDF Mask', 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '1+|u|', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1038.455078125, -256.4742126464844], 'parent': '04 Union SDF Mask', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 1.0, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'u/(1+|u|)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1206.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '*.5', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1374.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'tsoft', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1542.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 1.0, '2': 0.5}, 'output_defaults': {'0': 0.0}}, {'name': 't*t', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1710.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '3-.5t', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1710.455078125, -256.4742126464844], 'parent': '04 Union SDF Mask', 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': -0.5, '2': 3.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Mask', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1878.455078125, -36.474212646484375], 'parent': '04 Union SDF Mask', 'operation': 'MULTIPLY', 'use_clamp': True, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Rot dx', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Rot dy', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.4552001953125, -256.4742126464844], 'parent': '01 Coordinates', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'cos(Rotation)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.4552001953125, -256.4742126464844], 'parent': '01 Coordinates', 'operation': 'COSINE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'sin(Rotation)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.4552001953125, -476.4742431640625], 'parent': '01 Coordinates', 'operation': 'SINE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'cos*dx', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'sin*dy', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.4552001953125, -256.4742126464844], 'parent': '01 Coordinates', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Rot qx', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [870.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'sin*dx', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.4552001953125, -476.4742431640625], 'parent': '01 Coordinates', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'cos*dy', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.4552001953125, -696.4742431640625], 'parent': '01 Coordinates', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Rot qy', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [870.4552001953125, -256.4742126464844], 'parent': '01 Coordinates', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Rot x', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1038.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Rot y', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1038.4552001953125, -256.4742126464844], 'parent': '01 Coordinates', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Scale*SizeX', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.4552001953125, -696.4742431640625], 'parent': '01 Coordinates', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Scale*SizeY', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.4552001953125, -916.4742431640625], 'parent': '01 Coordinates', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'rx-.5', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1206.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '(rx-.5)/(Scale*SizeX)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1374.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Final x', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1542.4552001953125, -36.474212646484375], 'parent': '01 Coordinates', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'ry-.5', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1206.4552001953125, -256.4742126464844], 'parent': '01 Coordinates', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '(ry-.5)/(Scale*SizeY)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1374.4552001953125, -256.4742126464844], 'parent': '01 Coordinates', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Final y', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1542.4552001953125, -256.4742126464844], 'parent': '01 Coordinates', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP wx0', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.455322265625, -36.474212646484375], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.550000011920929, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP wy0', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.455322265625, -256.4742126464844], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.18000000715255737, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP ex*wy0', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.455322265625, -36.474212646484375], 'parent': '03 Head', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP ey*wx0', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.455322265625, -256.4742126464844], 'parent': '03 Head', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.6399999856948853, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP cr0', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [366.455322265625, -36.474212646484375], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP d0', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.455322265625, -36.474212646484375], 'parent': '03 Head', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.6399999856948853, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP wx1', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.455322265625, -476.4742431640625], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.550000011920929, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP wy1', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.455322265625, -696.4742431640625], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.8199999928474426, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP ex*wy1', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.455322265625, -476.4742431640625], 'parent': '03 Head', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.3700000047683716, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP ey*wx1', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.455322265625, -696.4742431640625], 'parent': '03 Head', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': -0.3199999928474426, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP cr1', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [366.455322265625, -256.4742126464844], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP d1', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.455322265625, -256.4742126464844], 'parent': '03 Head', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.4891829788684845, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP wx2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.455322265625, -916.4742431640625], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.9200000166893005, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP wy2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.455322265625, -1136.4742431640625], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP ex*wy2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.455322265625, -916.4742431640625], 'parent': '03 Head', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': -0.3700000047683716, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP ey*wx2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [198.455322265625, -1136.4742431640625], 'parent': '03 Head', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': -0.3199999928474426, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP cr2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [366.455322265625, -476.4742431640625], 'parent': '03 Head', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP d2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [534.455322265625, -476.4742431640625], 'parent': '03 Head', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.4891829788684845, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP max01', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [702.455322265625, -36.474212646484375], 'parent': '03 Head', 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'HP head d', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [870.455322265625, -36.474212646484375], 'parent': '03 Head', 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '01 Coordinates', 'bl_idname': 'NodeFrame', 'label': '01 Coordinates', 'location': [-312.0, -41.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': '02 Shaft', 'bl_idname': 'NodeFrame', 'label': '02 Shaft', 'location': [1440.0, -41.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': '03 Head', 'bl_idname': 'NodeFrame', 'label': '03 Head', 'location': [2856.0, -41.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': '04 Union SDF Mask', 'bl_idname': 'NodeFrame', 'label': '04 Union SDF Mask', 'location': [3936.0, -41.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Mask clamped [0,1]', 'bl_idname': 'TextureNodeClamp', 'label': '', 'location': [5903.31982421875, -442.1340026855469], 'input_defaults': {'0': 1.0, '1': 0.0, '2': 1.0}, 'output_defaults': {'0': 0.0}}, {'name': 'SDF x2 [-1,1]', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [6043.31982421875, -582.134033203125], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 2.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Center X = .5+Offset X', 'bl_idname': 'TextureNodeMath', 'label': 'Center X = .5+Offset X', 'location': [430.0, -150.0], 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Center Y = .5+Offset Y', 'bl_idname': 'TextureNodeMath', 'label': 'Center Y = .5+Offset Y', 'location': [430.0, -370.0], 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}], 'links': [['UV', 0, 'Tile UV', 0], ['Tile UV', 0, 'Separate UV', 0], ['c-c', 0, '|c-c|', 0], ['|c-c|', 0, 'q', 0], ['c-c.001', 0, '|c-c|.001', 0], ['|c-c|.001', 0, 'q.001', 0], ['q', 0, 'max(q)', 0], ['q.001', 0, 'max(q)', 1], ['max(q)', 0, 'in', 0], ['q', 0, 'qx+', 0], ['q.001', 0, 'qy+', 0], ['qx+', 0, 'px2', 0], ['qx+', 0, 'px2', 1], ['qy+', 0, 'py2', 0], ['qy+', 0, 'py2', 1], ['px2', 0, 'l2', 0], ['py2', 0, 'l2', 1], ['l2', 0, 'len', 0], ['in', 0, 'rect d', 0], ['len', 0, 'rect d', 1], ['rect d', 0, 'union', 0], ['union', 0, 'd/2', 0], ['d/2', 0, '|s|', 0], ['|s|', 0, '1+|s|', 0], ['d/2', 0, 's/(1+|s|)', 0], ['1+|s|', 0, 's/(1+|s|)', 1], ['s/(1+|s|)', 0, 'SDF out', 0], ['Group Input', 0, 'soft_safe', 0], ['union', 0, 'd/soft', 0], ['soft_safe', 0, 'd/soft', 1], ['d/soft', 0, 't raw', 1], ['t raw', 0, '2t-1', 0], ['2t-1', 0, '|u|', 0], ['|u|', 0, '1+|u|', 1], ['2t-1', 0, 'u/(1+|u|)', 0], ['1+|u|', 0, 'u/(1+|u|)', 1], ['u/(1+|u|)', 0, '*.5', 0], ['*.5', 0, 'tsoft', 0], ['tsoft', 0, 't*t', 0], ['tsoft', 0, 't*t', 1], ['tsoft', 0, '3-.5t', 0], ['t*t', 0, 'Mask', 0], ['3-.5t', 0, 'Mask', 1], ['Separate UV', 0, 'Rot dx', 0], ['Separate UV', 1, 'Rot dy', 0], ['Group Input', 4, 'cos(Rotation)', 0], ['Group Input', 4, 'sin(Rotation)', 0], ['cos(Rotation)', 0, 'cos*dx', 0], ['Rot dx', 0, 'cos*dx', 1], ['sin(Rotation)', 0, 'sin*dy', 0], ['Rot dy', 0, 'sin*dy', 1], ['cos*dx', 0, 'Rot qx', 0], ['sin*dy', 0, 'Rot qx', 1], ['sin(Rotation)', 0, 'sin*dx', 0], ['Rot dx', 0, 'sin*dx', 1], ['cos(Rotation)', 0, 'cos*dy', 0], ['Rot dy', 0, 'cos*dy', 1], ['sin*dx', 0, 'Rot qy', 0], ['cos*dy', 0, 'Rot qy', 1], ['Rot qx', 0, 'Rot x', 0], ['Rot qy', 0, 'Rot y', 0], ['Group Input', 1, 'Scale*SizeX', 0], ['Group Input', 2, 'Scale*SizeX', 1], ['Group Input', 1, 'Scale*SizeY', 0], ['Group Input', 3, 'Scale*SizeY', 1], ['Rot x', 0, 'rx-.5', 0], ['rx-.5', 0, '(rx-.5)/(Scale*SizeX)', 0], ['Scale*SizeX', 0, '(rx-.5)/(Scale*SizeX)', 1], ['(rx-.5)/(Scale*SizeX)', 0, 'Final x', 0], ['Rot y', 0, 'ry-.5', 0], ['ry-.5', 0, '(ry-.5)/(Scale*SizeY)', 0], ['Scale*SizeY', 0, '(ry-.5)/(Scale*SizeY)', 1], ['(ry-.5)/(Scale*SizeY)', 0, 'Final y', 0], ['Final x', 0, 'c-c', 0], ['Final y', 0, 'c-c.001', 0], ['Final x', 0, 'HP wx0', 0], ['Final y', 0, 'HP wy0', 0], ['HP wy0', 0, 'HP ex*wy0', 0], ['HP wx0', 0, 'HP ey*wx0', 0], ['HP ex*wy0', 0, 'HP cr0', 0], ['HP ey*wx0', 0, 'HP cr0', 1], ['HP cr0', 0, 'HP d0', 0], ['Final x', 0, 'HP wx1', 0], ['Final y', 0, 'HP wy1', 0], ['HP wy1', 0, 'HP ex*wy1', 0], ['HP wx1', 0, 'HP ey*wx1', 0], ['HP ex*wy1', 0, 'HP cr1', 0], ['HP ey*wx1', 0, 'HP cr1', 1], ['HP cr1', 0, 'HP d1', 0], ['Final x', 0, 'HP wx2', 0], ['Final y', 0, 'HP wy2', 0], ['HP wy2', 0, 'HP ex*wy2', 0], ['HP wx2', 0, 'HP ey*wx2', 0], ['HP ex*wy2', 0, 'HP cr2', 0], ['HP ey*wx2', 0, 'HP cr2', 1], ['HP cr2', 0, 'HP d2', 0], ['HP d0', 0, 'HP max01', 0], ['HP d1', 0, 'HP max01', 1], ['HP max01', 0, 'HP head d', 0], ['HP d2', 0, 'HP head d', 1], ['HP head d', 0, 'union', 1], ['Mask', 0, 'Mask clamped [0,1]', 0], ['Mask clamped [0,1]', 0, 'Group Output', 0], ['SDF out', 0, 'SDF x2 [-1,1]', 0], ['SDF x2 [-1,1]', 0, 'Group Output', 1], ['Group Input', 5, 'Center X = .5+Offset X', 1], ['Group Input', 6, 'Center Y = .5+Offset Y', 1], ['Center X = .5+Offset X', 0, 'Rot dx', 1], ['Center Y = .5+Offset Y', 0, 'Rot dy', 1]]}
 
-GROUPS = [ARROW_SDF, LEAF_SDF, CIRCLE_SDF, sdf_viewer_spec(), CROSS_SDF, HEART_SDF, WAVE_SDF, BEVEL, EDGE_DETECT, SDF_UNION, SDF_INTERSECTION, SDF_DIFFERENCE, SDF_SMOOTH_UNION, SDF_DILATE, SDF_ERODE, SDF_OUTLINE, SDF_ROUND_CORNERS, {'name': 'Mask to SDF', 'tree_type': 'TextureNodeTree', 'catalog_id': 'a3121b9e-2ac8-4cc0-a822-f154eb95a220', 'interface': [{'name': 'SDF', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -1000000.0, 'max': 1000000.0}, {'name': 'Soft Mask', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': 0.0, 'max': 1.0}, {'name': 'Distance', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': 0.0, 'max': 1000000.0}, {'name': 'Mask', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': 0.0, 'max': 1.0}, {'name': 'Threshold', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.5, 'min': 0.0, 'max': 1.0}, {'name': 'Softness', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 20.0, 'min': 0.0010000000474974513, 'max': 100000.0}, {'name': 'Offset', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -100000.0, 'max': 100000.0}, {'name': 'Invert', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': 0.0, 'max': 1.0}], 'nodes': [{'name': 'Distance Transform', 'bl_idname': 'TextureNodeDistanceTransform', 'label': 'Signed distance (px)', 'location': [-245.0, 160.0], 'tileable': True, 'signed': True, 'input_defaults': {'0': 0.0, '1': 0.5}}, {'name': 'Map Range', 'bl_idname': 'TextureNodeMapRange', 'label': 'Soft Mask', 'location': [445.0, -75.0], 'data_type': 'FLOAT', 'input_defaults': {'0': 1.0, '1': -20.0, '2': 20.0, '3': 0.0, '4': 1.0, '5': 4.0, '6': [0.0, 0.0, 0.0], '7': [0.0, 0.0, 0.0], '8': [1.0, 1.0, 1.0], '9': [0.0, 0.0, 0.0], '10': [1.0, 1.0, 1.0], '11': [4.0, 4.0, 4.0]}}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [690.0, 80.0], 'input_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}}, {'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [-1090.0, 140.0]}, {'name': 'Math.002', 'bl_idname': 'TextureNodeMath', 'label': 'Binary mask', 'location': [-880.0, 180.0], 'operation': 'GREATER_THAN', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Math.003', 'bl_idname': 'TextureNodeMath', 'label': 'Invert switch', 'location': [-880.0, -20.0], 'operation': 'GREATER_THAN', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Math.004', 'bl_idname': 'TextureNodeMath', 'label': 'Mask minus switch', 'location': [-675.0, 120.0], 'operation': 'SUBTRACT', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Math.005', 'bl_idname': 'TextureNodeMath', 'label': 'Interior', 'location': [-470.0, 120.0], 'operation': 'ABSOLUTE', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Group Input.001', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [-143.26268005371094, -63.96403503417969]}, {'name': 'Math.006', 'bl_idname': 'TextureNodeMath', 'label': 'Offset (px)', 'location': [220.0, 120.0], 'operation': 'SUBTRACT', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Group Input.002', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [10.0, -300.0]}, {'name': 'Math.007', 'bl_idname': 'TextureNodeMath', 'label': 'Lower limit', 'location': [220.0, -210.0], 'operation': 'MULTIPLY', 'input_defaults': {'0': 0.5, '1': -1.0, '2': 0.0}}, {'name': 'Math.008', 'bl_idname': 'TextureNodeMath', 'label': 'Distance (px)', 'location': [445.0, 125.0], 'operation': 'ABSOLUTE', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}], 'links': [['Map Range', 0, 'Group Output', 1], ['Group Input', 0, 'Math.002', 0], ['Group Input', 1, 'Math.002', 1], ['Group Input', 4, 'Math.003', 0], ['Math.002', 0, 'Math.004', 0], ['Math.003', 0, 'Math.004', 1], ['Math.004', 0, 'Math.005', 0], ['Math.005', 0, 'Distance Transform', 0], ['Group Input.002', 2, 'Math.007', 0], ['Math.006', 0, 'Map Range', 0], ['Math.007', 0, 'Map Range', 1], ['Group Input.002', 2, 'Map Range', 2], ['Math.006', 0, 'Math.008', 0], ['Math.006', 0, 'Group Output', 0], ['Math.008', 0, 'Group Output', 2], ['Group Input.001', 3, 'Math.006', 0], ['Distance Transform', 0, 'Math.006', 1]]}, {'name': 'Constants', 'tree_type': 'TextureNodeTree', 'catalog_id': '73603a96-711f-45fd-b020-9e7f02c0c7af', 'interface': [{'name': 'PI', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}, {'name': 'TAU', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}, {'name': 'PHI', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}, {'name': 'E', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}, {'name': 'SQRT2', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}], 'nodes': [{'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [209.48004150390625, 41.150489807128906]}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [199.0550079345703, -32.15225601196289], 'input_defaults': {'0': 0.0, '1': 0.0, '2': 0.0, '3': 0.0, '4': 0.0}}, {'name': 'PI', 'bl_idname': 'TextureNodeValue', 'label': 'PI', 'location': [-260.0, 0.0], 'output_defaults': {'0': 3.1415927410125732}}, {'name': 'TAU', 'bl_idname': 'TextureNodeValue', 'label': 'TAU = 2pi', 'location': [-260.0, -70.0], 'output_defaults': {'0': 6.2831854820251465}}, {'name': 'PHI', 'bl_idname': 'TextureNodeValue', 'label': 'PHI', 'location': [-260.0, -140.0], 'output_defaults': {'0': 1.6180340051651}}, {'name': 'E', 'bl_idname': 'TextureNodeValue', 'label': 'E', 'location': [-260.0, -210.0], 'output_defaults': {'0': 2.7182817459106445}}, {'name': 'SQRT2', 'bl_idname': 'TextureNodeValue', 'label': 'SQRT2', 'location': [-260.0, -280.0], 'output_defaults': {'0': 1.4142135381698608}}], 'links': [['PI', 0, 'Group Output', 0], ['TAU', 0, 'Group Output', 1], ['PHI', 0, 'Group Output', 2], ['E', 0, 'Group Output', 3], ['SQRT2', 0, 'Group Output', 4]]}, {'name': 'Is It Odd Or Even', 'tree_type': 'TextureNodeTree', 'catalog_id': '982cd0ac-29c3-40e4-8d9a-3cdadeca7f04', 'interface': [{'name': 'Odd', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'Integer', 'in_out': 'INPUT', 'socket_type': 'NodeSocketInt', 'default': 8}], 'nodes': [{'name': 'Frame Parity', 'bl_idname': 'NodeFrame', 'label': '01 Modulo 2', 'location': [-600.0, 140.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Frame Odd Test', 'bl_idname': 'NodeFrame', 'label': '02 Odd test', 'location': [-60.0, 140.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [340.0, -140.0], 'parent': 'Frame Odd Test'}, {'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [60.0, -140.0], 'parent': 'Frame Parity'}, {'name': 'Math', 'bl_idname': 'TextureNodeMath', 'label': 'Modulo 2', 'location': [320.0, -140.0], 'parent': 'Frame Parity', 'operation': 'FLOORED_MODULO', 'input_defaults': {'0': 0.5, '1': 2.0, '2': 0.0}}, {'name': 'Math.001', 'bl_idname': 'TextureNodeMath', 'label': '== 1 (odd)', 'location': [60.0, -140.0], 'parent': 'Frame Odd Test', 'operation': 'COMPARE', 'input_defaults': {'0': 0.5, '1': 1.0, '2': 0.0}}], 'links': [['Group Input', 0, 'Math', 0], ['Math', 0, 'Math.001', 0], ['Math.001', 0, 'Group Output', 0]]}
+FLOOD_FILL_EXAMPLES = {'name': 'Flood Fill Examples', 'tree_type': 'TextureNodeTree', 'catalog_id': 'c1f00d5a-0000-4a11-9e01-f100dff11111', 'description': 'Substance-style examples: Edge Detect makes a cell mask with soft borders, then Flood Fill to Gradient (Ex2, per-cell gradient) and Flood Fill to Random Color (Ex1, flat per-cell color). The Flood Fill Threshold (0.85) cuts the soft borders, otherwise regions leak into one. Edge Detect is not modified.', 'interface': [{'name': 'Gradient', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'Random Color', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketColor', 'default': [0.0, 0.0, 0.0, 1.0]}, {'name': 'Mask', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'Seed', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 7.0, 'min': -1000000.0, 'max': 1000000.0}], 'nodes': [{'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [-900.0, 0.0]}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [900.0, 0.0]}, {'name': 'Edge Detect', 'bl_idname': 'TextureNodeGroup', 'label': 'Edge Detect · binary mask', 'location': [-600.0, 150.0], 'node_tree': 'Edge Detect'}, {'name': 'Ex2 Gradient', 'bl_idname': 'TextureNodeFloodFillGradient', 'label': 'Ex2 Flood Fill to Gradient', 'location': [0.0, 250.0], 'input_defaults': {'1': 0.85}}, {'name': 'Ex1 Random Color', 'bl_idname': 'TextureNodeFloodFillRandomColor', 'label': 'Ex1 Flood Fill to Random Color', 'location': [0.0, -250.0], 'input_defaults': {'1': 0.85}}], 'links': [['Group Input', 0, 'Edge Detect', 2], ['Edge Detect', 0, 'Ex2 Gradient', 0], ['Edge Detect', 0, 'Ex1 Random Color', 0], ['Group Input', 1, 'Ex2 Gradient', 2], ['Group Input', 1, 'Ex1 Random Color', 2], ['Ex2 Gradient', 0, 'Group Output', 0], ['Ex1 Random Color', 0, 'Group Output', 1]]}
+BUCKET_FILL = {
+ "name": "Bucket Fill",
+ "tree_type": "TextureNodeTree",
+ "catalog_id": "7504e5fa-8531-41a9-a141-48782ea5a6eb",
+ "description": "Bucket Fill Core (Region, BBox, Root, Area) with Global Position and Local UV outputs, black borders outside regions. Connectivity is a Menu (4/8 neighbours), Tileable a Bool.",
+ "interface": [
+  {
+   "name": "Global Position",
+   "in_out": "OUTPUT",
+   "socket_type": "NodeSocketColor",
+   "default": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "name": "Local UV",
+   "in_out": "OUTPUT",
+   "socket_type": "NodeSocketColor",
+   "default": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "name": "Mask",
+   "in_out": "INPUT",
+   "socket_type": "NodeSocketFloat",
+   "default": 0.0,
+   "min": -3.4028234663852886e+38,
+   "max": 3.4028234663852886e+38
+  },
+  {
+   "name": "Threshold",
+   "in_out": "INPUT",
+   "socket_type": "NodeSocketFloat",
+   "default": 0.0,
+   "min": -3.4028234663852886e+38,
+   "max": 3.4028234663852886e+38
+  },
+  {
+   "name": "Connectivity",
+   "in_out": "INPUT",
+   "socket_type": "NodeSocketMenu",
+   "default": "4"
+  },
+  {
+   "name": "Tileable",
+   "in_out": "INPUT",
+   "socket_type": "NodeSocketBool",
+   "default": False
+  }
+ ],
+ "nodes": [
+  {
+   "name": "Group Input",
+   "bl_idname": "NodeGroupInput",
+   "label": "",
+   "location": [
+    30.0,
+    -36.0
+   ],
+   "parent": "Entrada \u00b7 Bucket Fill Core"
+  },
+  {
+   "name": "Group Output",
+   "bl_idname": "NodeGroupOutput",
+   "label": "",
+   "location": [
+    30.1070556640625,
+    -36.24040222167969
+   ],
+   "parent": "Salida"
+  },
+  {
+   "name": "Region Separate Color",
+   "bl_idname": "TextureNodeSeparateColor",
+   "label": "",
+   "location": [
+    30.0,
+    -36.110931396484375
+   ],
+   "parent": "Region \u2192 bordes"
+  },
+  {
+   "name": "Region > 0",
+   "bl_idname": "TextureNodeMath",
+   "label": "",
+   "location": [
+    262.0,
+    -36.110931396484375
+   ],
+   "parent": "Region \u2192 bordes",
+   "operation": "GREATER_THAN",
+   "use_clamp": False,
+   "input_defaults": {
+    "1": 0.0,
+    "2": 0.0
+   }
+  },
+  {
+   "name": "GP Separate BBox Center",
+   "bl_idname": "TextureNodeSeparateXYZ",
+   "label": "",
+   "location": [
+    30.0,
+    -136.0
+   ],
+   "parent": "Global Position"
+  },
+  {
+   "name": "GP X *0.5",
+   "bl_idname": "TextureNodeMath",
+   "label": "",
+   "location": [
+    262.0,
+    -36.0
+   ],
+   "parent": "Global Position",
+   "operation": "MULTIPLY",
+   "use_clamp": False,
+   "input_defaults": {
+    "1": 0.5,
+    "2": 0.0
+   }
+  },
+  {
+   "name": "GP X +0.5",
+   "bl_idname": "TextureNodeMath",
+   "label": "",
+   "location": [
+    494.0,
+    -36.0
+   ],
+   "parent": "Global Position",
+   "operation": "ADD",
+   "use_clamp": False,
+   "input_defaults": {
+    "1": 0.5,
+    "2": 0.0
+   }
+  },
+  {
+   "name": "GP Y *0.5",
+   "bl_idname": "TextureNodeMath",
+   "label": "",
+   "location": [
+    262.0,
+    -236.0
+   ],
+   "parent": "Global Position",
+   "operation": "MULTIPLY",
+   "use_clamp": False,
+   "input_defaults": {
+    "1": 0.5,
+    "2": 0.0
+   }
+  },
+  {
+   "name": "GP Y +0.5",
+   "bl_idname": "TextureNodeMath",
+   "label": "",
+   "location": [
+    494.0,
+    -236.0
+   ],
+   "parent": "Global Position",
+   "operation": "ADD",
+   "use_clamp": False,
+   "input_defaults": {
+    "1": 0.5,
+    "2": 0.0
+   }
+  },
+  {
+   "name": "GP Borders Black",
+   "bl_idname": "TextureNodeMix",
+   "label": "",
+   "location": [
+    958.0,
+    -136.0
+   ],
+   "parent": "Global Position",
+   "data_type": "RGBA",
+   "input_defaults": {
+    "1": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "2": 0.0,
+    "3": 0.0,
+    "4": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "5": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "6": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   }
+  },
+  {
+   "name": "LUV Separate Local UV",
+   "bl_idname": "TextureNodeSeparateXYZ",
+   "label": "",
+   "location": [
+    30.0,
+    -36.0
+   ],
+   "parent": "Local UV"
+  },
+  {
+   "name": "LUV Borders Black",
+   "bl_idname": "TextureNodeMix",
+   "label": "",
+   "location": [
+    958.0,
+    -36.0
+   ],
+   "parent": "Local UV",
+   "data_type": "RGBA",
+   "input_defaults": {
+    "1": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "2": 0.0,
+    "3": 0.0,
+    "4": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "5": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "6": [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   }
+  },
+  {
+   "name": "GP Combine Color",
+   "bl_idname": "TextureNodeCombineColor",
+   "label": "",
+   "location": [
+    726.0,
+    -136.0
+   ],
+   "parent": "Global Position",
+   "input_defaults": {
+    "2": 1.0,
+    "3": 1.0
+   }
+  },
+  {
+   "name": "LUV Combine Color",
+   "bl_idname": "TextureNodeCombineColor",
+   "label": "",
+   "location": [
+    262.0,
+    -36.0
+   ],
+   "parent": "Local UV",
+   "input_defaults": {
+    "2": 0.0,
+    "3": 1.0
+   }
+  },
+  {
+   "name": "Bucket Fill Core",
+   "bl_idname": "TextureNodeFloodFill",
+   "label": "Bucket Fill Core",
+   "location": [
+    262.0,
+    -36.0
+   ],
+   "parent": "Entrada \u00b7 Bucket Fill Core"
+  },
+  {
+   "name": "Entrada \u00b7 Bucket Fill Core",
+   "bl_idname": "NodeFrame",
+   "label": "Entrada \u00b7 Bucket Fill Core",
+   "location": [
+    -30.0,
+    216.0
+   ],
+   "props": {
+    "label_size": 20,
+    "shrink": True
+   }
+  },
+  {
+   "name": "Global Position",
+   "bl_idname": "NodeFrame",
+   "label": "Global Position",
+   "location": [
+    666.0,
+    696.0
+   ],
+   "props": {
+    "label_size": 20,
+    "shrink": True
+   }
+  },
+  {
+   "name": "Region \u2192 bordes",
+   "bl_idname": "NodeFrame",
+   "label": "Region \u2192 bordes",
+   "location": [
+    666.0,
+    253.0
+   ],
+   "props": {
+    "label_size": 20,
+    "shrink": True
+   }
+  },
+  {
+   "name": "Local UV",
+   "bl_idname": "NodeFrame",
+   "label": "Local UV",
+   "location": [
+    666.0,
+    -24.0
+   ],
+   "props": {
+    "label_size": 20,
+    "shrink": True
+   }
+  },
+  {
+   "name": "Salida",
+   "bl_idname": "NodeFrame",
+   "label": "Salida",
+   "location": [
+    1869.0,
+    219.0
+   ],
+   "props": {
+    "label_size": 20,
+    "shrink": True
+   }
+  }
+ ],
+ "links": [
+  [
+   "Region Separate Color",
+   0,
+   "Region > 0",
+   0
+  ],
+  [
+   "GP Separate BBox Center",
+   0,
+   "GP X *0.5",
+   0
+  ],
+  [
+   "GP X *0.5",
+   0,
+   "GP X +0.5",
+   0
+  ],
+  [
+   "GP Separate BBox Center",
+   1,
+   "GP Y *0.5",
+   0
+  ],
+  [
+   "GP Y *0.5",
+   0,
+   "GP Y +0.5",
+   0
+  ],
+  [
+   "Region > 0",
+   0,
+   "GP Borders Black",
+   0
+  ],
+  [
+   "Region > 0",
+   0,
+   "LUV Borders Black",
+   0
+  ],
+  [
+   "GP X +0.5",
+   0,
+   "GP Combine Color",
+   0
+  ],
+  [
+   "GP Y +0.5",
+   0,
+   "GP Combine Color",
+   1
+  ],
+  [
+   "GP Combine Color",
+   0,
+   "GP Borders Black",
+   7
+  ],
+  [
+   "LUV Separate Local UV",
+   0,
+   "LUV Combine Color",
+   0
+  ],
+  [
+   "LUV Separate Local UV",
+   1,
+   "LUV Combine Color",
+   1
+  ],
+  [
+   "LUV Combine Color",
+   0,
+   "LUV Borders Black",
+   7
+  ],
+  [
+   "GP Borders Black",
+   2,
+   "Group Output",
+   0
+  ],
+  [
+   "LUV Borders Black",
+   2,
+   "Group Output",
+   1
+  ],
+  [
+   "Group Input",
+   0,
+   "Bucket Fill Core",
+   0
+  ],
+  [
+   "Group Input",
+   1,
+   "Bucket Fill Core",
+   1
+  ],
+  [
+   "Group Input",
+   2,
+   "Bucket Fill Core",
+   2
+  ],
+  [
+   "Group Input",
+   3,
+   "Bucket Fill Core",
+   3
+  ],
+  [
+   "Bucket Fill Core",
+   0,
+   "Region Separate Color",
+   0
+  ],
+  [
+   "Bucket Fill Core",
+   7,
+   "LUV Separate Local UV",
+   0
+  ],
+  [
+   "Bucket Fill Core",
+   8,
+   "GP Separate BBox Center",
+   0
+  ]
+ ]
+}
+
+
+BUCKET_FILL_TO_GREYSCALE = {
+    "name": "Bucket Fill to Greyscale",
+    "tree_type": "TextureNodeTree",
+    "catalog_id": BUCKET_FILL["catalog_id"],
+    "description": "Sample a grey value at the center of each Bucket Fill region.",
+    "interface": [
+        {"name": "Greyscale", "in_out": "OUTPUT", "socket_type": "NodeSocketFloat",
+         "default": 0.0},
+        {"name": "Global Position", "in_out": "INPUT", "socket_type": "NodeSocketColor",
+         "default": [0.0, 0.0, 0.0, 1.0],
+         "description": "Global Position output of Bucket Fill"},
+        {"name": "Greyscale", "in_out": "INPUT", "socket_type": "NodeSocketFloat",
+         "default": 0.5, "min": 0.0, "max": 1.0},
+        {"name": "Luminance Adjustment", "in_out": "INPUT", "socket_type": "NodeSocketFloat",
+         "default": 0.0, "min": -1.0, "max": 1.0,
+         "description": "Add an offset to each sampled value"},
+        {"name": "Luminance Random", "in_out": "INPUT", "socket_type": "NodeSocketFloat",
+         "default": 0.0, "min": 0.0, "max": 1.0,
+         "description": "Maximum random luminance offset in either direction"},
+        {"name": "Seed", "in_out": "INPUT", "socket_type": "NodeSocketFloat",
+         "default": 0.0, "description": "Change the random offset per region"},
+    ],
+    "nodes": [
+        {"name": "Input", "bl_idname": "NodeGroupInput", "label": "", "location": [-900, 120]},
+        {"name": "Position", "bl_idname": "TextureNodeSeparateColor",
+         "label": "Center XY and region mask", "location": [-680, 350]},
+        {"name": "Center", "bl_idname": "TextureNodeCombineXYZ",
+         "label": "Normalized center XY", "location": [-470, 350]},
+        {"name": "Domain", "bl_idname": "TextureNodeVectorMath",
+         "label": "Texture coordinates from center", "location": [-240, 400],
+         "operation": "MULTIPLY_ADD", "input_defaults": {"1": [2, 2, 0], "2": [-1, -1, 0]}},
+        {"name": "Sample", "bl_idname": "TextureNodeAt",
+         "label": "Sample at center", "location": [0, 400]},
+        {"name": "Value", "bl_idname": "TextureNodeSeparateColor",
+         "label": "Sampled greyscale", "location": [210, 400]},
+        # Quantize the center before hashing. Small CPU/GPU coordinate differences
+        # should not change the random value. Integer products stay below 2**24.
+        {"name": "Grid X", "bl_idname": "TextureNodeMath", "label": "Center grid X",
+         "location": [-460, 30], "operation": "MULTIPLY_ADD",
+         "input_defaults": {"1": 1024, "2": 0.001}},
+        {"name": "Grid Y", "bl_idname": "TextureNodeMath", "label": "Center grid Y",
+         "location": [-460, -180], "operation": "MULTIPLY_ADD",
+         "input_defaults": {"1": 1024, "2": 0.001}},
+        {"name": "Cell X", "bl_idname": "TextureNodeMath", "label": "Grid cell X",
+         "location": [-240, 30], "operation": "FLOOR"},
+        {"name": "Cell Y", "bl_idname": "TextureNodeMath", "label": "Grid cell Y",
+         "location": [-240, -180], "operation": "FLOOR"},
+        {"name": "Key Y", "bl_idname": "TextureNodeMath", "label": "Y key",
+         "location": [-20, -180], "operation": "MULTIPLY", "input_defaults": {"1": 271}},
+        {"name": "Center Key", "bl_idname": "TextureNodeMath", "label": "Center key",
+         "location": [200, 30], "operation": "MULTIPLY_ADD", "input_defaults": {"1": 173}},
+        {"name": "Seed Integer", "bl_idname": "TextureNodeMath", "label": "Whole seed",
+         "location": [-240, -410], "operation": "FLOOR"},
+        {"name": "Seed Key", "bl_idname": "TextureNodeMath", "label": "Bounded seed",
+         "location": [-20, -410], "operation": "FLOORED_MODULO",
+         "input_defaults": {"1": 4093}},
+        {"name": "Key", "bl_idname": "TextureNodeMath", "label": "Seeded center key",
+         "location": [420, 30], "operation": "MULTIPLY_ADD", "input_defaults": {"1": 109}},
+        {"name": "Bounded Key", "bl_idname": "TextureNodeMath", "label": "Bounded center key",
+         "location": [640, 30], "operation": "FLOORED_MODULO", "input_defaults": {"1": 4093}},
+        {"name": "Scramble", "bl_idname": "TextureNodeMath", "label": "Scramble key",
+         "location": [860, 30], "operation": "MULTIPLY_ADD",
+         "input_defaults": {"1": 1877, "2": 71}},
+        {"name": "Noise", "bl_idname": "TextureNodeMath", "label": "Region variation",
+         "location": [1080, 30], "operation": "FLOORED_MODULO", "input_defaults": {"1": 4093}},
+        {"name": "Signed Noise", "bl_idname": "TextureNodeMath",
+         "label": "Random offset from -1 to 1", "location": [1300, 30],
+         "operation": "MULTIPLY_ADD", "input_defaults": {"1": 2.0 / 4092, "2": -1.0}},
+        {"name": "Offset", "bl_idname": "TextureNodeMath", "label": "Luminance offset",
+         "location": [1520, 30], "operation": "MULTIPLY_ADD"},
+        {"name": "Luminance", "bl_idname": "TextureNodeMath", "label": "Adjusted luminance",
+         "location": [1740, 400], "operation": "ADD", "use_clamp": True},
+        {"name": "Background", "bl_idname": "TextureNodeSwitch", "label": "Black background",
+         "location": [1960, 400], "input_type": "FLOAT", "input_defaults": {"1": 0.0}},
+        {"name": "Output", "bl_idname": "NodeGroupOutput", "label": "", "location": [2180, 400]},
+    ],
+    "links": [
+        ["Input", 0, "Position", 0],
+        ["Position", 0, "Center", 0],
+        ["Position", 1, "Center", 1],
+        ["Center", 0, "Domain", 0],
+        ["Input", 1, "Sample", 0],
+        ["Domain", 0, "Sample", 1],
+        ["Sample", 0, "Value", 0],
+        ["Position", 0, "Grid X", 0],
+        ["Position", 1, "Grid Y", 0],
+        ["Grid X", 0, "Cell X", 0],
+        ["Grid Y", 0, "Cell Y", 0],
+        ["Cell X", 0, "Center Key", 0],
+        ["Cell Y", 0, "Key Y", 0],
+        ["Key Y", 0, "Center Key", 2],
+        ["Input", 4, "Seed Integer", 0],
+        ["Seed Integer", 0, "Seed Key", 0],
+        ["Seed Key", 0, "Key", 0],
+        ["Center Key", 0, "Key", 2],
+        ["Key", 0, "Bounded Key", 0],
+        ["Bounded Key", 0, "Scramble", 0],
+        ["Scramble", 0, "Noise", 0],
+        ["Noise", 0, "Signed Noise", 0],
+        ["Signed Noise", 0, "Offset", 0],
+        ["Input", 3, "Offset", 1],
+        ["Input", 2, "Offset", 2],
+        ["Value", 0, "Luminance", 0],
+        ["Offset", 0, "Luminance", 1],
+        ["Position", 2, "Background", 0],
+        ["Luminance", 0, "Background", 2],
+        ["Background", 0, "Output", 0],
+    ],
+}
+
+VECTOR_WARP = {
+    "name": "Vector Warp",
+    "tree_type": "TextureNodeTree",
+    "catalog_id": "b2aa08b5-5d40-4edb-a10b-98238c610401",
+    "interface": [
+        {"name": "Color", "in_out": "OUTPUT", "socket_type": "NodeSocketColor",
+         "default": [0, 0, 0, 1]},
+        {"name": "Input", "in_out": "INPUT", "socket_type": "NodeSocketColor",
+         "default": [0, 0, 0, 1]},
+        {"name": "Vector Map", "in_out": "INPUT", "socket_type": "NodeSocketColor",
+         "default": [0.5, 0.5, 0, 1],
+         "description": "Red and green encode X and Y offsets. 0.5 is neutral"},
+        {"name": "Intensity", "in_out": "INPUT", "socket_type": "NodeSocketFloat",
+         "default": 0.1, "min": 0.0, "max": 1.0,
+         "description": "Maximum displacement in fractions of a texture tile"},
+        {"name": "DirectX", "in_out": "INPUT", "socket_type": "NodeSocketBool",
+         "default": False, "description": "Flip the green channel from the OpenGL convention"},
+    ],
+    "nodes": [
+        {"name": "Input", "bl_idname": "NodeGroupInput", "label": "", "location": [-880, 280]},
+        {"name": "Channels", "bl_idname": "TextureNodeSeparateColor", "label": "", "location": [-660, 30]},
+        {"name": "X", "bl_idname": "TextureNodeMath", "label": "Decode X",
+         "location": [-450, 30], "operation": "MULTIPLY_ADD",
+         "input_defaults": {"1": 2, "2": -1}},
+        {"name": "Y", "bl_idname": "TextureNodeMath", "label": "Decode Y",
+         "location": [-450, -200], "operation": "MULTIPLY_ADD",
+         "input_defaults": {"1": 2, "2": -1}},
+        {"name": "Y Sign", "bl_idname": "TextureNodeMath", "label": "Green channel sign",
+         "location": [-660, -370], "operation": "MULTIPLY_ADD",
+         "input_defaults": {"1": -2, "2": 1}},
+        {"name": "Format Y", "bl_idname": "TextureNodeMath", "label": "Apply vector format",
+         "location": [-240, -200], "operation": "MULTIPLY"},
+        {"name": "XY", "bl_idname": "TextureNodeCombineXYZ", "label": "", "location": [-30, 30]},
+        {"name": "Strength", "bl_idname": "TextureNodeMath", "label": "UV to texture offset",
+         "location": [-30, -240], "operation": "MULTIPLY", "input_defaults": {"1": -2}},
+        {"name": "Offset", "bl_idname": "TextureNodeVectorMath", "label": "", "location": [180, 30],
+         "operation": "SCALE"},
+        {"name": "UV Map", "bl_idname": "TextureNodeUVMap", "label": "", "location": [-30, 260]},
+        {"name": "Texture Space", "bl_idname": "TextureNodeVectorMath",
+         "label": "UV to texture coordinates", "location": [180, 260],
+         "operation": "MULTIPLY_ADD", "input_defaults": {"1": [2, 2, 0], "2": [-1, -1, 0]}},
+        {"name": "Sample Coordinates", "bl_idname": "TextureNodeVectorMath",
+         "label": "Offset sample coordinates", "location": [390, 260], "operation": "ADD"},
+        {"name": "Sample", "bl_idname": "TextureNodeAt", "label": "", "location": [600, 280]},
+        {"name": "Output", "bl_idname": "NodeGroupOutput", "label": "", "location": [810, 280]},
+    ],
+    "links": [
+        ["Input", 1, "Channels", 0],
+        ["Channels", 0, "X", 0],
+        ["Channels", 1, "Y", 0],
+        ["Input", 3, "Y Sign", 0],
+        ["Y", 0, "Format Y", 0],
+        ["Y Sign", 0, "Format Y", 1],
+        ["X", 0, "XY", 0],
+        ["Format Y", 0, "XY", 1],
+        ["Input", 2, "Strength", 0],
+        ["XY", 0, "Offset", 0],
+        ["Strength", 0, "Offset", 3],
+        ["UV Map", 0, "Texture Space", 0],
+        ["Texture Space", 0, "Sample Coordinates", 0],
+        ["Offset", 0, "Sample Coordinates", 1],
+        ["Input", 0, "Sample", 0],
+        ["Sample Coordinates", 0, "Sample", 1],
+        ["Sample", 0, "Output", 0],
+    ],
+}
+
+GROUPS = [VECTOR_WARP, ARROW_SDF, LEAF_SDF, CIRCLE_SDF, sdf_viewer_spec(), CROSS_SDF, HEART_SDF, WAVE_SDF, BEVEL, EDGE_DETECT, SDF_UNION, SDF_INTERSECTION, SDF_DIFFERENCE, SDF_SMOOTH_UNION, SDF_DILATE, SDF_ERODE, SDF_OUTLINE, SDF_ROUND_CORNERS, BUCKET_FILL, BUCKET_FILL_TO_GREYSCALE, {'name': 'Mask to SDF', 'tree_type': 'TextureNodeTree', 'catalog_id': 'a3121b9e-2ac8-4cc0-a822-f154eb95a220', 'interface': [{'name': 'SDF', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -1000000.0, 'max': 1000000.0}, {'name': 'Soft Mask', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': 0.0, 'max': 1.0}, {'name': 'Distance', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': 0.0, 'max': 1000000.0}, {'name': 'Mask', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': 0.0, 'max': 1.0}, {'name': 'Threshold', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.5, 'min': 0.0, 'max': 1.0}, {'name': 'Softness', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 20.0, 'min': 0.0010000000474974513, 'max': 100000.0}, {'name': 'Offset', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -100000.0, 'max': 100000.0}, {'name': 'Invert', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': 0.0, 'max': 1.0}], 'nodes': [{'name': 'Distance Transform', 'bl_idname': 'TextureNodeDistanceTransform', 'label': 'Signed distance (px)', 'location': [-245.0, 160.0], 'tileable': True, 'signed': True, 'input_defaults': {'0': 0.0, '1': 0.5}}, {'name': 'Map Range', 'bl_idname': 'TextureNodeMapRange', 'label': 'Soft Mask', 'location': [445.0, -75.0], 'data_type': 'FLOAT', 'input_defaults': {'0': 1.0, '1': -20.0, '2': 20.0, '3': 0.0, '4': 1.0, '5': 4.0, '6': [0.0, 0.0, 0.0], '7': [0.0, 0.0, 0.0], '8': [1.0, 1.0, 1.0], '9': [0.0, 0.0, 0.0], '10': [1.0, 1.0, 1.0], '11': [4.0, 4.0, 4.0]}}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [690.0, 80.0], 'input_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}}, {'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [-1090.0, 140.0]}, {'name': 'Math.002', 'bl_idname': 'TextureNodeMath', 'label': 'Binary mask', 'location': [-880.0, 180.0], 'operation': 'GREATER_THAN', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Math.003', 'bl_idname': 'TextureNodeMath', 'label': 'Invert switch', 'location': [-880.0, -20.0], 'operation': 'GREATER_THAN', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Math.004', 'bl_idname': 'TextureNodeMath', 'label': 'Mask minus switch', 'location': [-675.0, 120.0], 'operation': 'SUBTRACT', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Math.005', 'bl_idname': 'TextureNodeMath', 'label': 'Interior', 'location': [-470.0, 120.0], 'operation': 'ABSOLUTE', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Group Input.001', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [-143.26268005371094, -63.96403503417969]}, {'name': 'Math.006', 'bl_idname': 'TextureNodeMath', 'label': 'Offset (px)', 'location': [220.0, 120.0], 'operation': 'SUBTRACT', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Group Input.002', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [10.0, -300.0]}, {'name': 'Math.007', 'bl_idname': 'TextureNodeMath', 'label': 'Lower limit', 'location': [220.0, -210.0], 'operation': 'MULTIPLY', 'input_defaults': {'0': 0.5, '1': -1.0, '2': 0.0}}, {'name': 'Math.008', 'bl_idname': 'TextureNodeMath', 'label': 'Distance (px)', 'location': [445.0, 125.0], 'operation': 'ABSOLUTE', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}], 'links': [['Map Range', 0, 'Group Output', 1], ['Group Input', 0, 'Math.002', 0], ['Group Input', 1, 'Math.002', 1], ['Group Input', 4, 'Math.003', 0], ['Math.002', 0, 'Math.004', 0], ['Math.003', 0, 'Math.004', 1], ['Math.004', 0, 'Math.005', 0], ['Math.005', 0, 'Distance Transform', 0], ['Group Input.002', 2, 'Math.007', 0], ['Math.006', 0, 'Map Range', 0], ['Math.007', 0, 'Map Range', 1], ['Group Input.002', 2, 'Map Range', 2], ['Math.006', 0, 'Math.008', 0], ['Math.006', 0, 'Group Output', 0], ['Math.008', 0, 'Group Output', 2], ['Group Input.001', 3, 'Math.006', 0], ['Distance Transform', 0, 'Math.006', 1]]}, {'name': 'Constants', 'tree_type': 'TextureNodeTree', 'catalog_id': '73603a96-711f-45fd-b020-9e7f02c0c7af', 'interface': [{'name': 'PI', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}, {'name': 'TAU', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}, {'name': 'PHI', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}, {'name': 'E', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}, {'name': 'SQRT2', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0, 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38}], 'nodes': [{'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [209.48004150390625, 41.150489807128906]}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [199.0550079345703, -32.15225601196289], 'input_defaults': {'0': 0.0, '1': 0.0, '2': 0.0, '3': 0.0, '4': 0.0}}, {'name': 'PI', 'bl_idname': 'TextureNodeValue', 'label': 'PI', 'location': [-260.0, 0.0], 'output_defaults': {'0': 3.1415927410125732}}, {'name': 'TAU', 'bl_idname': 'TextureNodeValue', 'label': 'TAU = 2pi', 'location': [-260.0, -70.0], 'output_defaults': {'0': 6.2831854820251465}}, {'name': 'PHI', 'bl_idname': 'TextureNodeValue', 'label': 'PHI', 'location': [-260.0, -140.0], 'output_defaults': {'0': 1.6180340051651}}, {'name': 'E', 'bl_idname': 'TextureNodeValue', 'label': 'E', 'location': [-260.0, -210.0], 'output_defaults': {'0': 2.7182817459106445}}, {'name': 'SQRT2', 'bl_idname': 'TextureNodeValue', 'label': 'SQRT2', 'location': [-260.0, -280.0], 'output_defaults': {'0': 1.4142135381698608}}], 'links': [['PI', 0, 'Group Output', 0], ['TAU', 0, 'Group Output', 1], ['PHI', 0, 'Group Output', 2], ['E', 0, 'Group Output', 3], ['SQRT2', 0, 'Group Output', 4]]}, {'name': 'Is It Odd Or Even', 'tree_type': 'TextureNodeTree', 'catalog_id': '982cd0ac-29c3-40e4-8d9a-3cdadeca7f04', 'interface': [{'name': 'Odd', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'Integer', 'in_out': 'INPUT', 'socket_type': 'NodeSocketInt', 'default': 8}], 'nodes': [{'name': 'Frame Parity', 'bl_idname': 'NodeFrame', 'label': '01 Modulo 2', 'location': [-600.0, 140.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Frame Odd Test', 'bl_idname': 'NodeFrame', 'label': '02 Odd test', 'location': [-60.0, 140.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [340.0, -140.0], 'parent': 'Frame Odd Test'}, {'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [60.0, -140.0], 'parent': 'Frame Parity'}, {'name': 'Math', 'bl_idname': 'TextureNodeMath', 'label': 'Modulo 2', 'location': [320.0, -140.0], 'parent': 'Frame Parity', 'operation': 'FLOORED_MODULO', 'input_defaults': {'0': 0.5, '1': 2.0, '2': 0.0}}, {'name': 'Math.001', 'bl_idname': 'TextureNodeMath', 'label': '== 1 (odd)', 'location': [60.0, -140.0], 'parent': 'Frame Odd Test', 'operation': 'COMPARE', 'input_defaults': {'0': 0.5, '1': 1.0, '2': 0.0}}], 'links': [['Group Input', 0, 'Math', 0], ['Math', 0, 'Math.001', 0], ['Math.001', 0, 'Group Output', 0]]}
 , {'name': 'If (Float)', 'tree_type': 'TextureNodeTree', 'catalog_id': '982cd0ac-29c3-40e4-8d9a-3cdadeca7f04', 'interface': [{'name': 'Result', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'A', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'B', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'A > B', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'A == B', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'A < B', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}], 'nodes': [{'name': 'Frame Compare', 'bl_idname': 'NodeFrame', 'label': '01 Compare A with B', 'location': [-700.0, 300.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Frame Select', 'bl_idname': 'NodeFrame', 'label': '02 Select result', 'location': [-200.0, 300.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [60.0, -300.0], 'parent': 'Frame Compare'}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [700.0, -320.0], 'parent': 'Frame Select'}, {'name': 'Math', 'bl_idname': 'TextureNodeMath', 'label': 'A > B', 'location': [280.0, -100.0], 'parent': 'Frame Compare', 'operation': 'GREATER_THAN', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Math.001', 'bl_idname': 'TextureNodeMath', 'label': 'A < B', 'location': [280.0, -520.0], 'parent': 'Frame Compare', 'operation': 'LESS_THAN', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Switch', 'bl_idname': 'TextureNodeSwitch', 'label': 'A < B', 'location': [80.0, -520.0], 'parent': 'Frame Select', 'input_type': 'FLOAT', 'input_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}}, {'name': 'Switch.001', 'bl_idname': 'TextureNodeSwitch', 'label': 'A > B', 'location': [360.0, -320.0], 'parent': 'Frame Select', 'input_type': 'FLOAT', 'input_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}}], 'links': [['Group Input', 0, 'Math', 0], ['Group Input', 1, 'Math', 1], ['Group Input', 0, 'Math.001', 0], ['Group Input', 1, 'Math.001', 1], ['Math.001', 0, 'Switch', 0], ['Group Input', 3, 'Switch', 1], ['Group Input', 4, 'Switch', 2], ['Math', 0, 'Switch.001', 0], ['Switch', 0, 'Switch.001', 1], ['Group Input', 2, 'Switch.001', 2], ['Switch.001', 0, 'Group Output', 0]]}
 , {'name': 'If (Color)', 'tree_type': 'TextureNodeTree', 'catalog_id': '982cd0ac-29c3-40e4-8d9a-3cdadeca7f04', 'interface': [{'name': 'Result', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketColor', 'default': [0.0, 0.0, 0.0, 1.0]}, {'name': 'A', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'B', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'default': 0.0}, {'name': 'A > B', 'in_out': 'INPUT', 'socket_type': 'NodeSocketColor', 'default': [0.0, 0.0, 0.0, 1.0]}, {'name': 'A == B', 'in_out': 'INPUT', 'socket_type': 'NodeSocketColor', 'default': [0.0, 0.0, 0.0, 1.0]}, {'name': 'A < B', 'in_out': 'INPUT', 'socket_type': 'NodeSocketColor', 'default': [0.0, 0.0, 0.0, 1.0]}], 'nodes': [{'name': 'Frame Compare', 'bl_idname': 'NodeFrame', 'label': '01 Compare A with B', 'location': [-700.0, 300.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Frame Select', 'bl_idname': 'NodeFrame', 'label': '02 Select result', 'location': [-200.0, 300.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [60.0, -300.0], 'parent': 'Frame Compare'}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': '', 'location': [700.0, -320.0], 'parent': 'Frame Select'}, {'name': 'Math', 'bl_idname': 'TextureNodeMath', 'label': 'A > B', 'location': [280.0, -100.0], 'parent': 'Frame Compare', 'operation': 'GREATER_THAN', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Math.001', 'bl_idname': 'TextureNodeMath', 'label': 'A < B', 'location': [280.0, -520.0], 'parent': 'Frame Compare', 'operation': 'LESS_THAN', 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}}, {'name': 'Switch', 'bl_idname': 'TextureNodeSwitch', 'label': 'A < B', 'location': [80.0, -520.0], 'parent': 'Frame Select', 'input_type': 'RGBA', 'input_defaults': {'0': 0.0, '1': [0.800000011920929, 0.800000011920929, 0.800000011920929, 1.0], '2': [0.800000011920929, 0.800000011920929, 0.800000011920929, 1.0]}}, {'name': 'Switch.001', 'bl_idname': 'TextureNodeSwitch', 'label': 'A > B', 'location': [360.0, -320.0], 'parent': 'Frame Select', 'input_type': 'RGBA', 'input_defaults': {'0': 0.0, '1': [0.800000011920929, 0.800000011920929, 0.800000011920929, 1.0], '2': [0.800000011920929, 0.800000011920929, 0.800000011920929, 1.0]}}], 'links': [['Group Input', 0, 'Math', 0], ['Group Input', 1, 'Math', 1], ['Group Input', 0, 'Math.001', 0], ['Group Input', 1, 'Math.001', 1], ['Math.001', 0, 'Switch', 0], ['Group Input', 3, 'Switch', 1], ['Group Input', 4, 'Switch', 2], ['Math', 0, 'Switch.001', 0], ['Switch', 0, 'Switch.001', 1], ['Group Input', 2, 'Switch.001', 2], ['Switch.001', 0, 'Group Output', 0]]}, {'name': 'Polygon SDF', 'tree_type': 'TextureNodeTree', 'catalog_id': '50b737f5-5d7b-48cf-9932-9f5919a3aeb3', 'description': 'Regular polygon signed distance field (SDF): signed distance (negative inside, [-1, 1]) and mask of a polygon with adjustable sides, rotation, scale, size, exponent, explode and softness', 'interface': [{'name': 'Mask [0,1]', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}, {'name': 'SDF [-1, 1]', 'in_out': 'OUTPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}, {'name': 'Number of sides', 'in_out': 'INPUT', 'socket_type': 'NodeSocketInt', 'min': 3, 'max': 2147483647, 'default': 3}, {'name': 'Exponent', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}, {'name': 'Scale', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -10000.0, 'max': 10000.0, 'default': 1.0}, {'name': 'Size X', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -10000.0, 'max': 10000.0, 'default': 1.0}, {'name': 'Size Y', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -10000.0, 'max': 10000.0, 'default': 1.0}, {'name': 'Degrees', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -100.0, 'max': 100.0, 'default': 0.0}, {'name': 'Explode', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -0.009999999776482582, 'max': 2.0, 'default': -0.009999999776482582}, {'name': 'Triangle Size X', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': 0.0, 'max': 10.0, 'default': 1.0}, {'name': 'Triangle Size Y', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': 0.0, 'max': 10.0, 'default': 1.0}, {'name': 'Softness', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -3.4028234663852886e+38, 'max': 3.4028234663852886e+38, 'default': 0.0}, {'name': 'Offset X', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -10000.0, 'max': 10000.0, 'default': 0.0}, {'name': 'Offset Y', 'in_out': 'INPUT', 'socket_type': 'NodeSocketFloat', 'min': -10000.0, 'max': 10000.0, 'default': 0.0}], 'nodes': [{'name': 'Frame 1', 'bl_idname': 'NodeFrame', 'label': '01 Input & sides', 'location': [-30.0, 36.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Frame 2', 'bl_idname': 'NodeFrame', 'label': '02 Angle folding', 'location': [930.0, 36.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Frame 3', 'bl_idname': 'NodeFrame', 'label': '03 Sector & bisector', 'location': [3170.0, 36.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Frame 4', 'bl_idname': 'NodeFrame', 'label': '04 Local frame & sampling', 'location': [6370.0, 36.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Frame 5', 'bl_idname': 'NodeFrame', 'label': '05 Wedge, mask & output', 'location': [10210.0, 36.0], 'props': {'label_size': 20, 'shrink': True}}, {'name': 'Group Input', 'bl_idname': 'NodeGroupInput', 'label': 'Inputs', 'location': [30.0, -2896.0], 'parent': 'Frame 1', 'output_defaults': {'0': 3, '1': 0.0, '2': 1.0, '3': 1.0, '4': 1.0, '5': 0.0, '6': 0.0, '7': 1.0, '8': 1.0, '9': 0.0, '10': 0.0, '11': 0.0}}, {'name': 'Group Output', 'bl_idname': 'NodeGroupOutput', 'label': 'SDF', 'location': [3230.0, -36.0], 'parent': 'Frame 5', 'props': {'is_active_output': True}, 'input_defaults': {'0': 0.0, '1': 0.0}}, {'name': 'Scale Vector', 'bl_idname': 'TextureNodeVectorMath', 'label': 'size xy', 'location': [30.0, -36.0], 'parent': 'Frame 3', 'operation': 'DIVIDE', 'input_defaults': {'0': [0.0, 0.0, 0.0], '1': [0.5, 0.5, 0.5], '2': [0.0, 0.0, 0.0], '3': 1.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0], '1': 0.0}}, {'name': 'Separate XY', 'bl_idname': 'TextureNodeSeparateXYZ', 'label': 'x, y', 'location': [2590.0, -296.0], 'parent': 'Frame 4', 'input_defaults': {'0': [0.0, 0.0, 0.0]}, 'output_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}}, {'name': 'Radius', 'bl_idname': 'TextureNodeVectorMath', 'label': 'r = length(p)', 'location': [2590.0, -36.0], 'parent': 'Frame 4', 'operation': 'LENGTH', 'input_defaults': {'0': [0.0, 0.0, 0.0], '1': [0.0, 0.0, 0.0], '2': [0.0, 0.0, 0.0], '3': 1.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0], '1': 0.0}}, {'name': 'Theta', 'bl_idname': 'TextureNodeMath', 'label': 'theta = atan2(y, x)', 'location': [2910.0, -36.0], 'parent': 'Frame 4', 'operation': 'ARCTAN2', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Sides Trunc', 'bl_idname': 'TextureNodeMath', 'label': 'N = trunc(sides)', 'location': [30.0, -296.0], 'parent': 'Frame 2', 'operation': 'TRUNC', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Theta * N', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3230.0, -36.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Angle / 2pi', 'bl_idname': 'TextureNodeMath', 'label': 'theta * N / 2pi', 'location': [3550.0, -36.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.15915493667125702, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Fold', 'bl_idname': 'TextureNodeMath', 'label': 'fold into one side sector', 'location': [30.0, -36.0], 'parent': 'Frame 5', 'operation': 'FRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Fold * 2pi', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -36.0], 'parent': 'Frame 5', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 6.2831854820251465, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Phi', 'bl_idname': 'TextureNodeMath', 'label': 'local angle in [0, 2pi/N)', 'location': [670.0, -36.0], 'parent': 'Frame 5', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'pi / N', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -296.0], 'parent': 'Frame 2', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 3.1415927410125732, '1': 3.1415927410125732, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'pi/2 - pi/N', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -36.0], 'parent': 'Frame 2', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 1.5707963705062866, '1': 1.5707963705062866, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Phi + Offset', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [990.0, -36.0], 'parent': 'Frame 5', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Sin(Phi - pi/N)', 'bl_idname': 'TextureNodeMath', 'label': 'cos(Phi - pi/N)', 'location': [1310.0, -36.0], 'parent': 'Frame 5', 'operation': 'SINE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Sin(pi/2 - pi/N)', 'bl_idname': 'TextureNodeMath', 'label': 'cos(pi/N)', 'location': [990.0, -296.0], 'parent': 'Frame 2', 'operation': 'SINE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Boundary Ratio', 'bl_idname': 'TextureNodeMath', 'label': 'cos(phi-pi/N) / cos(pi/N)', 'location': [1630.0, -36.0], 'parent': 'Frame 5', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Pow Exponent', 'bl_idname': 'TextureNodeMath', 'label': 'ratio ^ Exponent', 'location': [1950.0, -36.0], 'parent': 'Frame 5', 'operation': 'POWER', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Value', 'bl_idname': 'TextureNodeMath', 'label': 'clamp(boundary - r, 0, 1)', 'location': [2270.0, -36.0], 'parent': 'Frame 5', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Mask', 'bl_idname': 'TextureNodeMath', 'label': 'Value > 0', 'location': [2910.0, -36.0], 'parent': 'Frame 5', 'operation': 'GREATER_THAN', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'UV Map', 'bl_idname': 'TextureNodeUVMap', 'label': 'UV [0,1]', 'location': [30.0, -296.0], 'parent': 'Frame 1', 'output_defaults': {'0': [0.0, 0.0, 0.0]}}, {'name': 'Combine XYZ', 'bl_idname': 'TextureNodeCombineXYZ', 'label': '', 'location': [670.0, -556.0], 'parent': 'Frame 1', 'input_defaults': {'0': 0.0, '1': 0.0, '2': 1.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0]}}, {'name': 'Scale Vector.001', 'bl_idname': 'TextureNodeVectorMath', 'label': 'scale', 'location': [1950.0, -36.0], 'parent': 'Frame 2', 'operation': 'DIVIDE', 'input_defaults': {'0': [0.0, 0.0, 0.0], '1': [0.5, 0.5, 0.5], '2': [0.0, 0.0, 0.0], '3': 1.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0], '1': 0.0}}, {'name': 'Math', 'bl_idname': 'TextureNodeMath', 'label': 'scale', 'location': [350.0, -1076.0], 'parent': 'Frame 1', 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Math.001', 'bl_idname': 'TextureNodeMath', 'label': 'size x', 'location': [350.0, -1336.0], 'parent': 'Frame 1', 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Math.002', 'bl_idname': 'TextureNodeMath', 'label': 'size y', 'location': [350.0, -1596.0], 'parent': 'Frame 1', 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Scale Vector.002', 'bl_idname': 'TextureNodeVectorMath', 'label': 'size xy', 'location': [30.0, -556.0], 'parent': 'Frame 2', 'operation': 'DIVIDE', 'input_defaults': {'0': [0.0, 0.0, 0.0], '1': [2.0, 2.0, 2.0], '2': [0.0, 0.0, 0.0], '3': 1.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0], '1': 0.0}}, {'name': 'Math.003', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -36.0], 'parent': 'Frame 1', 'operation': 'FLOOR', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Clamp', 'bl_idname': 'TextureNodeClamp', 'label': '', 'location': [670.0, -816.0], 'parent': 'Frame 1', 'input_defaults': {'0': 1.0, '1': 3.0, '2': 1000.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Math.005', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -816.0], 'parent': 'Frame 1', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 1.0, '1': -1.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Mapping', 'bl_idname': 'TextureNodeMapping', 'label': '', 'location': [1630.0, -36.0], 'parent': 'Frame 2', 'props': {'vector_type': 'TEXTURE'}, 'input_defaults': {'0': [0.0, 0.0, 0.0], '1': [0.5, 0.5, 0.0], '2': [0.0, 0.0, 0.0], '3': [0.5, 0.5, 0.5]}, 'output_defaults': {'0': [0.0, 0.0, 0.0]}}, {'name': 'Combine XYZ.001', 'bl_idname': 'TextureNodeCombineXYZ', 'label': '', 'location': [1310.0, -36.0], 'parent': 'Frame 2', 'input_defaults': {'0': 0.0, '1': 0.0, '2': 45.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0]}}, {'name': 'Math.004', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [990.0, -36.0], 'parent': 'Frame 2', 'operation': 'RADIANS', 'use_clamp': False, 'input_defaults': {'0': 45.0, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Math.006', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -296.0], 'parent': 'Frame 1', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 360.0, '1': 4.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Math.007', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.0, -36.0], 'parent': 'Frame 2', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 60.0, '1': 2.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Math.008', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -36.0], 'parent': 'Frame 2', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 360.0, '1': -1.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Math.009', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -296.0], 'parent': 'Frame 2', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 360.0, '1': -1.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'UE If (Float)', 'bl_idname': 'TextureNodeGroup', 'label': '', 'location': [670.0, -36.0], 'parent': 'Frame 1', 'node_tree': 'If (Float)', 'input_defaults': {'0': 0.0, '1': 0.0, '2': 4.0, '3': 2.0, '4': 2.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Sep (Explode/Triangle)', 'bl_idname': 'TextureNodeSeparateXYZ', 'label': '', 'location': [350.0, -36.0], 'parent': 'Frame 3', 'input_defaults': {'0': [0.0, 0.0, 0.0]}, 'output_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}}, {'name': 'Theta (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -4036.0], 'parent': 'Frame 3', 'operation': 'ARCTAN2', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Theta * N (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [990.0, -4036.0], 'parent': 'Frame 3', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Angle / 2pi (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1310.0, -4036.0], 'parent': 'Frame 3', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.15915493667125702, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Sector Index (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1630.0, -4036.0], 'parent': 'Frame 3', 'operation': 'FLOOR', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Sector + 0.5 (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1950.0, -4036.0], 'parent': 'Frame 3', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '2pi / N (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.0, -4036.0], 'parent': 'Frame 2', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 6.2831854820251465, '1': 6.2831854820251465, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Bisector Alpha (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2270.0, -4036.0], 'parent': 'Frame 3', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'cos Alpha (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -4036.0], 'parent': 'Frame 3', 'operation': 'COSINE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'sin Alpha (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -4296.0], 'parent': 'Frame 3', 'operation': 'SINE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'X*cosA (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2910.0, -4036.0], 'parent': 'Frame 3', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Y*sinA (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2910.0, -4296.0], 'parent': 'Frame 3', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Local X (radial) (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.0, -4036.0], 'parent': 'Frame 4', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Y*cosA (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2910.0, -4556.0], 'parent': 'Frame 3', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'X*sinA (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2910.0, -4816.0], 'parent': 'Frame 3', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Local Y (tangential) (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [30.0, -4296.0], 'parent': 'Frame 4', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '3*cos(pi/N) (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1310.0, -4036.0], 'parent': 'Frame 2', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 3.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Centroid X (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1630.0, -4036.0], 'parent': 'Frame 2', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 2.0, '1': 2.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Triangle Size X Safe (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -4296.0], 'parent': 'Frame 1', 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0010000000474974513, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Triangle Size Y Safe (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -4036.0], 'parent': 'Frame 1', 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0010000000474974513, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'LocalX - Explode (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -4036.0], 'parent': 'Frame 4', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'LocalX - Cx (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -4036.0], 'parent': 'Frame 4', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'LocalX Scaled (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [990.0, -4036.0], 'parent': 'Frame 4', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Local X Sample (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1310.0, -4036.0], 'parent': 'Frame 4', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Local Y Sample (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -4296.0], 'parent': 'Frame 4', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Lx*cosA (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1630.0, -4296.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Ly*sinA (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -4556.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'World X (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1950.0, -4296.0], 'parent': 'Frame 4', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Lx*sinA (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1630.0, -4036.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Ly*cosA (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -4296.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'World Y (E)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1950.0, -4036.0], 'parent': 'Frame 4', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Combine (Explode/Triangle)', 'bl_idname': 'TextureNodeCombineXYZ', 'label': '', 'location': [2270.0, -36.0], 'parent': 'Frame 4', 'input_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0]}}, {'name': 'sin(pi/N) (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -5696.0], 'parent': 'Frame 2', 'operation': 'SINE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Abs LocalY Sample (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [670.0, -5696.0], 'parent': 'Frame 4', 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'sin(pi/N)*LxS (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1630.0, -5696.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'cos(pi/N)*AbsLyS (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [990.0, -5696.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Wedge Distance (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1950.0, -5696.0], 'parent': 'Frame 4', 'operation': 'SUBTRACT', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Inside Wedge (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2270.0, -5696.0], 'parent': 'Frame 4', 'operation': 'GREATER_THAN', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Inside*10 (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -5696.0], 'parent': 'Frame 4', 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 10.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Gated Wedge Dist (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2910.0, -5696.0], 'parent': 'Frame 4', 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Final Value (W)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -5696.0], 'parent': 'Frame 5', 'operation': 'MINIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'PI / 2', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -296.0], 'parent': 'Frame 1', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 2.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '1 / TAU', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [350.0, -1856.0], 'parent': 'Frame 1', 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 1.0, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Constants', 'bl_idname': 'TextureNodeGroup', 'label': '', 'location': [30.0, -2376.0], 'parent': 'Frame 1', 'node_tree': 'Constants', 'output_defaults': {'0': 0.0, '1': 0.0, '2': 0.0, '3': 0.0, '4': 0.0}}, {'name': 'Constants.001', 'bl_idname': 'TextureNodeGroup', 'label': '', 'location': [30.0, -816.0], 'parent': 'Frame 1', 'node_tree': 'Constants', 'output_defaults': {'0': 0.0, '1': 0.0, '2': 0.0, '3': 0.0, '4': 0.0}}, {'name': 'Group Input.001', 'bl_idname': 'NodeGroupInput', 'label': 'Inputs', 'location': [30.0, -3156.0], 'parent': 'Frame 1', 'output_defaults': {'0': 3, '1': 0.0, '2': 1.0, '3': 1.0, '4': 1.0, '5': 0.0, '6': 0.0, '7': 1.0, '8': 1.0, '9': 0.0, '10': 0.0, '11': 0.0}}, {'name': 'Group Input.002', 'bl_idname': 'NodeGroupInput', 'label': 'Inputs', 'location': [30.0, -1596.0], 'parent': 'Frame 1', 'output_defaults': {'0': 3, '1': 0.0, '2': 1.0, '3': 1.0, '4': 1.0, '5': 0.0, '6': 0.0, '7': 1.0, '8': 1.0, '9': 0.0, '10': 0.0, '11': 0.0}}, {'name': 'Is It Odd Or Even.001', 'bl_idname': 'TextureNodeGroup', 'label': '', 'location': [350.0, -556.0], 'parent': 'Frame 1', 'node_tree': 'Is It Odd Or Even', 'input_defaults': {'0': 8}, 'output_defaults': {'0': 0.0}}, {'name': 'Group Input.003', 'bl_idname': 'NodeGroupInput', 'label': 'Inputs', 'location': [30.0, -1336.0], 'parent': 'Frame 1', 'output_defaults': {'0': 3, '1': 0.0, '2': 1.0, '3': 1.0, '4': 1.0, '5': 0.0, '6': 0.0, '7': 1.0, '8': 1.0, '9': 0.0, '10': 0.0, '11': 0.0}}, {'name': 'Group Input.004', 'bl_idname': 'NodeGroupInput', 'label': 'Inputs', 'location': [30.0, -2116.0], 'parent': 'Frame 1', 'output_defaults': {'0': 3, '1': 0.0, '2': 1.0, '3': 1.0, '4': 1.0, '5': 0.0, '6': 0.0, '7': 1.0, '8': 1.0, '9': 0.0, '10': 0.0, '11': 0.0}}, {'name': 'Group Input.006', 'bl_idname': 'NodeGroupInput', 'label': 'Inputs', 'location': [30.0, -1856.0], 'parent': 'Frame 1', 'output_defaults': {'0': 3, '1': 0.0, '2': 1.0, '3': 1.0, '4': 1.0, '5': 0.0, '6': 0.0, '7': 1.0, '8': 1.0, '9': 0.0, '10': 0.0, '11': 0.0}}, {'name': 'Group Input.007', 'bl_idname': 'NodeGroupInput', 'label': '', 'location': [1950.0, -5100.0], 'output_defaults': {'0': 3, '1': 0.0, '2': 1.0, '3': 1.0, '4': 1.0, '5': 0.0, '6': -0.009999999776482582, '7': 1.0, '8': 1.0, '9': 0.0, '10': 0.0, '11': 0.0}}, {'name': '-Final Value', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -5366.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': -1.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'soft_safe', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -5750.0], 'operation': 'MAXIMUM', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.0010000000474974513, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '2*soft_safe', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2910.0, -5750.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 2.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'ring/(2soft)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3080.0, -5750.0], 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 't raw (soft)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3230.0, -5750.0], 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': -1.0, '1': 0.5, '2': 0.5}, 'output_defaults': {'0': 0.0}}, {'name': 't clamp', 'bl_idname': 'TextureNodeClamp', 'label': '', 'location': [3400.0, -5750.0], 'input_defaults': {'0': 1.0, '1': 0.0, '2': 1.0}, 'output_defaults': {'0': 0.0}}, {'name': 't*t soft', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3570.0, -5750.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '3-2t soft', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3570.0, -5820.0], 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': -2.0, '1': 0.5, '2': 3.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Mask soft', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3740.0, -5785.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Soft*1000', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -5916.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 1000.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Soft Gate', 'bl_idname': 'TextureNodeClamp', 'label': '', 'location': [2910.0, -5916.0], 'input_defaults': {'0': 1.0, '1': 0.0, '2': 1.0}, 'output_defaults': {'0': 0.0}}, {'name': '1-Soft Gate', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2910.0, -5985.0], 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': -1.0, '1': 0.5, '2': 1.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Mask hard*(1-g)', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3400.0, -5600.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Mask final', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3910.0, -5600.0], 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Mask clamped [0,1]', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2910.0, -156.0], 'operation': 'MULTIPLY_ADD', 'use_clamp': False, 'input_defaults': {'0': 1.0, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '-Final n', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -416.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 1.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '-Final n.001', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2590.0, -416.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': -1.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'd/2 n', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [2800.0, -416.0], 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 2.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '|d/2| n', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3010.0, -416.0], 'operation': 'ABSOLUTE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': '1+|d/2| n', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3220.0, -416.0], 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 1.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 's/(1+|s|) n', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3430.0, -416.0], 'operation': 'DIVIDE', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'SDF out n', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3640.0, -416.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'SDF x2 [-1, 1]', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [3050.0, -296.0], 'operation': 'MULTIPLY', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 2.0, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Offset X + 0.5', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1210.0, 124.0], 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Offset Y + 0.5', 'bl_idname': 'TextureNodeMath', 'label': '', 'location': [1210.0, -36.0], 'operation': 'ADD', 'use_clamp': False, 'input_defaults': {'0': 0.5, '1': 0.5, '2': 0.0}, 'output_defaults': {'0': 0.0}}, {'name': 'Offset Centered', 'bl_idname': 'TextureNodeCombineXYZ', 'label': '', 'location': [1410.0, 44.0], 'input_defaults': {'0': 0.0, '1': 0.0, '2': 0.0}, 'output_defaults': {'0': [0.0, 0.0, 0.0]}}], 'links': [['Separate XY', 0, 'Theta', 1], ['Separate XY', 1, 'Theta', 0], ['Theta', 0, 'Theta * N', 0], ['Sides Trunc', 0, 'Theta * N', 1], ['Theta * N', 0, 'Angle / 2pi', 0], ['Angle / 2pi', 0, 'Fold', 0], ['Fold * 2pi', 0, 'Phi', 0], ['Sides Trunc', 0, 'Phi', 1], ['Sides Trunc', 0, 'pi / N', 1], ['pi / N', 0, 'pi/2 - pi/N', 1], ['Phi', 0, 'Phi + Offset', 0], ['pi/2 - pi/N', 0, 'Phi + Offset', 1], ['Phi + Offset', 0, 'Sin(Phi - pi/N)', 0], ['pi/2 - pi/N', 0, 'Sin(pi/2 - pi/N)', 0], ['Boundary Ratio', 0, 'Pow Exponent', 0], ['Pow Exponent', 0, 'Value', 0], ['Radius', 1, 'Value', 1], ['Sin(pi/2 - pi/N)', 0, 'Boundary Ratio', 0], ['Sin(Phi - pi/N)', 0, 'Boundary Ratio', 1], ['Math.001', 0, 'Combine XYZ', 0], ['Math.002', 0, 'Combine XYZ', 1], ['Scale Vector.002', 0, 'Scale Vector', 1], ['Mapping', 0, 'Scale Vector.001', 0], ['Scale Vector.001', 0, 'Scale Vector', 0], ['Math', 0, 'Scale Vector.001', 1], ['Combine XYZ', 0, 'Scale Vector.002', 0], ['Clamp', 0, 'Sides Trunc', 0], ['Math.003', 0, 'Clamp', 0], ['Math.005', 0, 'Pow Exponent', 1], ['UV Map', 0, 'Mapping', 0], ['Math.004', 0, 'Combine XYZ.001', 2], ['Combine XYZ.001', 0, 'Mapping', 2], ['Math.009', 0, 'Math.004', 0], ['Math.007', 0, 'Math.008', 0], ['Is It Odd Or Even.001', 0, 'Math.006', 1], ['Math.008', 0, 'Math.009', 0], ['Math.006', 0, 'Math.007', 0], ['UE If (Float)', 0, 'Math.007', 1], ['Scale Vector', 0, 'Sep (Explode/Triangle)', 0], ['Sep (Explode/Triangle)', 1, 'Theta (E)', 0], ['Sep (Explode/Triangle)', 0, 'Theta (E)', 1], ['Theta (E)', 0, 'Theta * N (E)', 0], ['Clamp', 0, 'Theta * N (E)', 1], ['Theta * N (E)', 0, 'Angle / 2pi (E)', 0], ['Angle / 2pi (E)', 0, 'Sector Index (E)', 0], ['Sector Index (E)', 0, 'Sector + 0.5 (E)', 0], ['Clamp', 0, '2pi / N (E)', 1], ['Sector + 0.5 (E)', 0, 'Bisector Alpha (E)', 0], ['2pi / N (E)', 0, 'Bisector Alpha (E)', 1], ['Bisector Alpha (E)', 0, 'cos Alpha (E)', 0], ['Bisector Alpha (E)', 0, 'sin Alpha (E)', 0], ['Sep (Explode/Triangle)', 0, 'X*cosA (E)', 0], ['cos Alpha (E)', 0, 'X*cosA (E)', 1], ['Sep (Explode/Triangle)', 1, 'Y*sinA (E)', 0], ['sin Alpha (E)', 0, 'Y*sinA (E)', 1], ['X*cosA (E)', 0, 'Local X (radial) (E)', 0], ['Y*sinA (E)', 0, 'Local X (radial) (E)', 1], ['Sep (Explode/Triangle)', 1, 'Y*cosA (E)', 0], ['cos Alpha (E)', 0, 'Y*cosA (E)', 1], ['Sep (Explode/Triangle)', 0, 'X*sinA (E)', 0], ['sin Alpha (E)', 0, 'X*sinA (E)', 1], ['Y*cosA (E)', 0, 'Local Y (tangential) (E)', 0], ['X*sinA (E)', 0, 'Local Y (tangential) (E)', 1], ['Sin(pi/2 - pi/N)', 0, '3*cos(pi/N) (E)', 0], ['3*cos(pi/N) (E)', 0, 'Centroid X (E)', 1], ['Local X (radial) (E)', 0, 'LocalX - Explode (E)', 0], ['Group Input', 6, 'LocalX - Explode (E)', 1], ['LocalX - Explode (E)', 0, 'LocalX - Cx (E)', 0], ['Centroid X (E)', 0, 'LocalX - Cx (E)', 1], ['LocalX - Cx (E)', 0, 'LocalX Scaled (E)', 0], ['Triangle Size Y Safe (E)', 0, 'LocalX Scaled (E)', 1], ['Centroid X (E)', 0, 'Local X Sample (E)', 0], ['LocalX Scaled (E)', 0, 'Local X Sample (E)', 1], ['Local Y (tangential) (E)', 0, 'Local Y Sample (E)', 0], ['Triangle Size X Safe (E)', 0, 'Local Y Sample (E)', 1], ['Local X Sample (E)', 0, 'Lx*cosA (E)', 0], ['cos Alpha (E)', 0, 'Lx*cosA (E)', 1], ['Local Y Sample (E)', 0, 'Ly*sinA (E)', 0], ['sin Alpha (E)', 0, 'Ly*sinA (E)', 1], ['Lx*cosA (E)', 0, 'World X (E)', 0], ['Ly*sinA (E)', 0, 'World X (E)', 1], ['Local X Sample (E)', 0, 'Lx*sinA (E)', 0], ['sin Alpha (E)', 0, 'Lx*sinA (E)', 1], ['Local Y Sample (E)', 0, 'Ly*cosA (E)', 0], ['cos Alpha (E)', 0, 'Ly*cosA (E)', 1], ['Lx*sinA (E)', 0, 'World Y (E)', 0], ['Ly*cosA (E)', 0, 'World Y (E)', 1], ['World X (E)', 0, 'Combine (Explode/Triangle)', 0], ['World Y (E)', 0, 'Combine (Explode/Triangle)', 1], ['Combine (Explode/Triangle)', 0, 'Separate XY', 0], ['Combine (Explode/Triangle)', 0, 'Radius', 0], ['pi / N', 0, 'sin(pi/N) (W)', 0], ['Local Y Sample (E)', 0, 'Abs LocalY Sample (W)', 0], ['sin(pi/N) (W)', 0, 'sin(pi/N)*LxS (W)', 0], ['Local X Sample (E)', 0, 'sin(pi/N)*LxS (W)', 1], ['Sin(pi/2 - pi/N)', 0, 'cos(pi/N)*AbsLyS (W)', 0], ['Abs LocalY Sample (W)', 0, 'cos(pi/N)*AbsLyS (W)', 1], ['sin(pi/N)*LxS (W)', 0, 'Wedge Distance (W)', 0], ['cos(pi/N)*AbsLyS (W)', 0, 'Wedge Distance (W)', 1], ['Wedge Distance (W)', 0, 'Inside Wedge (W)', 0], ['Inside Wedge (W)', 0, 'Inside*10 (W)', 0], ['Wedge Distance (W)', 0, 'Gated Wedge Dist (W)', 0], ['Inside*10 (W)', 0, 'Gated Wedge Dist (W)', 1], ['Value', 0, 'Final Value (W)', 0], ['Gated Wedge Dist (W)', 0, 'Final Value (W)', 1], ['Constants.001', 0, 'pi / N', 0], ['PI / 2', 0, 'pi/2 - pi/N', 0], ['1 / TAU', 0, 'Angle / 2pi', 1], ['1 / TAU', 0, 'Angle / 2pi (E)', 1], ['Constants', 1, '1 / TAU', 1], ['Group Input.001', 7, 'Triangle Size X Safe (E)', 0], ['Group Input.001', 8, 'Triangle Size Y Safe (E)', 0], ['Group Input.002', 0, 'Is It Odd Or Even.001', 0], ['Is It Odd Or Even.001', 0, 'UE If (Float)', 0], ['Group Input.003', 5, 'Math.009', 1], ['Group Input.004', 2, 'Math', 0], ['Group Input.004', 3, 'Math.001', 0], ['Group Input.004', 4, 'Math.002', 0], ['Group Input.006', 1, 'Math.005', 1], ['Constants', 1, '2pi / N (E)', 0], ['Constants.001', 0, 'PI / 2', 0], ['Group Input.002', 0, 'Math.003', 0], ['Fold', 0, 'Fold * 2pi', 0], ['Constants', 1, 'Fold * 2pi', 1], ['Final Value (W)', 0, '-Final Value', 0], ['Group Input.007', 9, 'soft_safe', 0], ['soft_safe', 0, '2*soft_safe', 0], ['2*soft_safe', 0, 'ring/(2soft)', 1], ['ring/(2soft)', 0, 't raw (soft)', 1], ['t raw (soft)', 0, 't clamp', 0], ['t clamp', 0, 't*t soft', 0], ['t clamp', 0, 't*t soft', 1], ['t clamp', 0, '3-2t soft', 1], ['t*t soft', 0, 'Mask soft', 0], ['3-2t soft', 0, 'Mask soft', 1], ['Group Input.007', 9, 'Soft*1000', 0], ['Soft*1000', 0, 'Soft Gate', 0], ['Soft Gate', 0, '1-Soft Gate', 1], ['Mask', 0, 'Mask hard*(1-g)', 0], ['1-Soft Gate', 0, 'Mask hard*(1-g)', 1], ['Mask soft', 0, 'Mask final', 0], ['Soft Gate', 0, 'Mask final', 1], ['Mask hard*(1-g)', 0, 'Mask final', 2], ['Final Value (W)', 0, 'Mask', 0], ['-Final Value', 0, 'ring/(2soft)', 0], ['Mask final', 0, 'Mask clamped [0,1]', 1], ['Mask clamped [0,1]', 0, 'Group Output', 0], ['Final Value (W)', 0, '-Final n', 0], ['Final Value (W)', 0, '-Final n.001', 0], ['-Final n', 0, 'd/2 n', 0], ['d/2 n', 0, '|d/2| n', 0], ['|d/2| n', 0, '1+|d/2| n', 0], ['d/2 n', 0, 's/(1+|s|) n', 0], ['1+|d/2| n', 0, 's/(1+|s|) n', 1], ['s/(1+|s|) n', 0, 'SDF out n', 0], ['SDF out n', 0, 'SDF x2 [-1, 1]', 0], ['SDF x2 [-1, 1]', 0, 'Group Output', 1], ['Group Input', 10, 'Offset X + 0.5', 0], ['Group Input', 11, 'Offset Y + 0.5', 0], ['Offset X + 0.5', 0, 'Offset Centered', 0], ['Offset Y + 0.5', 0, 'Offset Centered', 1], ['Offset Centered', 0, 'Mapping', 1]]}]
 
@@ -4557,6 +5236,7 @@ GROUPS = [ARROW_SDF, LEAF_SDF, CIRCLE_SDF, sdf_viewer_spec(), CROSS_SDF, HEART_S
 
 def build_group(spec):
     group = bpy.data.node_groups.new(spec["name"], spec["tree_type"])
+    group.bl_icon = spec.get("icon", "NODETREE")
     group.use_fake_user = True
     if "description" in spec:
         group.description = spec["description"]
@@ -4680,6 +5360,7 @@ def build_group(spec):
     asset_data = group.asset_data
     assert asset_data is not None
     asset_data.catalog_id = spec["catalog_id"]
+    group.bl_icon = spec.get("icon", "NODETREE")
     return group
 
 
@@ -4696,8 +5377,14 @@ def main():
     # Start from an empty file so no factory scene data leaks into the asset file.
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
+    built = {}
     for spec in GROUPS:
-        build_group(spec)
+        built[spec["name"]] = build_group(spec)
+
+    # Creating later groups (or group nodes referencing earlier ones) resets
+    # a tree's bl_icon to its tree-type default, so apply icons last.
+    for spec in GROUPS:
+        built[spec["name"]].bl_icon = spec.get("icon", "NODETREE")
 
     bpy.ops.wm.save_as_mainfile(filepath=output, compress=True)
     print("Wrote", output)

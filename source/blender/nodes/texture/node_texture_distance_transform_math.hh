@@ -109,9 +109,13 @@ float horizontal_distance_sq(const int width,
                              const bool tileable,
                              const float threshold,
                              const bool seed_foreground,
-                             Sample sample_at)
+                             Sample sample_at,
+                             int *nearest_x = nullptr)
 {
   if (is_seed(sample_at(x, y), threshold, seed_foreground)) {
+    if (nearest_x) {
+      *nearest_x = x;
+    }
     return 0.0f;
   }
   if (tileable) {
@@ -119,9 +123,11 @@ float horizontal_distance_sq(const int width,
     for (int d = 1; d <= max_d; d++) {
       const int xl = wrap_index(x - d, width);
       const int xr = wrap_index(x + d, width);
-      if (is_seed(sample_at(xl, y), threshold, seed_foreground) ||
-          is_seed(sample_at(xr, y), threshold, seed_foreground))
-      {
+      const bool left = is_seed(sample_at(xl, y), threshold, seed_foreground);
+      if (left || is_seed(sample_at(xr, y), threshold, seed_foreground)) {
+        if (nearest_x) {
+          *nearest_x = left ? xl : xr;
+        }
         return float(d * d);
       }
     }
@@ -129,9 +135,15 @@ float horizontal_distance_sq(const int width,
   }
   for (int d = 1; d < width; d++) {
     if (x - d >= 0 && is_seed(sample_at(x - d, y), threshold, seed_foreground)) {
+      if (nearest_x) {
+        *nearest_x = x - d;
+      }
       return float(d * d);
     }
     if (x + d < width && is_seed(sample_at(x + d, y), threshold, seed_foreground)) {
+      if (nearest_x) {
+        *nearest_x = x + d;
+      }
       return float(d * d);
     }
     if (x - d < 0 && x + d >= width) {
@@ -151,60 +163,42 @@ float exact_distance_transform_pixels(const int width,
                                       const bool tileable,
                                       const float threshold,
                                       const bool seed_foreground,
-                                      Sample sample_at)
+                                      Sample sample_at,
+                                      int *nearest_seed = nullptr)
 {
   if (is_seed(sample_at(x, y), threshold, seed_foreground)) {
+    if (nearest_seed) {
+      nearest_seed[0] = x;
+      nearest_seed[1] = y;
+    }
     return 0.0f;
   }
   float best = std::numeric_limits<float>::infinity();
-  if (tileable) {
-    const int max_d = height / 2;
-    for (int d = 0; d <= max_d; d++) {
-      const float dd = float(d * d);
-      if (dd >= best) {
-        break;
-      }
-      const int r0 = wrap_index(y - d, height);
-      const float g0 = horizontal_distance_sq(
-          width, x, r0, true, threshold, seed_foreground, sample_at);
-      if (std::isfinite(g0)) {
-        best = std::min(best, g0 + dd);
-      }
-      if (d > 0) {
-        const int r1 = wrap_index(y + d, height);
-        if (r1 != r0) {
-          const float g1 = horizontal_distance_sq(
-            width, x, r1, true, threshold, seed_foreground, sample_at);
-          if (std::isfinite(g1)) {
-            best = std::min(best, g1 + dd);
-          }
-        }
+  const auto consider_row = [&](const int row, const float dy_sq) {
+    int seed_x = 0;
+    const float dx_sq = horizontal_distance_sq(
+        width, x, row, tileable, threshold, seed_foreground, sample_at, &seed_x);
+    if (dx_sq + dy_sq < best) {
+      best = dx_sq + dy_sq;
+      if (nearest_seed) {
+        nearest_seed[0] = seed_x;
+        nearest_seed[1] = row;
       }
     }
-  }
-  else {
-    for (int d = 0; d < height; d++) {
-      const float dd = float(d * d);
-      if (dd >= best) {
-        break;
-      }
-      if (y - d >= 0) {
-        const float g0 = horizontal_distance_sq(
-            width, x, y - d, false, threshold, seed_foreground, sample_at);
-        if (std::isfinite(g0)) {
-          best = std::min(best, g0 + dd);
-        }
-      }
-      if (d > 0 && y + d < height) {
-        const float g1 = horizontal_distance_sq(
-            width, x, y + d, false, threshold, seed_foreground, sample_at);
-        if (std::isfinite(g1)) {
-          best = std::min(best, g1 + dd);
-        }
-      }
-      if (y - d < 0 && y + d >= height) {
-        break;
-      }
+  };
+  const int max_d = tileable ? height / 2 : height - 1;
+  for (int d = 0; d <= max_d; d++) {
+    const float dy_sq = float(d * d);
+    if (dy_sq >= best) {
+      break;
+    }
+    const int above = tileable ? wrap_index(y - d, height) : y - d;
+    const int below = tileable ? wrap_index(y + d, height) : y + d;
+    if (above >= 0) {
+      consider_row(above, dy_sq);
+    }
+    if (d > 0 && below < height && below != above) {
+      consider_row(below, dy_sq);
     }
   }
   if (!std::isfinite(best)) {

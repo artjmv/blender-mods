@@ -13,9 +13,11 @@
 #include "DNA_curve_types.h"
 #include "DNA_curveprofile_types.h"
 #include "DNA_movieclip_types.h"
+#include "DNA_node_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
 
+#include "BLI_listbase.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_rotation_c.hh"
 #include "BLI_polyfill_2d.hh"
@@ -2101,6 +2103,159 @@ static bool point_draw_handles(CurveProfilePoint *point)
   return (point->flag & PROF_SELECT &&
           (ELEM(point->h1, HD_FREE, HD_ALIGN) || ELEM(point->h2, HD_FREE, HD_ALIGN))) ||
          point->flag & PROF_H1_SELECT || point->flag & PROF_H2_SELECT;
+}
+
+
+/**
+ * Draws the Levels histogram widget: transfer curve over a histogram box, with three
+ * downward triangles on top (input min / gamma / input max) and two upward triangles at
+ * the bottom (output min / output max). `but->poin` is the Levels `bNode`.
+ */
+void draw_but_LEVELSHISTOGRAM(ARegion * /*region*/,
+                              Button *but,
+                              const uiWidgetColors *wcol,
+                              const rcti *rect)
+{
+  bNode *node = reinterpret_cast<bNode *>(but->poin);
+  if (node == nullptr) {
+    return;
+  }
+  const auto socket_value = [node](const int index) -> float {
+    bNodeSocket *sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, index));
+    return (sock != nullptr && sock->default_value != nullptr) ?
+               static_cast<bNodeSocketValueFloat *>(sock->default_value)->value :
+               0.0f;
+  };
+  const float in_min = socket_value(1);
+  const float in_max = socket_value(2);
+  const float gamma = socket_value(3);
+  const float out_min = socket_value(4);
+  const float out_max = socket_value(5);
+
+  /* Value Scan / Value Range reuse this button as a read-only feedback ramp:
+   * input 0..1 left->right, each strip shaded with the node's own output for
+   * that input (socket defaults), so moving Position/Contrast/Range sliders
+   * below updates the ramp live. Handles stay disabled for these nodes. */
+  const bool is_scan = STREQ(node->idname, "TextureNodeValueScan");
+  const bool is_range = STREQ(node->idname, "TextureNodeValueRange");
+  if (is_scan || is_range) {
+    GPUVertFormat *ramp_format = immVertexFormat();
+    const uint ramp_pos = GPU_vertformat_attr_add(ramp_format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+    immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+    const float rw = float(BLI_rcti_size_x(rect));
+    constexpr int steps = 128;
+    for (int i = 0; i < steps; i++) {
+      const float x = float(i) / steps;
+      float y = 0.0f;
+      if (is_scan) {
+        const bool invert_position = (node->custom1 & 1) != 0;
+        const float p = invert_position ? in_min : 1.0f - in_min;
+        const float a = std::min(p * 2.0f, 1.0f);
+        const float b = std::max(p * 2.0f - 1.0f, 0.0f);
+        const float c = std::clamp(in_max * 0.5f, 0.0f, 1.0f);
+        const float lo = b + c * (a - b);
+        const float hi = a - c * (a - b);
+        y = (hi == lo) ? (x < lo ? 0.0f : 1.0f) : std::clamp((x - lo) / (hi - lo), 0.0f, 1.0f);
+      }
+      else {
+        const float half = in_min * 0.5f;
+        const float hi = std::min(in_max + half, in_max * 2.0f);
+        const float lo = std::max(in_max - half, in_max * 2.0f - 1.0f);
+        y = std::clamp(lo + x * (hi - lo), 0.0f, 1.0f);
+      }
+      immUniformColor3f(y, y, y);
+      const float x0 = rect->xmin + rw * float(i) / steps;
+      const float x1 = rect->xmin + rw * float(i + 1) / steps + 1.0f;
+      immRectf(ramp_pos, x0, rect->ymin, x1, rect->ymax);
+    }
+    immUniformColor3f(0.65f, 0.65f, 0.65f);
+    imm_draw_box_wire_2d(ramp_pos, rect->xmin, rect->ymin, rect->xmax, rect->ymax);
+    immUnbindProgram();
+    return;
+  }
+  const float span = in_max - in_min;
+  const float safe_gamma = gamma > 0.0f ? gamma : 1.0f;
+  const float gamma_t = powf(0.5f, safe_gamma);
+  const float gamma_pos = (span == 0.0f) ? in_min : in_min + span * gamma_t;
+
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+
+  /* ColorRamp-like strip: thin gradient bar, handles in the margins. */
+  const float rect_h = float(BLI_rcti_size_y(rect));
+  /* Color Ramp scale: bar height is UI_UNIT_Y of the 2.2*UI_UNIT_Y total. */
+  const float box_ymin = rect->ymin + rect_h * 0.29f;
+  const float box_ymax = rect->ymax - rect_h * 0.29f;
+  {
+    const int gstrips = 96;
+    const float gspan = in_max - in_min;
+    for (int i = 0; i < gstrips; i++) {
+      const float gx = float(i) / float(gstrips);
+      float gt = gspan == 0.0f ? 0.0f : std::clamp((gx - in_min) / gspan, 0.0f, 1.0f);
+      if (gt > 0.0f) {
+        gt = powf(gt, 1.0f / safe_gamma);
+      }
+      const float gv = std::clamp(out_min + gt * (out_max - out_min), 0.0f, 1.0f);
+      immUniformColor3f(gv, gv, gv);
+      const float gx0 = rect->xmin + (rect->xmax - rect->xmin) * float(i) / gstrips;
+      const float gx1 = rect->xmin + (rect->xmax - rect->xmin) * float(i + 1) / gstrips + 1.0f;
+      immRectf(pos, gx0, box_ymin, gx1, box_ymax);
+    }
+  }
+  immUniformColor3f(0.25f, 0.25f, 0.25f);
+  imm_draw_box_wire_2d(pos, rect->xmin, box_ymin, rect->xmax, box_ymax);
+
+  const float width = float(BLI_rcti_size_x(rect));
+  const float height = box_ymax - box_ymin;
+  const auto x_pix = [rect, width](const float v) {
+    return rect->xmin + std::clamp(v, 0.0f, 1.0f) * width;
+  };
+  const auto y_pix = [box_ymin, height](const float v) {
+    return box_ymin + std::clamp(v, 0.0f, 1.0f) * height;
+  };
+
+  /* ColorRamp-style handles: filled box + triangle pointing at the bar.
+   * Top (down): input min / gamma / input max. Bottom (up): output min/max. */
+  /* Handle sizes follow rect_h (already zoom-scaled), not fixed pixels. */
+  const float bar_h = box_ymax - box_ymin;
+  const float hw = bar_h / 3.5f; /* draw_colorband_handle half_width */
+  const float box_h = hw * 1.4f; /* draw_colorband_handle height */
+  const auto handle_level = [in_min, in_max, safe_gamma, out_min, out_max](const float vx) {
+    const float sp = in_max - in_min;
+    float t = sp == 0.0f ? 0.0f : std::clamp((vx - in_min) / sp, 0.0f, 1.0f);
+    if (t > 0.0f) {
+      t = powf(t, 1.0f / safe_gamma);
+    }
+    return std::clamp(out_min + t * (out_max - out_min), 0.0f, 1.0f);
+  };
+  const auto draw_handle = [&pos, hw, box_h, rect, rect_h](float cx, const float bar_edge, const bool top, const float gray) {
+    /* Keep edge handles (value 0/1) fully inside the rect instead of half-clipped. */
+    cx = std::clamp(cx, float(rect->xmin) + hw, float(rect->xmax) - hw);
+    const float tri_h = hw;
+    const float dir = top ? 1.0f : -1.0f;
+    /* triangle: base near box, tip at bar edge */
+    immUniformColor3f(0.75f, 0.75f, 0.75f);
+    immBegin(GPU_PRIM_TRIS, 3);
+    immVertex2f(pos, cx - hw, bar_edge + dir * tri_h);
+    immVertex2f(pos, cx + hw, bar_edge + dir * tri_h);
+    immVertex2f(pos, cx, bar_edge);
+    immEnd();
+    /* box with handle value */
+    const float by0 = bar_edge + dir * (tri_h + box_h);
+    const float by1 = bar_edge + dir * tri_h;
+    immUniformColor3f(0.0f, 0.0f, 0.0f);
+    immRectf(pos, cx - hw - 1.0f, std::min(by0, by1) - 1.0f, cx + hw + 1.0f, std::max(by0, by1) + 1.0f);
+    immUniformColor3f(gray, gray, gray);
+    immRectf(pos, cx - hw, std::min(by0, by1), cx + hw, std::max(by0, by1));
+  };
+  draw_handle(x_pix(in_min), box_ymax, true, handle_level(in_min));
+  draw_handle(x_pix(gamma_pos), box_ymax, true, handle_level(gamma_pos));
+  draw_handle(x_pix(in_max), box_ymax, true, handle_level(in_max));
+  draw_handle(x_pix(out_min), box_ymin, false, std::clamp(out_min, 0.0f, 1.0f));
+  draw_handle(x_pix(out_max), box_ymin, false, std::clamp(out_max, 0.0f, 1.0f));
+
+  immUnbindProgram();
 }
 
 void draw_but_CURVEPROFILE(ARegion *region,

@@ -28,10 +28,12 @@
 #include "node_texture_blur_math.hh"
 #include "node_texture_dilate_erode_math.hh"
 #include "node_texture_filter_math.hh"
+#include "node_texture_flood_fill_math.hh"
 #include "node_texture_warp_math.hh"
 #include "node_texture_directional_warp_math.hh"
 #include "node_texture_multi_directional_warp_math.hh"
 #include "node_texture_slope_blur_math.hh"
+#include "node_texture_non_uniform_blur_math.hh"
 #include "node_texture_polygon_math.hh"
 #include "node_texture_shape_math.hh"
 #include "node_texture_shape_glsl.hh"
@@ -2022,11 +2024,21 @@ class ProgramBuilder {
           return material_mode_;
       }
     }
+    /* Bucket Fill core (REG01): every output is GPU-usable. Region/Root/Index derive from the
+     * converged label; the statistical outputs read a per-root stats SSBO reduced on the host
+     * from the converged labels (canonical tileable intervals, dense index; see dispatch). */
+    if (node->type_legacy == TEX_NODE_FLOOD_FILL) {
+      /* Connectivity (Menu input 2) / Tileable (Boolean input 3) may be linked (e.g. from
+       * a node-group instance): the flattened graph resolves them to constants, and
+       * compile_node rejects non-constant drivers with a CPU fallback. The generators
+       * below read the effective constant values, never the raw node properties. */
+    }
     if (node->type_legacy == TEX_NODE_BLUR || node->type_legacy == TEX_NODE_BILATERAL_BLUR ||
         node->type_legacy == TEX_NODE_DILATE_ERODE || node->type_legacy == TEX_NODE_FILTER ||
         node->type_legacy == TEX_NODE_WARP || node->type_legacy == TEX_NODE_DIRECTIONAL_WARP ||
         node->type_legacy == TEX_NODE_MULTI_DIRECTIONAL_WARP ||
         node->type_legacy == TEX_NODE_SLOPE_BLUR ||
+        node->type_legacy == TEX_NODE_NON_UNIFORM_BLUR ||
         node->type_legacy == TEX_NODE_DISTANCE_TRANSFORM ||
         node->type_legacy == TEX_NODE_HEIGHT_TO_NORMAL ||
         node->type_legacy == TEX_NODE_VALUE_TO_NORMAL ||
@@ -2038,8 +2050,6 @@ class ProgramBuilder {
         node->type_legacy == TEX_NODE_CURVATURE ||
         node->type_legacy == TEX_NODE_NORMAL_TO_CURVATURE ||
         node->type_legacy == TEX_NODE_FLOOD_FILL ||
-        node->type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
-        node->type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT ||
         node->type_legacy == TEX_NODE_AUTO_LEVELS ||
         node->type_legacy == TEX_NODE_SCATTER)
     {
@@ -2083,6 +2093,7 @@ class ProgramBuilder {
       case TEX_NODE_GAMMA:
       case TEX_NODE_LEVELS:
       case TEX_NODE_VALUE_SCAN:
+      case TEX_NODE_VALUE_SELECT:
       case TEX_NODE_VALUE_RANGE:
       case TEX_NODE_CLAMP:
       case TEX_NODE_MAP_RANGE:
@@ -2290,6 +2301,14 @@ class ProgramBuilder {
       }
       nodes[idx].inputs.append(in);
       sock_index++;
+    }
+
+    if (node->type_legacy == TEX_NODE_FLOOD_FILL && nodes[idx].inputs.size() >= 4) {
+      if (!nodes[idx].inputs[2].is_const || !nodes[idx].inputs[3].is_const) {
+        fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE,
+             "Bucket Fill Core: Connectivity/Tileable must be constant (socket or group input)");
+        return idx;
+      }
     }
 
     for (const bNodeSocket &sock : node->outputs) {
@@ -2752,7 +2771,7 @@ class CodeGenerator {
     out += "  int W = dims.x;\n";
     out += "  float thr = dt_threshold_at(gid);\n";
     if (!signed_mode) {
-      out += "  float g = -1.0;\n";
+      out += "  float g = -1.0; int seed_x = gid.x;\n";
       out += "  if (dt_mask_at(gid) > thr) { g = 0.0; }\n";
       if (tileable) {
         out += "  else {\n";
@@ -2760,8 +2779,9 @@ class CodeGenerator {
         out += "    for (int d = 1; d <= maxd; d++) {\n";
         out += "      int xl = gid.x - d; if (xl < 0) { xl += W; }\n";
         out += "      int xr = gid.x + d; if (xr >= W) { xr -= W; }\n";
-        out += "      if (dt_mask_at(ivec2(xl, gid.y)) > thr || dt_mask_at(ivec2(xr, gid.y)) > thr) "
-               "{ g = float(d * d); break; }\n";
+        out += "      bool left = dt_mask_at(ivec2(xl, gid.y)) > thr;\n";
+        out += "      if (left || dt_mask_at(ivec2(xr, gid.y)) > thr) "
+               "{ g = float(d * d); seed_x = left ? xl : xr; break; }\n";
         out += "    }\n";
         out += "  }\n";
       }
@@ -2770,15 +2790,15 @@ class CodeGenerator {
         out += "    for (int d = 1; d < W; d++) {\n";
         out += "      bool found = false;\n";
         out += "      if (gid.x - d >= 0 && dt_mask_at(ivec2(gid.x - d, gid.y)) > thr) { found = "
-               "true; }\n";
+               "true; seed_x = gid.x - d; }\n";
         out += "      if (!found && gid.x + d < W && dt_mask_at(ivec2(gid.x + d, gid.y)) > thr) { "
-               "found = true; }\n";
+               "found = true; seed_x = gid.x + d; }\n";
         out += "      if (found) { g = float(d * d); break; }\n";
         out += "      if (gid.x - d < 0 && gid.x + d >= W) { break; }\n";
         out += "    }\n";
         out += "  }\n";
       }
-      out += "  imageStore(img_output0, gid, vec4(g, 0.0, 0.0, 0.0));\n";
+      out += "  imageStore(img_output0, gid, vec4(g, float(seed_x), 0.0, 0.0));\n";
     }
     else {
       out += "  bool fg = dt_mask_at(gid) > thr;\n";
@@ -2836,6 +2856,13 @@ class CodeGenerator {
     const int units = cn.node->custom1 & 0x3;
     const std::string comp = signed_mode ? "(fg ? s.y : s.x)" : "s.x";
     std::string out;
+    const bool nearest = std::any_of(outputs.begin(), outputs.end(), [](const PassOutputSpec &spec) {
+      return spec.out_socket == 1;
+    });
+    if (nearest) {
+      out += tex_gpu_graph::glsl_library();
+      out += emit_flood_fill_color_helper(cn.inputs[3], "dt_source_at", 1);
+    }
     out += "void main()\n{\n";
     out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
     out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
@@ -2847,7 +2874,7 @@ class CodeGenerator {
     if (signed_mode) {
       out += "  bool fg = texelFetch(img_pass0, ivec2(x, y), 0).z > 0.5;\n";
     }
-    out += "  float best = 1e30;\n";
+    out += "  float best = 1e30; ivec2 seed = ivec2(0);\n";
     if (tileable) {
       out += "  int maxd = H / 2;\n";
       out += "  for (int d = 0; d <= maxd; d++) {\n";
@@ -2856,13 +2883,13 @@ class CodeGenerator {
       out += "    int r0 = y - d; if (r0 < 0) { r0 += H; }\n";
       out += "    vec4 s = texelFetch(img_pass0, ivec2(x, r0), 0);\n";
       out += "    float g0 = " + comp + ";\n";
-      out += "    if (g0 >= 0.0) { best = min(best, g0 + dd); }\n";
+      out += "    if (g0 >= 0.0 && g0 + dd < best) { best = g0 + dd; seed = ivec2(int(s.y), r0); }\n";
       out += "    if (d > 0) {\n";
       out += "      int r1 = y + d; if (r1 >= H) { r1 -= H; }\n";
       out += "      if (r1 != r0) {\n";
       out += "        vec4 s = texelFetch(img_pass0, ivec2(x, r1), 0);\n";
       out += "        float g1 = " + comp + ";\n";
-      out += "        if (g1 >= 0.0) { best = min(best, g1 + dd); }\n";
+      out += "        if (g1 >= 0.0 && g1 + dd < best) { best = g1 + dd; seed = ivec2(int(s.y), r1); }\n";
       out += "      }\n";
       out += "    }\n";
       out += "  }\n";
@@ -2874,12 +2901,12 @@ class CodeGenerator {
       out += "    if (y - d >= 0) {\n";
       out += "      vec4 s = texelFetch(img_pass0, ivec2(x, y - d), 0);\n";
       out += "      float g0 = " + comp + ";\n";
-      out += "      if (g0 >= 0.0) { best = min(best, g0 + dd); }\n";
+      out += "      if (g0 >= 0.0 && g0 + dd < best) { best = g0 + dd; seed = ivec2(int(s.y), y - d); }\n";
       out += "    }\n";
       out += "    if (d > 0 && y + d < H) {\n";
       out += "      vec4 s = texelFetch(img_pass0, ivec2(x, y + d), 0);\n";
       out += "      float g1 = " + comp + ";\n";
-      out += "      if (g1 >= 0.0) { best = min(best, g1 + dd); }\n";
+      out += "      if (g1 >= 0.0 && g1 + dd < best) { best = g1 + dd; seed = ivec2(int(s.y), y + d); }\n";
       out += "    }\n";
       out += "    if (y - d < 0 && y + d >= H) { break; }\n";
       out += "  }\n";
@@ -2906,7 +2933,9 @@ class CodeGenerator {
     }
     for (size_t k = 0; k < outputs.size(); k++) {
       const PassOutputSpec &spec = outputs[k];
-      std::string expr = "dt_dist";
+      std::string expr = spec.out_socket == 1 ?
+                             "(best < 1e29 ? dt_source_at(seed) : vec4(0, 0, 0, 1))" :
+                             "dt_dist";
       if (spec.is_target) {
         if (spec.source_type != spec.target_channel) {
           expr = convert_expr(expr, spec.source_type, spec.target_channel);
@@ -2959,6 +2988,23 @@ class CodeGenerator {
     return body;
   }
 
+  static float ff_param_default(const bNode *node, const int index, const float fallback)
+  {
+    if (node == nullptr) {
+      return fallback;
+    }
+    const bNodeSocket *sock = static_cast<const bNodeSocket *>(node->inputs.first());
+    for (int i = 0; sock != nullptr && i < index; i++) {
+      sock = static_cast<const bNodeSocket *>(sock->next);
+    }
+    if (sock != nullptr) {
+      if (sock->default_value != nullptr) {
+        return static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value;
+      }
+    }
+    return fallback;
+  }
+
   /** Flood Fill (REG01) stage 0: foreground pixels get `linear index + 1`, background 0. */
   std::string generate_flood_fill_init()
   {
@@ -2984,11 +3030,23 @@ class CodeGenerator {
   }
 
   /** Flood Fill (REG01) stage A: local min-label propagation over the chosen connectivity. */
+  /* Effective constant of a Bucket Fill Core input after group flattening. */
+  float ff_effective(const CNode &cn, const int input_index, const float fallback) const
+  {
+    if (input_index < int(cn.inputs.size()) && cn.inputs[input_index].is_const) {
+      const int slot = cn.inputs[input_index].slot;
+      if (slot >= 0 && slot < int(prog_.params.size())) {
+        return prog_.params[slot];
+      }
+    }
+    return fallback;
+  }
+
   std::string generate_flood_fill_hook()
   {
     const CNode &cn = prog_.nodes[0];
-    const int eight = (cn.node->custom1 & 0x1) ? 1 : 0;
-    const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    const int eight = ff_effective(cn, 2, 4.0f) > 6.0f ? 1 : 0;
+    const int tileable = ff_effective(cn, 3, 0.0f) > 0.5f ? 1 : 0;
     static const int kOffsets4[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
     static const int kOffsets8[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
     std::string out;
@@ -3069,15 +3127,85 @@ class CodeGenerator {
    * (target channel conversion included). */
   std::string generate_flood_fill_output(const std::vector<PassOutputSpec> &outputs)
   {
+    const CNode &cn = prog_.nodes[0];
+    const bool ff_tileable = ff_effective(cn, 3, 0.0f) > 0.5f;
+    bool ff_stats = false;
+    for (const PassOutputSpec &sp : outputs) {
+      if (sp.out_socket != 0 && sp.out_socket != 4 && sp.out_socket != 6) ff_stats = true;
+    }
     std::string out;
     out += "void main()\n{\n";
     out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
     out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
     out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
     out += "  float ff_label = texelFetch(img_pass0, gid, 0).x;\n";
+    out += "  int ff_id = int(ff_label + 0.5) - 1;\n";
+    out += "  int ff_rx = ff_id >= 0 ? ff_id % dims.x : 0;\n";
+    out += "  int ff_ry = ff_id >= 0 ? ff_id / dims.x : 0;\n";
+    out += "  vec2 ff_root_pos = ff_label > 0.0 ? vec2(-1.0 + (float(ff_rx) + 0.5) * (2.0 / float(dims.x)), -1.0 + (float(ff_ry) + 0.5) * (2.0 / float(dims.y))) : vec2(0.0);\n";
+    out += "  float ff_index = ff_label > 0.0 ? float(ff_id) / float(dims.x * dims.y) : 0.0;\n";
+    if (ff_stats) {
+      out += "  vec4 ff_bb = vec4(0.0); vec4 ff_st = vec4(0.0); float ff_rcount = 0.0;\n";
+      out += "  if (ff_label > 0.0 && ff_id >= 0 && ff_id < dims.x * dims.y) {\n";
+      out += "    int sb = ff_id * 8;\n";
+      out += "    ff_bb = vec4(ff_extents[sb], ff_extents[sb + 1], ff_extents[sb + 2], ff_extents[sb + 3]);\n";
+      out += "    ff_st = vec4(ff_extents[sb + 4], ff_extents[sb + 5], ff_extents[sb + 6], ff_extents[sb + 7]);\n";
+      out += "    ff_rcount = ff_extents[dims.x * dims.y * 8];\n";
+      out += "  }\n";
+    }
     for (size_t k = 0; k < outputs.size(); k++) {
       const PassOutputSpec &spec = outputs[k];
       std::string expr = "ff_label";
+      if (spec.out_socket == 4) {
+        expr = "vec4(ff_root_pos, 0.0, 1.0)";
+      }
+      else if (spec.out_socket == 6) {
+        expr = "ff_index";
+      }
+      else if (ff_stats && spec.out_socket == 1) {
+        expr = "vec4(ff_bb.z / float(dims.x), ff_bb.w / float(dims.y), 0.0, 1.0)";
+      }
+      else if (ff_stats && spec.out_socket == 2) {
+        expr = "ff_label > 0.0 ? vec4(-1.0 + (ff_bb.x + 0.5) * (2.0 / float(dims.x)), -1.0 + (ff_bb.y + 0.5) * (2.0 / float(dims.y)), 0.0, 1.0) : vec4(0.0)";
+      }
+      else if (ff_stats && spec.out_socket == 3) {
+        expr = ff_tileable
+            ? "ff_label > 0.0 ? vec4(-1.0 + (mod(ff_bb.x + ff_bb.z - 1.0, float(dims.x)) + 0.5) * (2.0 / float(dims.x)), -1.0 + (mod(ff_bb.y + ff_bb.w - 1.0, float(dims.y)) + 0.5) * (2.0 / float(dims.y)), 0.0, 1.0) : vec4(0.0)"
+            : "ff_label > 0.0 ? vec4(-1.0 + (ff_bb.x + ff_bb.z - 1.0 + 0.5) * (2.0 / float(dims.x)), -1.0 + (ff_bb.y + ff_bb.w - 1.0 + 0.5) * (2.0 / float(dims.y)), 0.0, 1.0) : vec4(0.0)";
+      }
+      else if (ff_stats && spec.out_socket == 5) {
+        expr = "ff_st.z";
+      }
+      else if (ff_stats && spec.out_socket == 7) {
+        const std::string ox = ff_tileable
+            ? ("mod(float(gid.x) - ff_bb.x, float(dims.x))")
+            : ("(float(gid.x) - ff_bb.x)");
+        const std::string oy = ff_tileable
+            ? ("mod(float(gid.y) - ff_bb.y, float(dims.y))")
+            : ("(float(gid.y) - ff_bb.y)");
+        expr = "vec4((ff_bb.z > 0.0 ? (" + ox + " + 0.5) / ff_bb.z : 0.0), (ff_bb.w > 0.0 ? (" + oy + " + 0.5) / ff_bb.w : 0.0), 0.0, 1.0)";
+      }
+      else if (ff_stats && spec.out_socket == 8) {
+        expr = "ff_label > 0.0 ? vec4(-1.0 + (mod(ff_bb.x + 0.5 * (ff_bb.z - 1.0), float(dims.x)) + 0.5) * (2.0 / float(dims.x)), -1.0 + (mod(ff_bb.y + 0.5 * (ff_bb.w - 1.0), float(dims.y)) + 0.5) * (2.0 / float(dims.y)), 0.0, 1.0) : vec4(0.0)";
+      }
+      else if (ff_stats && spec.out_socket == 9) {
+        expr = "ff_st.z / float(dims.x * dims.y)";
+      }
+      else if (ff_stats && spec.out_socket == 10) {
+        expr = "ff_bb.w > 0.0 ? ff_bb.z / ff_bb.w : 0.0";
+      }
+      else if (ff_stats && spec.out_socket == 11) {
+        expr = "ff_rcount";
+      }
+      else if (ff_stats && spec.out_socket == 12) {
+        expr = "ff_st.w";
+      }
+      else if (ff_stats && spec.out_socket == 13) {
+        expr = "ff_label > 0.0 ? vec4(-1.0 + (ff_st.x + 0.5) * (2.0 / float(dims.x)), -1.0 + (ff_st.y + 0.5) * (2.0 / float(dims.y)), 0.0, 1.0) : vec4(0.0)";
+      }
+      else if (ff_stats && spec.out_socket == 14) {
+        expr = "ff_bb.z * ff_bb.w > 0.0 ? ff_st.z / (ff_bb.z * ff_bb.w) : 0.0";
+      }
       if (spec.is_target) {
         if (spec.source_type != spec.target_channel) {
           expr = convert_expr(expr, spec.source_type, spec.target_channel);
@@ -3109,7 +3237,14 @@ class CodeGenerator {
                                  std::to_string(pi.halo) + ", " + std::to_string(pi.read) +
                                  ", 0, " + std::to_string(pi.ext_x) + ", " +
                                  std::to_string(pi.ext_y) + ")";
-      body += "  return " + convert_expr(sample, in.type, VType::Color) + ";\n";
+      std::string decoded = sample;
+      if (in.type == VType::Float) {
+        decoded += ".x";
+      }
+      else if (in.type == VType::Vector) {
+        decoded += ".xyz";
+      }
+      body += "  return " + convert_expr(decoded, in.type, VType::Color) + ";\n";
     }
     else if (in.is_const) {
       body += "  return " + convert_expr(const_expr(in), in.type, VType::Color) + ";\n";
@@ -3119,214 +3254,6 @@ class CodeGenerator {
     }
     body += "}\n\n";
     return body;
-  }
-
-  /** Flood Fill to Random Color (REG02) final stage: map each converged label to a
-   * deterministic color (label+seed hash, identical arithmetic to the CPU helper) and keep the
-   * Background input for label 0. */
-  std::string generate_flood_fill_random_color_output(
-      const std::vector<PassOutputSpec> &outputs)
-  {
-    const CNode &cn = prog_.nodes[0];
-    const CInput seed_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
-    const CInput bg_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
-    std::string out;
-    if (!prog_.pass_inputs.is_empty()) {
-      out += tex_gpu_graph::glsl_library();
-    }
-    out += emit_flood_fill_scalar_helper(seed_in, "frc_seed_at", 1);
-    out += emit_flood_fill_color_helper(bg_in, "frc_background_at", 1);
-    out += "float frc_mod(float v)\n{\n  return v - 2048.0 * floor(v / 2048.0);\n}\n\n";
-    out += "float frc_mix(float v)\n{\n  return frc_mod(v * v + 3.0 * v + 7.0);\n}\n\n";
-    out += "float frc_channel(float lo, float hi, float hs, float offset, "
-           "float ca, float cb)\n{\n"
-           "  float h = frc_mod(lo * ca + offset);\n"
-           "  h = frc_mod(h + hi * cb);\n"
-           "  h = frc_mod(h + hs * 2137.0 + 17.0);\n"
-           "  h = frc_mod(h * 2053.0 + 101.0);\n"
-           "  h = frc_mod(h * 1031.0 + 389.0);\n"
-           "  h = frc_mod(h * 2069.0 + 733.0);\n"
-           "  return h / 2048.0;\n}\n\n";
-    out += "void main()\n{\n";
-    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
-    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
-    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
-    out += "  float ff_label = texelFetch(img_pass0, gid, 0).x;\n";
-    out += "  vec4 ff_color = frc_background_at(gid);\n";
-    out += "  if (ff_label > 0.0) {\n";
-    out += "    float seed_raw = frc_seed_at(gid);\n";
-    out += "    float seed_i = ((seed_raw == seed_raw) && (abs(seed_raw) <= 1000000.0)) ? "
-           "floor(seed_raw) : 0.0;\n";
-    out += "    float lo = frc_mod(ff_label);\n";
-    out += "    float hi = frc_mod(floor(ff_label / 2048.0));\n";
-    out += "    float hs = frc_mod(seed_i);\n";
-    out += "    float cr = frc_channel(lo, hi, hs, 101.0, 1733.0, 4051.0);\n";
-    out += "    float cg = frc_channel(lo, hi, hs, 2029.0, 1734.0, 4053.0);\n";
-    out += "    float cb = frc_channel(lo, hi, hs, 3001.0, 1735.0, 4055.0);\n";
-    out += "    ff_color = vec4(cr, cg, cb, 1.0);\n";
-    out += "  }\n";
-    for (size_t k = 0; k < outputs.size(); k++) {
-      const PassOutputSpec &spec = outputs[k];
-      std::string expr = "ff_color";
-      if (spec.is_target) {
-        if (spec.source_type != spec.target_channel) {
-          expr = convert_expr(expr, spec.source_type, spec.target_channel);
-        }
-        expr = convert_expr(expr, spec.target_channel, VType::Color);
-      }
-      else {
-        expr = convert_expr(expr, spec.source_type, VType::Color);
-      }
-      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
-    }
-    out += "}\n";
-    return out;
-  }
-
-  /** Flood Fill to Gradient (REG03): shared arithmetic for the two extra compute stages. */
-  std::string emit_flood_fill_gradient_helpers()
-  {
-    std::string out;
-    out += "float ffg_mod(float v) { return v - 2048.0 * floor(v / 2048.0); }\n\n";
-    out += "float ffg_wrap_angle(float a)\n{\n"
-           "  if (!(a == a) || isinf(a)) { a = 0.0; }\n"
-           "  return a - 6.28318530717958647692 * floor(a / 6.28318530717958647692);\n}\n\n";
-    out += "float ffg_variation(float label, float seed)\n{\n"
-           "  float seed_i = ((seed == seed) && !isinf(seed) && abs(seed) <= 1000000.0) ? "
-           "floor(seed) : 0.0;\n"
-           "  if (seed_i == 0.0) { return 0.0; }\n"
-           "  float lo = ffg_mod(label);\n"
-           "  float hi = ffg_mod(floor(label / 2048.0));\n"
-           "  float hs = ffg_mod(seed_i);\n"
-           "  float h = ffg_mod(lo * 1733.0 + 101.0);\n"
-           "  h = ffg_mod(h + hi * 4051.0);\n"
-           "  h = ffg_mod(h + hs * 2137.0 + 17.0);\n"
-           "  h = ffg_mod(h * 2053.0 + 101.0);\n"
-           "  h = ffg_mod(h * 1031.0 + 389.0);\n"
-           "  h = ffg_mod(h * 2069.0 + 733.0);\n"
-           "  return ((h - 1024.0) / 1024.0) * 3.14159265358979323846;\n}\n\n";
-    out += "float ffg_effective_angle(float base, float label, float seed)\n{\n"
-           "  return ffg_wrap_angle(ffg_wrap_angle(base) + ffg_variation(label, seed));\n}\n\n";
-    out += "int ffg_local_delta(int index, int root, int extent, bool tileable)\n{\n"
-           "  int d = index - root;\n"
-           "  if (!tileable || extent <= 1) { return d; }\n"
-           "  if (d < 0) { d += extent; }\n"
-           "  if (2 * d > extent) { d -= extent; }\n"
-           "  return d;\n}\n\n";
-    out += "uint ffg_float_order(float v)\n{\n"
-           "  uint u = floatBitsToUint(v);\n"
-           "  return ((u & 0x80000000u) != 0u) ? ~u : (u ^ 0x80000000u);\n}\n\n";
-    out += "float ffg_order_float(uint k)\n{\n"
-           "  uint u = ((k & 0x80000000u) != 0u) ? (k ^ 0x80000000u) : ~k;\n"
-           "  return uintBitsToFloat(u);\n}\n\n";
-    return out;
-  }
-
-  /** Flood Fill to Gradient (REG03) stage 1: compute the local root-relative direction
-   * projection of every foreground pixel and reduce per-label min/max into the extents SSBO
-   * using monotonic float-to-uint ordering keys. */
-  std::string generate_flood_fill_gradient_extents()
-  {
-    const CNode &cn = prog_.nodes[0];
-    const bNode *node = cn.node;
-    const bool tileable = node != nullptr && (node->custom2 & TEX_TILE_ON) != 0;
-    const CInput angle_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
-    const CInput seed_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
-    std::string out;
-    if (!prog_.pass_inputs.is_empty()) {
-      out += tex_gpu_graph::glsl_library();
-    }
-    out += emit_flood_fill_scalar_helper(angle_in, "ffg_angle_at", 1);
-    out += emit_flood_fill_scalar_helper(seed_in, "ffg_seed_at", 1);
-    out += emit_flood_fill_gradient_helpers();
-    out += "void main()\n{\n";
-    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
-    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
-    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
-    out += "  int W = dims.x;\n";
-    out += "  int H = dims.y;\n";
-    out += "  float label = texelFetch(img_pass0, gid, 0).x;\n";
-    out += "  if (!(label > 0.0)) { return; }\n";
-    out += "  int id = int(label + 0.5) - 1;\n";
-    out += "  if (id < 0 || id >= W * H) { return; }\n";
-    out += "  int rx = id % W;\n";
-    out += "  int ry = id / W;\n";
-    out += "  ivec2 root_px = ivec2(rx, ry);\n";
-    out += "  float theta = ffg_effective_angle(ffg_angle_at(root_px), label, "
-           "ffg_seed_at(root_px));\n";
-    out += "  int dx = ffg_local_delta(gid.x, rx, W, " + std::string(tileable ? "true" : "false") + ");\n";
-    out += "  int dy = ffg_local_delta(gid.y, ry, H, " + std::string(tileable ? "true" : "false") + ");\n";
-    out += "  float p = float(dx) * cos(theta) + float(dy) * sin(theta);\n";
-    out += "  uint key = ffg_float_order(p);\n";
-    out += "  atomicMin(ff_extents[2 * id], key);\n";
-    out += "  atomicMax(ff_extents[2 * id + 1], key);\n";
-    out += "}\n";
-    return out;
-  }
-
-  /** Flood Fill to Gradient (REG03) final stage: map converged labels to the normalized
-   * per-region gradient using the extents SSBO, local periodic coordinates, Angle, Invert and
-   * Seed variation (identical float arithmetic to the CPU helper). Background stays 0. */
-  std::string generate_flood_fill_gradient_output(const std::vector<PassOutputSpec> &outputs)
-  {
-    const CNode &cn = prog_.nodes[0];
-    const bNode *node = cn.node;
-    const bool tileable = node != nullptr && (node->custom2 & TEX_TILE_ON) != 0;
-    const bool invert = node != nullptr && (node->custom1 & 0x2) != 0;
-    const CInput angle_in = cn.inputs.size() > 3 ? cn.inputs[3] : CInput{};
-    const CInput seed_in = cn.inputs.size() > 2 ? cn.inputs[2] : CInput{};
-    std::string out;
-    if (!prog_.pass_inputs.is_empty()) {
-      out += tex_gpu_graph::glsl_library();
-    }
-    out += emit_flood_fill_scalar_helper(angle_in, "ffg_angle_at", 1);
-    out += emit_flood_fill_scalar_helper(seed_in, "ffg_seed_at", 1);
-    out += emit_flood_fill_gradient_helpers();
-    out += "void main()\n{\n";
-    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
-    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
-    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
-    out += "  int W = dims.x;\n";
-    out += "  int H = dims.y;\n";
-    out += "  float label = texelFetch(img_pass0, gid, 0).x;\n";
-    out += "  float g = 0.0;\n";
-    out += "  if (label > 0.0) {\n";
-    out += "    int id = int(label + 0.5) - 1;\n";
-    out += "    if (id >= 0 && id < W * H) {\n";
-    out += "      int rx = id % W;\n";
-    out += "      int ry = id / W;\n";
-    out += "      ivec2 root_px = ivec2(rx, ry);\n";
-    out += "      float theta = ffg_effective_angle(ffg_angle_at(root_px), label, "
-           "ffg_seed_at(root_px));\n";
-    out += "      int dx = ffg_local_delta(gid.x, rx, W, " + std::string(tileable ? "true" : "false") + ");\n";
-    out += "      int dy = ffg_local_delta(gid.y, ry, H, " + std::string(tileable ? "true" : "false") + ");\n";
-    out += "      float p = float(dx) * cos(theta) + float(dy) * sin(theta);\n";
-    out += "      float p_min = ffg_order_float(ff_extents[2 * id]);\n";
-    out += "      float p_max = ffg_order_float(ff_extents[2 * id + 1]);\n";
-    out += "      g = 0.5;\n";
-    out += "      if (p_max > p_min) { g = clamp((p - p_min) / (p_max - p_min), 0.0, 1.0); }\n";
-    if (invert) {
-      out += "      g = 1.0 - g;\n";
-    }
-    out += "    }\n";
-    out += "  }\n";
-    out += "  float ff_gradient = g;\n";
-    for (size_t k = 0; k < outputs.size(); k++) {
-      const PassOutputSpec &spec = outputs[k];
-      std::string expr = "ff_gradient";
-      if (spec.is_target) {
-        if (spec.source_type != spec.target_channel) {
-          expr = convert_expr(expr, spec.source_type, spec.target_channel);
-        }
-        expr = convert_expr(expr, spec.target_channel, VType::Color);
-      }
-      else {
-        expr = convert_expr(expr, spec.source_type, VType::Color);
-      }
-      out += "  imageStore(img_output" + std::to_string(k) + ", gid, " + expr + ");\n";
-    }
-    out += "}\n";
-    return out;
   }
 
   std::string generate_material_body(const std::string &entry_name)
@@ -5832,6 +5759,107 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     out += "}\n\n";
   }
 
+  void emit_non_uniform_blur_node(const int idx, const CNode &cn, std::string &out)
+  {
+    using namespace texture_non_uniform_blur;
+    const CInput &source = cn.inputs[0];
+    const int samples = std::clamp(int(cn.node->custom1), 1, max_samples);
+    const int blades = std::clamp(int(cn.node->custom2), 3, max_blades);
+    out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
+
+    std::string decls;
+    const std::string center = read_input(source, VType::Float, "co", "nub_center", decls);
+    if (!source.is_pass_input || samples == 1) {
+      out += decls + "  return " + center + ";\n}\n\n";
+      return;
+    }
+
+    const std::string map = read_input(cn.inputs[1], VType::Float, "co", "nub_map", decls);
+    const std::string strength = read_input(cn.inputs[2], VType::Float, "co", "nub_strength", decls);
+    const std::string stretch = read_input(cn.inputs[3], VType::Float, "co", "nub_stretch", decls);
+    const std::string shift = read_input(cn.inputs[4], VType::Float, "co", "nub_shift", decls);
+    const std::string angle = read_input(cn.inputs[5], VType::Float, "co", "nub_angle", decls);
+    const auto bounded = [](const std::string &value, const float maximum) {
+      return "((isnan(" + value + ") || isinf(" + value + ")) ? 0.0 : clamp(" + value +
+             ", 0.0, " + glsl_float(maximum) + "))";
+    };
+    out += decls;
+    out += "  float radius_scale = " + bounded(strength, max_intensity) + " * " +
+           glsl_float(intensity_scale) + ";\n";
+    out += "  if (radius_scale == 0.0) { return " + center + "; }\n";
+    out += "  float radius = min(" + glsl_float(max_radius) + ", " + bounded(map, 1.0f) +
+           " * radius_scale);\n";
+    out += "  float stretch = 1.0 - " + bounded(stretch, 1.0f) + ";\n";
+    out += "  float shift = " + bounded(shift, 1.0f) + ";\n";
+    out += "  float angle = (isnan(" + angle + ") || isinf(" + angle + ")) ? 0.0 : " + angle + ";\n";
+    out += "  float c = cos(angle), s = sin(angle);\n";
+    out += "  vec2 dims = vec2(params[0], params[1]);\n";
+    out += "  vec2 center = floor(bl_ts_coordinate_to_pixel_center(co.xy, vec2(params[8], params[10]), "
+           "vec2(params[9], params[11]), dims) + vec2(0.5));\n";
+    const auto sample = [&](const CInput &input, const std::string &position) {
+      const GPassInput &pass = prog_.pass_inputs[input.pass_input_index];
+      const std::string tap = "bl_ts_sample_pixel_center(img_pass" +
+                              std::to_string(input.pass_input_index) + ", " + position +
+                              ", ivec2(dims), " + std::to_string(pass.halo) + ", 3, 1, 2, 2)";
+      const std::string decoded = input.type == VType::Color ? tap :
+                                  input.type == VType::Vector ?
+                                      "((" + tap + ").xyz - vec3(0.5)) * 2.0" :
+                                      tap + ".x";
+      return convert_expr(decoded, input.type, VType::Float);
+    };
+    out += "  float feather = " + center + ";\n  float blend = 0.0;\n";
+    out += "  bool inside_edge = false;\n";
+    const CInput &map_input = cn.inputs[1];
+    if (map_input.is_pass_input) {
+      out += "  vec2 step = min(" + glsl_float(max_radius) + ", radius_scale) * " +
+             glsl_float(feather_extent / float(feather_half_taps)) + " * dims;\n";
+      out += "  float map_sum = 0.0, gray_sum = 0.0, local_min = " + center + ";\n";
+      const std::string extent = std::to_string(feather_half_taps);
+      const std::string stride = std::to_string(feather_half_taps + 1);
+      out += "  for (int y = -" + extent + "; y <= " + extent + "; y++) {\n";
+      out += "    for (int x = -" + extent + "; x <= " + extent + "; x++) {\n";
+      out += "      vec2 pos = center + vec2(x, y) * step;\n";
+      out += "      float weight = float((" + stride + " - abs(x)) * (" + stride + " - abs(y)));\n";
+      out += "      float gray = " + sample(source, "pos") + ";\n";
+      const std::string mask = source.pass_input_index == map_input.pass_input_index ?
+                                   "gray" : sample(map_input, "pos");
+      out += "      float mask = " + mask + ";\n";
+      out += "      map_sum += weight * " + bounded("mask", 1.0f) + ";\n";
+      out += "      gray_sum += weight * gray;\n      local_min = min(local_min, gray);\n";
+      out += "    }\n  }\n";
+      out += "  feather = mix(local_min, gray_sum / " + glsl_float(feather_weight) + ", " + glsl_float(feather_gain) + ");\n";
+      out += "  float map_delta = " + bounded(map, 1.0f) + " - map_sum / " +
+             glsl_float(feather_weight) + ";\n";
+      out += "  inside_edge = map_delta > 0.0;\n";
+      out += "  blend = smoothstep(" + glsl_float(feather_low) + ", " +
+             glsl_float(feather_high) + ", abs(map_delta));\n";
+    }
+    out += "  if (radius == 0.0) { return mix(" + center +
+           ", feather, blend); }\n";
+    const int directions = samples * directions_per_sample;
+    out += "  vec2 offsets[" + std::to_string(directions) + "] = vec2[](";
+    const Aperture &offsets = aperture(samples, blades);
+    for (int i = 0; i < directions; i++) {
+      if (i > 0) {
+        out += ", ";
+      }
+      out += "vec2(" + glsl_float(offsets[i].x) + ", " + glsl_float(offsets[i].y) + ")";
+    }
+    out += ");\n  float sum = 0.0;\n";
+    out += "  for (int i = 0; i < " + std::to_string(directions) + "; i++) {\n";
+    out += "    vec2 v = vec2(offsets[i].x + shift, offsets[i].y * stretch);\n";
+    out += "    vec2 delta = vec2(c * v.x - s * v.y, s * v.x + c * v.y) * radius * dims;\n";
+    out += "    float ray = " + center + ";\n";
+    out += "    for (int j = 0; j < " + std::to_string(radial_samples) + "; j++) {\n";
+    out += "      float t = (float(j) + 0.5) / " + glsl_float(float(radial_samples)) + ";\n";
+    out += "      vec2 pos = center + delta * t;\n";
+    out += "      ray = min(ray, " + sample(source, "pos") + ");\n";
+    out += "      sum += float(2 * j + 1) * ray;\n    }\n  }\n";
+    out += "  float blurred = sum / " + glsl_float(float(directions * radial_samples * radial_samples)) +
+           ";\n";
+    out += "  return mix(blurred, inside_edge ? min(feather, blurred) : feather, blend);\n}\n\n";
+  }
+
   /* Slope Blur (WRP04): Global pass node. Every output pixel computes the gradient of the
    * Slope input (separable 5-tap binomial low-pass followed by a 7-tap central difference in
    * normalized UV units, slope change per tile width/height), scales it by the non-negative
@@ -6609,6 +6637,10 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       emit_multi_directional_warp_node(idx, cn, out);
       return;
     }
+    if (node->type_legacy == TEX_NODE_NON_UNIFORM_BLUR) {
+      emit_non_uniform_blur_node(idx, cn, out);
+      return;
+    }
     if (node->type_legacy == TEX_NODE_SLOPE_BLUR) {
       emit_slope_blur_node(idx, cn, out);
       return;
@@ -6659,27 +6691,6 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
       out += decls;
       out += "  return " + convert_expr(in_val, VType::Float, cn.outputs[0]) + ";\n";
-      out += "}\n\n";
-      return;
-    }
-    if (node->type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR) {
-      /* Material code generation has no pixel grid; pass Background through as a diagnostic
-       * fallback (same policy as REG01/DST01). */
-      std::string decls;
-      const std::string in_val =
-          cn.inputs.size() > 3 ? read_input(cn.inputs[3], VType::Color, "co", "frc_in", decls) :
-                                 "vec4(0.0, 0.0, 0.0, 1.0)";
-      out += "vec4 " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
-      out += decls;
-      out += "  return " + convert_expr(in_val, VType::Color, cn.outputs[0]) + ";\n";
-      out += "}\n\n";
-      return;
-    }
-    if (node->type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT) {
-      /* Material code generation has no pixel grid; return the background value 0.0 as a
-       * diagnostic fallback (same policy as REG01/REG02/DST01). */
-      out += "float " + fn_name(idx, 0) + "(" + fn_signature_args() + ")\n{\n";
-      out += "  return " + convert_expr("0.0", VType::Float, cn.outputs[0]) + ";\n";
       out += "}\n\n";
       return;
     }
@@ -8200,6 +8211,21 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         body += "  float vs_span = vs_hi - vs_lo;\n";
         body += "  if (vs_span == 0.0) { return vs_v < vs_lo ? 0.0 : 1.0; }\n";
         body += "  return clamp((vs_v - vs_lo) / vs_span, 0.0, 1.0);\n";
+        fn(0, body);
+        break;
+      }
+      case TEX_NODE_VALUE_SELECT: {
+        if (vars.size() < 4 || out_count < 1) {
+          fn(0, "  return 0.0;\n");
+          break;
+        }
+        std::string body;
+        body += "  float distance_to_center = abs(" + vars[0] + " - clamp(" + vars[1] +
+                ", 0.0, 1.0));\n";
+        body += "  float width = clamp(" + vars[2] + ", 0.0, 1.0);\n";
+        body += "  float feather = width * (1.0 - clamp(" + vars[3] + ", 0.0, 1.0));\n";
+        body += "  float margin = 0.5 * (width + feather) - distance_to_center;\n";
+        body += "  return feather > 0.0 ? clamp(margin / feather, 0.0, 1.0) : step(0.0, margin);\n";
         fn(0, body);
         break;
       }
@@ -10016,7 +10042,8 @@ ShaderCacheEntry *acquire_shader(const std::string &glsl,
                                  bool &r_shader_hit,
                                  int &r_fallback,
                                  std::string &r_error,
-                                 const bool rw_extents_ssbo = false)
+                                 const bool rw_extents_ssbo = false,
+                                 const bool float_stats_ssbo = false)
 {
   const uint64_t key = fnv1a_hash(glsl);
   auto it = g_shader_cache.find(key);
@@ -10059,7 +10086,11 @@ ShaderCacheEntry *acquire_shader(const std::string &glsl,
   gpu::shader::ShaderCreateInfo info("pyGPU_Shader");
   info.storage_buf(0, gpu::shader::Qualifier::read, "float", "params[]");
   if (rw_extents_ssbo) {
-    info.storage_buf(1, gpu::shader::Qualifier::read_write, "uint", "ff_extents[]");
+    info.storage_buf(1,
+                     float_stats_ssbo ? gpu::shader::Qualifier::read
+                                      : gpu::shader::Qualifier::read_write,
+                     float_stats_ssbo ? "float" : "uint",
+                     "ff_extents[]");
   }
   for (int t = 0; t < target_count && t < 64; t++) {
     info.image(t,
@@ -11123,6 +11154,10 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
          * Stage 1 writes the horizontal squared distance per pixel to a scratch texture;
          * stage 2 combines all rows into the exact Euclidean distance and writes every
          * pass output (normalization, target channel conversion included). */
+        const bool nearest = std::any_of(
+            outputs.begin(), outputs.end(), [](const PassOutputSpec &spec) {
+              return spec.out_socket == 1;
+            });
         CodeGenerator gen1(builder);
         const std::string glsl1 = gen1.generate_distance_transform_stage1();
         CodeGenerator gen2(builder);
@@ -11146,7 +11181,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         ShaderCacheEntry *entry2 = acquire_shader(glsl2,
                                                   int(outputs.size()),
                                                   0,
-                                                  1,
+                                                  1 + (nearest ? int(builder.pass_inputs.size()) : 0),
                                                   stats,
                                                   hit2,
                                                   r_fallback,
@@ -11212,6 +11247,18 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           GPU_shader_bind(entry2->shader);
           GPU_storagebuf_bind(ssbo, entry2->ssbo_binding);
           GPU_texture_bind(scratch, entry2->pass_sampler_bindings[0]);
+          if (nearest) {
+            for (int i = 0; i < builder.pass_inputs.size(); i++) {
+              const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(
+                  builder.pass_inputs[i].plan_image);
+              if (tex == nullptr) {
+                dt_ok = false;
+                break;
+              }
+              GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
+                               entry2->pass_sampler_bindings[i + 1]);
+            }
+          }
           for (size_t k = 0; k < pass.outputs.size(); k++) {
             const tex_gpu_pool::AcquiredTexture *tex =
                 allocator.image_texture(pass.outputs[k]);
@@ -11700,23 +11747,13 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                                pass.nodes.size() == 1 && pass.nodes[0] >= 0 &&
                                pass.nodes[0] < int(plan_nodes.size()) &&
                                plan_nodes[size_t(pass.nodes[0])] != nullptr &&
-                               (plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
-                                    TEX_NODE_FLOOD_FILL ||
-                                plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
-                                    TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
-                                plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
-                                    TEX_NODE_FLOOD_FILL_GRADIENT);
+                               plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
+                                    TEX_NODE_FLOOD_FILL;
       if (ff_any_pass) {
         /* Flood Fill (REG01) and Flood Fill to Random Color (REG02): init + iterative label
          * propagation with pointer jumping until the convergence flag clears, then a final
          * stage copies the labels (REG01) or maps them to deterministic colors (REG02) for
          * every pass output (target channel conversion included). */
-        const bool frc_pass =
-            plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
-            TEX_NODE_FLOOD_FILL_RANDOM_COLOR;
-        const bool frg_pass =
-            plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
-            TEX_NODE_FLOOD_FILL_GRADIENT;
         CodeGenerator gen_init(builder);
         const std::string glsl_init = gen_init.generate_flood_fill_init();
         CodeGenerator gen_hook(builder);
@@ -11724,13 +11761,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         CodeGenerator gen_jump(builder);
         const std::string glsl_jump = gen_jump.generate_flood_fill_jump();
         CodeGenerator gen_out(builder);
-        const std::string glsl_out =
-            frg_pass ? gen_out.generate_flood_fill_gradient_output(outputs) :
-            frc_pass ? gen_out.generate_flood_fill_random_color_output(outputs) :
-                       gen_out.generate_flood_fill_output(outputs);
-        CodeGenerator gen_ext(builder);
-        const std::string glsl_ext =
-            frg_pass ? gen_ext.generate_flood_fill_gradient_extents() : std::string();
+        const std::string glsl_out = gen_out.generate_flood_fill_output(outputs);
         if (const char *dump_dir = std::getenv("TEXTURE_GPU_DUMP_GLSL")) {
           char path[512];
           SNPRINTF(path, "%spass_%d_ff_init.glsl", dump_dir, pass_index);
@@ -11759,7 +11790,6 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         bool hit_hook = false;
         bool hit_jump = false;
         bool hit_out = false;
-        bool hit_ext = true;
         ShaderCacheEntry *entry_init = acquire_shader(glsl_init,
                                                       1,
                                                       0,
@@ -11787,39 +11817,29 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           success = false;
           break;
         }
+        const bool ff_core_stats = [&]() {
+          for (const PassOutputSpec &sp : outputs) {
+            if (sp.out_socket != 0 && sp.out_socket != 4 && sp.out_socket != 6) return true;
+          }
+          return false;
+        }();
         ShaderCacheEntry *entry_out = acquire_shader(
             glsl_out,
             int(outputs.size()),
             0,
-            (frc_pass || frg_pass) ? int(1 + builder.pass_inputs.size()) : 1,
+            1,
             stats,
             hit_out,
             r_fallback,
             r_error,
-            frg_pass);
+            ff_core_stats,
+            ff_core_stats);
         if (entry_out == nullptr) {
           allocator.abort();
           success = false;
           break;
         }
-        ShaderCacheEntry *entry_ext = nullptr;
-        if (frg_pass) {
-          entry_ext = acquire_shader(glsl_ext,
-                                     0,
-                                     0,
-                                     int(1 + builder.pass_inputs.size()),
-                                     stats,
-                                     hit_ext,
-                                     r_fallback,
-                                     r_error,
-                                     true);
-          if (entry_ext == nullptr) {
-            allocator.abort();
-            success = false;
-            break;
-          }
-        }
-        if (!hit_init || !hit_hook || !hit_jump || !hit_out || !hit_ext) {
+        if (!hit_init || !hit_hook || !hit_jump || !hit_out) {
           compiled_any = true;
         }
         std::vector<float> buffer;
@@ -11838,22 +11858,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         gpu::Texture *labels[3] = {nullptr, nullptr, nullptr};
         gpu::Texture *flags = nullptr;
         gpu::StorageBuf *ext_ssbo = nullptr;
-        if (ff_ok && frg_pass) {
-          const size_t ext_count = size_t(ff_w) * size_t(ff_h) * 2;
-          std::vector<uint32_t> ext_init(ext_count, 0u);
-          for (size_t i = 0; i < size_t(ff_w) * size_t(ff_h); i++) {
-            ext_init[i * 2] = 0xFFFFFFFFu;
-          }
-          ext_ssbo = GPU_storagebuf_create_ex(ext_init.size() * sizeof(uint32_t),
-                                              ext_init.data(),
-                                              GPU_USAGE_STATIC,
-                                              "tex_ff_gradient_extents");
-          if (ext_ssbo == nullptr) {
-            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-            r_error = "Flood Fill Gradient extents buffer allocation failed";
-            ff_ok = false;
-          }
-        }
+        gpu::StorageBuf *stats_ssbo = nullptr;
         if (ff_ok) {
           for (int i = 0; i < 3; i++) {
             labels[i] = GPU_texture_create_2d("tex_ff_labels",
@@ -11954,52 +11959,78 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           }
           std::swap(cur, nxt);
         }
-        if (ff_ok && frg_pass) {
-          GPU_shader_bind(entry_ext->shader);
-          GPU_storagebuf_bind(ssbo, entry_ext->ssbo_binding);
-          GPU_storagebuf_bind(ext_ssbo, entry_ext->ext_ssbo_binding);
-          GPU_texture_bind(final_tex, entry_ext->pass_sampler_bindings[0]);
-          for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
-            const int image_id = builder.pass_inputs[int(i)].plan_image;
-            const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
-            if (tex == nullptr) {
-              r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-              r_error = "Flood Fill Gradient pass input texture missing";
-              ff_ok = false;
-              break;
+        if (ff_ok && ff_core_stats) {
+          /* Host reduction: read converged labels, run the shared CPU analysis (canonical
+           * tileable intervals / dense order identical to CPU path), upload per-root stats
+           * (stride 8 floats bitcast to uint in the ff_extents slot layout) + region count. */
+          float *label_data = static_cast<float *>(GPU_texture_read(
+              final_tex, GPU_DATA_FLOAT, 0));
+          if (label_data == nullptr) {
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Flood Fill stats readback failed";
+            ff_ok = false;
+          }
+          else {
+            const size_t npix = size_t(ff_w) * size_t(ff_h);
+            std::vector<uint8_t> fg(npix, 0);
+            for (size_t i = 0; i < npix; i++) {
+              fg[i] = label_data[i * 4] > 0.5f ? 1 : 0;
             }
-            GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
-                             entry_ext->pass_sampler_bindings[int(1 + i)]);
-          }
-          if (ff_ok) {
-            GPU_compute_dispatch(entry_ext->shader, groups_x, groups_y, 1);
-          }
-          GPU_shader_unbind();
-          if (ff_ok) {
-            ff_barrier();
+            MEM_delete(label_data);
+            const bNode *ff_node = plan_nodes[size_t(pass.nodes[0])];
+            /* Effective Connectivity/Tileable of this instance (group inputs already
+             * resolved to constants by the flattened graph). */
+            bool ff_eight = false;
+            bool ff_tile = false;
+            for (const CNode &bcn : builder.nodes) {
+              if (bcn.node == ff_node && bcn.inputs.size() >= 4) {
+                if (bcn.inputs[2].is_const && bcn.inputs[2].slot >= 0 &&
+                    bcn.inputs[2].slot < int(builder.params.size())) {
+                  ff_eight = builder.params[bcn.inputs[2].slot] > 6.0f;
+                }
+                if (bcn.inputs[3].is_const && bcn.inputs[3].slot >= 0 &&
+                    bcn.inputs[3].slot < int(builder.params.size())) {
+                  ff_tile = builder.params[bcn.inputs[3].slot] > 0.5f;
+                }
+                break;
+              }
+            }
+            texture_flood_fill::FloodFillData analysis = texture_flood_fill::analyze(
+                fg, ff_w, ff_h, ff_eight, ff_tile);
+            std::vector<float> stats_data((npix + 1) * 8, 0.0f);
+            auto putf = [&stats_data](size_t slot, float v) { stats_data[slot] = v; };
+            for (const texture_flood_fill::RegionInfo &info : analysis.regions) {
+              const size_t root = size_t(info.label - 1);
+              if (root >= npix) continue;
+              const size_t sb = root * 8;
+              putf(sb + 0, float(info.min_x));
+              putf(sb + 1, float(info.min_y));
+              putf(sb + 2, float(info.size_x));
+              putf(sb + 3, float(info.size_y));
+              putf(sb + 4, float(info.centroid_x));
+              putf(sb + 5, float(info.centroid_y));
+              putf(sb + 6, float(info.area));
+              putf(sb + 7, float(info.dense_index));
+            }
+            putf(npix * 8, float(analysis.region_count()));
+            stats_ssbo = GPU_storagebuf_create_ex(stats_data.size() * sizeof(float),
+                                                  stats_data.data(),
+                                                  GPU_USAGE_STATIC,
+                                                  "tex_ff_core_stats");
+            if (stats_ssbo == nullptr) {
+              r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+              r_error = "Flood Fill stats buffer allocation failed";
+              ff_ok = false;
+            }
           }
         }
         if (ff_ok) {
           GPU_shader_bind(entry_out->shader);
           GPU_storagebuf_bind(ssbo, entry_out->ssbo_binding);
-          if (frg_pass) {
-            GPU_storagebuf_bind(ext_ssbo, entry_out->ext_ssbo_binding);
+          if (ff_core_stats) {
+            GPU_storagebuf_bind(stats_ssbo, entry_out->ext_ssbo_binding);
           }
           GPU_texture_bind(final_tex, entry_out->pass_sampler_bindings[0]);
-          if (frc_pass || frg_pass) {
-            for (size_t i = 0; i < builder.pass_inputs.size(); i++) {
-              const int image_id = builder.pass_inputs[int(i)].plan_image;
-              const tex_gpu_pool::AcquiredTexture *tex = allocator.image_texture(image_id);
-              if (tex == nullptr) {
-                r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-                r_error = "Flood Fill pass input texture missing";
-                ff_ok = false;
-                break;
-              }
-              GPU_texture_bind(static_cast<gpu::Texture *>(tex->backend_handle),
-                               entry_out->pass_sampler_bindings[int(1 + i)]);
-            }
-          }
           for (size_t k = 0; k < pass.outputs.size() && ff_ok; k++) {
             const tex_gpu_pool::AcquiredTexture *tex =
                 allocator.image_texture(pass.outputs[k]);
@@ -12027,6 +12058,10 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         if (flags != nullptr) {
           GPU_texture_unbind(flags);
           GPU_texture_free(flags);
+        }
+        if (stats_ssbo != nullptr) {
+          GPU_storagebuf_unbind(stats_ssbo);
+          GPU_storagebuf_free(stats_ssbo);
         }
         if (ext_ssbo != nullptr) {
           GPU_storagebuf_unbind(ext_ssbo);
@@ -12322,6 +12357,9 @@ bool node_is_tileable(const bNode &node)
   if (node.type_legacy == TEX_NODE_GPU_TEST) {
     return (node.custom1 & 1) != 0;
   }
+  if (node.type_legacy == TEX_NODE_NON_UNIFORM_BLUR) {
+    return true;
+  }
   if (node.type_legacy == TEX_NODE_PATTERN_MAKER) {
     /* The cell grid wraps every cell-local coordinate, so the output is always periodic. */
     return true;
@@ -12342,8 +12380,6 @@ bool node_is_tileable(const bNode &node)
       node.type_legacy == TEX_NODE_CURVATURE ||
       node.type_legacy == TEX_NODE_NORMAL_TO_CURVATURE ||
       node.type_legacy == TEX_NODE_FLOOD_FILL ||
-      node.type_legacy == TEX_NODE_FLOOD_FILL_RANDOM_COLOR ||
-      node.type_legacy == TEX_NODE_FLOOD_FILL_GRADIENT ||
       node.type_legacy == TEX_NODE_SCATTER)
   {
     /* Tileable flag stored in `custom2` with the same bit layout as the modern nodes. */
@@ -12721,6 +12757,7 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DIRECTIONAL_WARP &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_MULTI_DIRECTIONAL_WARP &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_SLOPE_BLUR &&
+               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_NON_UNIFORM_BLUR &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_DISTANCE_TRANSFORM &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_HEIGHT_TO_NORMAL &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_VALUE_TO_NORMAL &&
@@ -12732,8 +12769,6 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_CURVATURE &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_NORMAL_TO_CURVATURE &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL &&
-               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL_RANDOM_COLOR &&
-               sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_FLOOD_FILL_GRADIENT &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_AUTO_LEVELS &&
                sub_nodes[size_t(node_i)]->type_legacy != TEX_NODE_SCATTER))
           {

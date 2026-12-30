@@ -563,6 +563,7 @@ static void image_viewer_completed(void *customdata)
   BKE_image_texture_viewer_set_ibuf(ima, job->result, job->source_uid, job->key);
   IMB_freeImBuf(job->result);
   job->result = nullptr;
+  WM_main_add_notifier(NC_NODE | ND_TEXTURE_VIEWER_PREVIEW, nullptr);
 }
 
 static void image_viewer_canceled(void *customdata)
@@ -640,15 +641,18 @@ static void texture_viewer_schedule_job(const bContext *C,
   WM_jobs_start(wm, wm_job);
 }
 
-void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
+uint64_t ED_texture_viewer_request(const bContext *C,
+                                   Image *ima,
+                                   SpaceImage *sima,
+                                   const bNode *viewer_node,
+                                   const SpaceNode *viewer_space)
 {
-  Image *ima = sima ? sima->image : nullptr;
   if (ima == nullptr || ima->type != IMA_TYPE_TEXTURE_VIEWER) {
-    return;
+    return 0;
   }
   Tex *tex = ima->viewer_texture;
   if (tex == nullptr) {
-    return;
+    return 0;
   }
   bke::ImageRuntime &rt = *ima->runtime;
   const int source_uid = int(tex->id.session_uid);
@@ -728,10 +732,17 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
     }
   }
   const int target_id = target ? target->identifier : 0;
-  rt.texture_viewer_transform = int(
-      tex_preview_transform(ntree, target, sima->tex_viewer_display, instances));
+  if (sima) {
+    rt.texture_viewer_transform = int(
+        tex_preview_transform(ntree, target, sima->tex_viewer_display, instances));
+  }
   int width = 512, height = 512;
   ntreeTexViewerResolution(target, reference_output, width, height);
+  if (viewer_node &&
+      (target != viewer_node || (group_space ? group_space != viewer_space :
+                                               viewer_space->edittree != ntree))) {
+    return 0;
+  }
   const Scene *scene = CTX_data_scene(C);
   const int cfra = scene != nullptr ? scene->r.cfra : 1;
 
@@ -762,10 +773,10 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
     }
     rt.texture_viewer_pending_key = 0;
     rt.texture_viewer_dirty = false;
-    return;
+    return key;
   }
   if (rt.texture_viewer_pending_key == key) {
-    return;
+    return key;
   }
 
   if (!rt.texture_viewer_has_buffer) {
@@ -802,6 +813,12 @@ void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
 
   texture_viewer_schedule_job(
       C, ima, tex, source_uid, width, height, cfra, target_id, group_space, key);
+  return rt.texture_viewer_pending_key == key ? key : 0;
+}
+
+void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima)
+{
+  ED_texture_viewer_request(C, sima->image, sima, nullptr, nullptr);
 }
 
 void ED_space_image_get_size(SpaceImage *sima, int *r_width, int *r_height)

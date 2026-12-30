@@ -16,6 +16,7 @@ class NODE_MT_texture_node_input_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "TextureNodeParameter")
         self.draw_menu(layout, "Input/Constant")
         self.node_operator(layout, "TextureNodeUVMap")
+        self.node_operator(layout, "TextureNodeCoordinates")
         self.node_operator(layout, "TextureNodeCurveTime")
         self.node_operator(layout, "TextureNodeImage")
         self.node_operator(layout, "TextureNodeTexture")
@@ -63,6 +64,7 @@ class NODE_MT_texture_node_color_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "TextureNodeAutoLevels")
         self.node_operator(layout, "TextureNodeValueScan")
         self.node_operator(layout, "TextureNodeValueRange")
+        self.node_operator(layout, "TextureNodeValueSelect")
         self.node_operator(layout, "TextureNodeHueSaturation")
         self.node_operator(layout, "TextureNodeInvert")
         self.node_operator(layout, "TextureNodeMix")
@@ -200,6 +202,7 @@ class NODE_MT_texture_node_filter_blur_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "TextureNodeBlur")
         self.node_operator(layout, "TextureNodeBilateralBlur")
         self.node_operator(layout, "TextureNodeSlopeBlur")
+        self.node_operator(layout, "TextureNodeNonUniformBlur")
         self.draw_assets_for_catalog(layout, self.menu_path)
 
 
@@ -219,11 +222,11 @@ class NODE_MT_texture_node_filter_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "TextureNodeCurvature")
         self.node_operator(layout, "TextureNodeNormalToCurvature")
         layout.separator()
+        self.draw_assets_for_catalog(layout, "Filter/Bucket Fill")
         self.node_operator(layout, "TextureNodeFloodFill")
-        self.node_operator(layout, "TextureNodeFloodFillRandomColor")
-        self.node_operator(layout, "TextureNodeFloodFillGradient")
         layout.separator()
         self.node_operator(layout, "TextureNodeFilter")
+        self.draw_assets_for_catalog(layout, "Filter/Warp")
         self.node_operator(layout, "TextureNodeWarp")
         self.node_operator(layout, "TextureNodeDirectionalWarp")
         self.node_operator(layout, "TextureNodeMultiDirectionalWarp")
@@ -242,27 +245,6 @@ class NODE_MT_texture_node_generator_base(node_add_menu.NodeMenu):
         self.draw_assets_for_catalog(layout, self.bl_label)
 
 
-class NODE_MT_texture_node_texture_legacy_base(node_add_menu.NodeMenu):
-    bl_label = "Legacy"
-    menu_path = "Texture/Legacy"
-
-    def draw(self, _context):
-        layout = self.layout
-        self.node_operator(layout, "TextureNodeTexBlend")
-        self.node_operator(layout, "TextureNodeBricks")
-        self.node_operator(layout, "TextureNodeChecker")
-        self.node_operator(layout, "TextureNodeTexClouds")
-        self.node_operator(layout, "TextureNodeTexDistNoise")
-        self.node_operator(layout, "TextureNodeTexMagic")
-        self.node_operator(layout, "TextureNodeTexMarble")
-        self.node_operator(layout, "TextureNodeTexMusgrave")
-        self.node_operator(layout, "TextureNodeTexNoise")
-        self.node_operator(layout, "TextureNodeTexStucci")
-        self.node_operator(layout, "TextureNodeTexVoronoi")
-        self.node_operator(layout, "TextureNodeTexWood")
-        self.draw_assets_for_catalog(layout, self.menu_path)
-
-
 class NODE_MT_texture_node_texture_base(node_add_menu.NodeMenu):
     bl_label = "Texture"
 
@@ -277,8 +259,6 @@ class NODE_MT_texture_node_texture_base(node_add_menu.NodeMenu):
         self.node_operator(layout, "TextureNodeVoronoi")
         self.node_operator(layout, "TextureNodeWave")
         self.node_operator(layout, "TextureNodeWhiteNoise")
-        layout.separator()
-        self.draw_menu(layout, "Texture/Legacy")
         self.draw_assets_for_catalog(layout, self.bl_label)
 
 
@@ -328,7 +308,6 @@ add_menus = {
     "NODE_MT_category_texture_utilities_closure": NODE_MT_texture_node_utilities_closure_base,
     "NODE_MT_category_texture_generator": NODE_MT_texture_node_generator_base,
     "NODE_MT_category_texture_texture": NODE_MT_texture_node_texture_base,
-    "NODE_MT_category_texture_texture_legacy": NODE_MT_texture_node_texture_legacy_base,
     "NODE_MT_texture_node_add_all": NODE_MT_texture_node_all_base,
 }
 add_menus = node_add_menu.generate_menus(
@@ -355,7 +334,6 @@ swap_menus = {
     "NODE_MT_texture_node_utilities_closure_swap": NODE_MT_texture_node_utilities_closure_base,
     "NODE_MT_texture_node_generator_swap": NODE_MT_texture_node_generator_base,
     "NODE_MT_texture_node_texture_swap": NODE_MT_texture_node_texture_base,
-    "NODE_MT_texture_node_texture_legacy_swap": NODE_MT_texture_node_texture_legacy_base,
     "NODE_MT_texture_node_swap_all": NODE_MT_texture_node_all_base,
 }
 swap_menus = node_add_menu.generate_menus(

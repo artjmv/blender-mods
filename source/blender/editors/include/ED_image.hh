@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include <array>
 
 #include "DNA_listBase.h"
@@ -108,6 +110,15 @@ bool ED_space_image_has_buffer(SpaceImage *sima);
  * source or cached result changed.
  */
 void ED_space_image_texture_viewer_update(const bContext *C, SpaceImage *sima);
+
+/** Request the shared Viewer image for the displayed target, or return zero if it differs. */
+struct bNode;
+struct SpaceNode;
+uint64_t ED_texture_viewer_request(const bContext *C,
+                                   Image *ima,
+                                   SpaceImage *sima,
+                                   const bNode *viewer_node,
+                                   const SpaceNode *viewer_space);
 
 void ED_space_image_get_size(SpaceImage *sima, int *r_width, int *r_height);
 void ED_space_image_get_size_fl(SpaceImage *sima, float r_size[2]);

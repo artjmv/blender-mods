@@ -4608,6 +4608,9 @@ static std::unique_ptr<Button> but_new(const ButtonType type)
     case ButtonType::CurveProfile:
       but = std::make_unique<ButtonCurveProfile>();
       break;
+    case ButtonType::LevelsHistogram:
+      but = std::make_unique<ButtonLevelsHistogram>();
+      break;
     case ButtonType::HotkeyEvent:
       but = std::make_unique<ButtonHotkeyEvent>();
       break;

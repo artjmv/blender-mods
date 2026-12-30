@@ -5993,6 +5993,10 @@ void draw_button(const bContext *C, ARegion *region, uiStyle *style, Button *but
         draw_but_CURVEPROFILE(region, but, &tui->wcol_curve, rect);
         break;
 
+      case ButtonType::LevelsHistogram:
+        draw_but_LEVELSHISTOGRAM(region, but, &tui->wcol_curve, rect);
+        break;
+
       case ButtonType::Progress:
         wt = widget_type(WidgetStyle::Progress);
         break;

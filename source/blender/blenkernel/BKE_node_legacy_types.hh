@@ -355,8 +355,6 @@
 /* 464 was TEX_NODE_EDGE_DETECT (replaced by the Edge Detect Essentials asset). */
 /* Flood Fill to Random Color (REG02): deterministic per-region color from the REG01 labels and
  * a Seed, with Background preserved for pixels outside the mask. */
-#define TEX_NODE_FLOOD_FILL_RANDOM_COLOR 465
-#define TEX_NODE_FLOOD_FILL_GRADIENT 466
 /* Dirt (AGE02): accumulates dirt from ambient occlusion, cavities, toroidal value noise and an
  * external mask, with Amount/Contrast/Scale sockets and a Tileable flag. */
 #define TEX_NODE_DIRT 467
@@ -400,6 +398,8 @@
 #define TEX_NODE_CONST_VECTOR 485
 #define TEX_NODE_CONST_FIRST 479
 #define TEX_NODE_CONST_LAST 485
+#define TEX_NODE_VALUE_SELECT 487
+#define TEX_NODE_NON_UNIFORM_BLUR 488
 #define TEX_NODE_TEXTURE_RESOLUTION 486
 
 /* 501-599 reserved. Use like this: TEX_NODE_PROC + TEX_CLOUDS, etc */

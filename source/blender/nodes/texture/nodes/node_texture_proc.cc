@@ -261,6 +261,7 @@ static void init(bNodeTree * /*ntree*/, bNode *node)
         ntype, "Tex", node_free_standard_storage<Tex>, node_copy_standard_storage<Tex>); \
     ntype.exec_fn = name##_exec; \
     ntype.flag |= NODE_PREVIEW; \
+    ntype.poll = tex_node_poll_hidden; \
 \
     bke::node_register_type(ntype); \
   }

@@ -30,6 +30,7 @@
 
 #include "NOD_socket_declarations.hh"
 
+#include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
 
 #include "node_texture_util.hh"
@@ -91,6 +92,12 @@ static void declare(nodes::NodeDeclarationBuilder &b)
       .description("Value remapped into the reduced output range");
 }
 
+static void draw_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
+{
+  /* Live feedback ramp: output gray for input 0..1 with current parameters. */
+  ui::template_levels_histogram(&layout, ptr);
+}
+
 }  // namespace texture_value_range
 
 void register_node_type_tex_value_range()
@@ -103,6 +110,7 @@ void register_node_type_tex_value_range()
   ntype.nclass = NODE_CLASS_OP_COLOR;
   ntype.default_width = bke::NodeWidth::_160;
   ntype.declare = texture_value_range::declare;
+  ntype.draw_buttons = texture_value_range::draw_buttons;
   ntype.exec_fn = texture_value_range::exec;
   bke::node_register_type(ntype);
 }

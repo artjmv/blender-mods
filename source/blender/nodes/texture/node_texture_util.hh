@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,6 +32,10 @@ namespace blender {
 
 struct bNodeThreadStack;
 struct bNodeSocket;
+
+namespace texture_flood_fill {
+struct FloodFillData;
+}
 
 /** Cached extrema of an Auto Levels node (MSK04) for the current evaluation context. The
  * context lives for one bake/preview/materialization pass, so changing a single input extremum
@@ -73,6 +78,15 @@ struct TexEvalGridSlot {
   std::shared_ptr<const TexEvalGridBuffer> buffer;
 };
 
+/* Shared build slot for the Bucket Fill Core analysis: the first thread to ask for a node's
+ * analysis builds it (sampling the grid in parallel); concurrent pixel threads wait on the
+ * shared future instead of duplicating the O(N) build. */
+struct FloodFillAnalysisSlot {
+  std::promise<std::shared_ptr<const texture_flood_fill::FloodFillData>> promise;
+  std::shared_future<std::shared_ptr<const texture_flood_fill::FloodFillData>> future;
+  FloodFillAnalysisSlot() : future(promise.get_future()) {}
+};
+
 struct TexEvalCache {
   std::vector<std::unique_ptr<TexBevelField>> bevel_fields;
   std::mutex mutex;
@@ -83,6 +97,16 @@ struct TexEvalCache {
    * the upstream graph evaluated once per grid cell and removes per-probe cache lookups. */
   std::mutex grid_mutex;
   std::unordered_map<uint64_t, std::shared_ptr<TexEvalGridSlot>> grid_slots;
+  /* Bucket Fill Core (REG01) global connected-component analyses for this pass, keyed by owner
+   * node. One analysis per node serves every output socket and every pixel of the pass; the
+   * cache lifetime is the pass, so input/prop changes in later passes re-analyse. Recursive:
+   * the build (held under this lock so concurrent pixel threads cannot duplicate it) samples
+   * upstream inputs, which may contain other Flood Fill nodes on the same thread. */
+  std::recursive_mutex flood_fill_mutex;
+  std::unordered_map<const void *, std::shared_ptr<const texture_flood_fill::FloodFillData>>
+      flood_fill_analyses;
+  std::unordered_map<const void *, std::shared_ptr<FloodFillAnalysisSlot>>
+      flood_fill_slots;
 };
 
 /** Kind of intermediate value in the evaluation grid cache. Part of the cache identity so
@@ -205,6 +229,11 @@ const bool *tex_eval_get_cancel_source();
 bool tex_node_poll_default(const bke::bNodeType *ntype,
                            const bNodeTree *ntree,
                            const char **r_disabled_hint);
+/* Legacy nodes: kept registered (existing trees load/evaluate) but hidden
+ * from add/search menus. */
+bool tex_node_poll_hidden(const bke::bNodeType *ntype,
+                          const bNodeTree *ntree,
+                          const char **r_disabled_hint);
 void tex_node_type_base(bke::bNodeType *ntype,
                         UString idname,
                         std::optional<int16_t> legacy_type = std::nullopt);

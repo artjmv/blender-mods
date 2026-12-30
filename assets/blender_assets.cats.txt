@@ -74,6 +74,8 @@ f8291c19-ec70-4a53-82d5-40b68a0c3a86:Shading:Shading
 93b10fb4-e9d4-4158-82c0-0ae176d8c4a2:Textures:Textures
 73603a96-711f-45fd-b020-9e7f02c0c7af:Textures/Input:Textures-Input
 f287d24e-a294-47ac-8f5a-e5d1dcd8538f:Textures/Filter:Textures-Filter
+7504e5fa-8531-41a9-a141-48782ea5a6eb:Textures/Filter/Bucket Fill:Textures-Filter-Bucket Fill
+b2aa08b5-5d40-4edb-a10b-98238c610401:Textures/Filter/Warp:Textures-Filter-Warp
 b89f39ba-2e59-5303-ab86-c980f3871932:Textures/Utilities:Textures-Utilities
 982cd0ac-29c3-40e4-8d9a-3cdadeca7f04:Textures/Utilities/Logic:Textures-Utilities-Logic
 50b737f5-5d7b-48cf-9932-9f5919a3aeb3:Textures/Texture/Shapes SDF:Textures-Texture-Shapes SDF

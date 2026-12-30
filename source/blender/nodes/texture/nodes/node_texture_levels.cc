@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <cmath>
 
+#include "BKE_node.hh"
 #include "RNA_access.hh"
 
+#include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 
@@ -25,11 +27,14 @@ namespace texture_levels {
 
 static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_RGBA, N_("Color"), 0.5f, 0.5f, 0.5f, 1.0f},
-    {SOCK_FLOAT, N_("Input Min"), 0.0f, 0.0f, 0.0f, 0.0f, -1000.0f, 1000.0f, PROP_NONE},
-    {SOCK_FLOAT, N_("Input Max"), 1.0f, 0.0f, 0.0f, 0.0f, -1000.0f, 1000.0f, PROP_NONE},
-    {SOCK_FLOAT, N_("Gamma"), 1.0f, 0.0f, 0.0f, 0.0f, 0.001f, 10.0f, PROP_NONE},
-    {SOCK_FLOAT, N_("Output Min"), 0.0f, 0.0f, 0.0f, 0.0f, -1000.0f, 1000.0f, PROP_NONE},
-    {SOCK_FLOAT, N_("Output Max"), 1.0f, 0.0f, 0.0f, 0.0f, -1000.0f, 1000.0f, PROP_NONE},
+    /* Values are edited from the histogram ramp in draw_buttons; SOCK_HIDE_VALUE keeps
+     * the socket rows link-only. Ranges stay wide so linked/HDR values outside [0, 1]
+     * keep working exactly as before. */
+    {SOCK_FLOAT, N_("Input Min"), 0.0f, 0.0f, 0.0f, 0.0f, -1000.0f, 1000.0f, PROP_NONE, SOCK_HIDDEN},
+    {SOCK_FLOAT, N_("Input Max"), 1.0f, 0.0f, 0.0f, 0.0f, -1000.0f, 1000.0f, PROP_NONE, SOCK_HIDDEN},
+    {SOCK_FLOAT, N_("Gamma"), 1.0f, 0.0f, 0.0f, 0.0f, 0.001f, 10.0f, PROP_NONE, SOCK_HIDDEN},
+    {SOCK_FLOAT, N_("Output Min"), 0.0f, 0.0f, 0.0f, 0.0f, -1000.0f, 1000.0f, PROP_NONE, SOCK_HIDDEN},
+    {SOCK_FLOAT, N_("Output Max"), 1.0f, 0.0f, 0.0f, 0.0f, -1000.0f, 1000.0f, PROP_NONE, SOCK_HIDDEN},
     {-1, ""},
 };
 
@@ -93,7 +98,14 @@ static void init(bNodeTree * /*ntree*/, bNode *node)
 
 static void draw_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
 {
-  layout.prop(ptr, "clamp_output", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Clamp"), ICON_NONE);
+  /* Substance-style histogram ramp: 3 draggable handles on top (input min / gamma /
+   * input max) and 2 at the bottom (output min / output max), bound to the sockets. */
+  ui::template_levels_histogram(&layout, ptr);
+  ui::Layout &row = layout.row(false);
+  row.prop(ptr, "clamp_output", ui::ITEM_R_SPLIT_EMPTY_NAME, IFACE_("Clamp"), ICON_NONE);
+  PointerRNA op_ptr = row.op("NODE_OT_levels_output_invert", IFACE_("Invert"), ICON_NONE);
+  const bNode &node = *static_cast<const bNode *>(ptr->data);
+  RNA_string_set(&op_ptr, "node_name", node.name);
 }
 
 }  // namespace texture_levels
@@ -107,7 +119,7 @@ void register_node_type_tex_levels()
   ntype.ui_name = "Levels";
   ntype.ui_description = "Remap color values with input and output ranges and midtone gamma";
   ntype.nclass = NODE_CLASS_OP_COLOR;
-  ntype.default_width = 160;
+  ntype.default_width = 220;
   ntype.draw_buttons = draw_buttons;
   ntype.initfunc = init;
   bke::node_type_socket_templates(&ntype, inputs, outputs);

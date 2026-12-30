@@ -1260,8 +1260,11 @@ static void node_update_basis_from_socket_lists(TreeDrawContext &tree_draw_ctx,
     }
   }
 
-  const bool add_button_space = node_update_basis_buttons(
-      C, ntree, node, node.typeinfo->draw_buttons, block, locy);
+  const bool buttons_after_inputs = ntree.type == NTREE_TEXTURE &&
+                                    node.type_legacy == TEX_NODE_NON_UNIFORM_BLUR;
+  bool add_button_space = !buttons_after_inputs &&
+                          node_update_basis_buttons(
+                              C, ntree, node, node.typeinfo->draw_buttons, block, locy);
 
   bool add_input_space = false;
   const bool add_before_first_input = add_output_space && !add_button_space;
@@ -1292,6 +1295,11 @@ static void node_update_basis_from_socket_lists(TreeDrawContext &tree_draw_ctx,
     {
       add_input_space = true;
     }
+  }
+
+  if (buttons_after_inputs) {
+    add_button_space = node_update_basis_buttons(
+        C, ntree, node, node.typeinfo->draw_buttons, block, locy);
   }
 
   /* Little bit of padding at the bottom. */
@@ -3244,7 +3252,7 @@ static void node_draw_basis(const bContext &C,
                     (void *)("NODE_OT_preview_toggle"));
     block_emboss_set(&block, ui::EmbossType::Emboss);
   }
-  if (ELEM(node.type_legacy, NODE_CUSTOM, NODE_CUSTOM_GROUP) &&
+  if (ELEM(node.type_legacy, NODE_CUSTOM, NODE_CUSTOM_GROUP, NODE_GROUP) &&
       node.typeinfo->ui_icon != ICON_NONE)
   {
     iconofs -= iconbutw;

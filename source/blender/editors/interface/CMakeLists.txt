@@ -70,6 +70,7 @@ set(SRC
   templates/interface_template_constraint.cc
   templates/interface_template_curve_mapping.cc
   templates/interface_template_curve_profile.cc
+  templates/interface_template_levels_histogram.cc
   templates/interface_template_dynamic_override_tree.cc
   templates/interface_template_event.cc
   templates/interface_template_filepath.cc

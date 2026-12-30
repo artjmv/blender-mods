@@ -214,6 +214,14 @@ bool tex_node_poll_default(const bke::bNodeType * /*ntype*/,
   return true;
 }
 
+bool tex_node_poll_hidden(const bke::bNodeType * /*ntype*/,
+                          const bNodeTree * /*ntree*/,
+                          const char **r_disabled_hint)
+{
+  *r_disabled_hint = RPT_("Legacy texture node");
+  return false;
+}
+
 void tex_node_type_base(bke::bNodeType *ntype,
                         UString idname,
                         const std::optional<int16_t> legacy_type)

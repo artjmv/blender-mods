@@ -863,33 +863,10 @@ static void def_tex_normal_to_curvature(BlenderRNA * /*brna*/, rna::StructBuilde
 /** Flood Fill (REG01): Mask/Threshold sockets, connectivity in `custom1` low bit
  * (#eTex_FloodFillConnectivity) and Tileable flag in `custom2` bit 0. The bit layout must match
  * `node_texture_flood_fill_math.hh` and the GPU code generator. */
-static void def_tex_flood_fill(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+static void def_tex_flood_fill(BlenderRNA * /*brna*/, rna::StructBuilder /*srna*/)
 {
-  static const EnumPropertyItem connectivity_items[] = {
-      {TEX_FF_CONNECTIVITY_4,
-       "FOUR",
-       0,
-       "4",
-       "Connect orthogonal neighbours only"},
-      {TEX_FF_CONNECTIVITY_8,
-       "EIGHT",
-       0,
-       "8",
-       "Connect orthogonal and diagonal neighbours"},
-  };
-
-  auto p46 = srna.add_enum("connectivity", PROP_NONE);;
-  p46.items(connectivity_items);
-  p46.funcs("rna_TextureNodeFloodFill_connectivity_get", "rna_TextureNodeFloodFill_connectivity_set", nullptr);
-  p46.default_value(TEX_FF_CONNECTIVITY_4);
-  p46.label("Connectivity").description("Neighbourhood used to connect region pixels");
-  p46.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p47 = srna.add_bool("tileable", PROP_NONE);;
-  p47.sdna("custom2", TEX_TILE_ON);
-  p47.default_value(false);
-  p47.label("Tileable").description("Wrap the flood fill across the tile boundaries");
-  p47.update(NC_NODE | NA_EDITED, "rna_Node_update");
+  /* Connectivity (Menu socket) and Tileable (Boolean socket) are socket-only controls:
+   * no node properties, so there is exactly one entry per parameter. */
 }
 
 /** Height to Normal (PBR02): Height/Intensity/Spatial Scale sockets, Normal Format in
@@ -1097,76 +1074,30 @@ static void def_tex_normal_to_ao(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 /** Flood Fill to Random Color (REG02): Mask/Threshold/Seed/Background sockets, connectivity in
  * `custom1` low bit (#eTex_FloodFillConnectivity) and Tileable flag in `custom2` bit 0. The bit
  * layout must match `node_texture_flood_fill_math.hh` and the GPU code generator. */
-static void def_tex_flood_fill_random_color(BlenderRNA * /*brna*/, rna::StructBuilder srna)
-{
-  static const EnumPropertyItem connectivity_items[] = {
-      {TEX_FF_CONNECTIVITY_4,
-       "FOUR",
-       0,
-       "4",
-       "Connect orthogonal neighbours only"},
-      {TEX_FF_CONNECTIVITY_8,
-       "EIGHT",
-       0,
-       "8",
-       "Connect orthogonal and diagonal neighbours"},
-  };
-
-  auto p48 = srna.add_enum("connectivity", PROP_NONE);;
-  p48.items(connectivity_items);
-  p48.funcs("rna_TextureNodeFloodFill_connectivity_get", "rna_TextureNodeFloodFill_connectivity_set", nullptr);
-  p48.default_value(TEX_FF_CONNECTIVITY_4);
-  p48.label("Connectivity").description("Neighbourhood used to connect region pixels");
-  p48.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p49 = srna.add_bool("tileable", PROP_NONE);;
-  p49.sdna("custom2", TEX_TILE_ON);
-  p49.default_value(false);
-  p49.label("Tileable").description("Wrap the flood fill across the tile boundaries");
-  p49.update(NC_NODE | NA_EDITED, "rna_Node_update");
-}
-
 /** Flood Fill to Gradient (REG03): reuses the REG01 connectivity enum (`custom1` bit 0),
  * Invert in `custom1` bit 1 and Tileable in `custom2` bit 0. */
-static void def_tex_flood_fill_gradient(BlenderRNA * /*brna*/, rna::StructBuilder srna)
-{
-  static const EnumPropertyItem connectivity_items[] = {
-      {TEX_FF_CONNECTIVITY_4,
-       "FOUR",
-       0,
-       "4",
-       "Connect orthogonal neighbours only"},
-      {TEX_FF_CONNECTIVITY_8,
-       "EIGHT",
-       0,
-       "8",
-       "Connect orthogonal and diagonal neighbours"},
-  };
-
-  auto p50 = srna.add_enum("connectivity", PROP_NONE);;
-  p50.items(connectivity_items);
-  p50.funcs("rna_TextureNodeFloodFill_connectivity_get", "rna_TextureNodeFloodFill_connectivity_set", nullptr);
-  p50.default_value(TEX_FF_CONNECTIVITY_4);
-  p50.label("Connectivity").description("Neighbourhood used to connect region pixels");
-  p50.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p51 = srna.add_bool("tileable", PROP_NONE);;
-  p51.sdna("custom2", TEX_TILE_ON);
-  p51.default_value(false);
-  p51.label("Tileable").description("Wrap the flood fill across the tile boundaries");
-  p51.update(NC_NODE | NA_EDITED, "rna_Node_update");
-
-  auto p52 = srna.add_bool("invert", PROP_NONE);;
-  p52.funcs("rna_TextureNodeFloodFillGradient_invert_get", "rna_TextureNodeFloodFillGradient_invert_set");
-  p52.default_value(false);
-  p52.label("Invert").description("Invert the normalized gradient inside each region");
-  p52.update(NC_NODE | NA_EDITED, "rna_Node_update");
-}
-
 /** Slope Blur (WRP04): Color/Slope/Intensity sockets, combination mode in `custom1`
  * (#eTex_SlopeBlurCombine), sample count packed in `custom2` bits [4..11] and Tileable flag in
  * `custom2` bit 0. The bit layout must match `node_texture_slope_blur_math.hh` and the GPU code
  * generator. */
+static void def_tex_non_uniform_blur(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  srna.add_int("samples", PROP_NONE)
+      .sdna("custom1")
+      .range(1, 16)
+      .default_value(16)
+      .label("Samples")
+      .description("Number of samples in the aperture")
+      .update(NC_NODE | NA_EDITED, "rna_Node_update");
+  srna.add_int("blades", PROP_NONE)
+      .sdna("custom2")
+      .range(3, 9)
+      .default_value(9)
+      .label("Blades")
+      .description("Number of sides of the aperture")
+      .update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
 static void def_tex_slope_blur(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem combine_items[] = {
@@ -1926,15 +1857,15 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeCurvature", def_tex_curvature);
   define("TextureNode", "TextureNodeNormalToCurvature", def_tex_normal_to_curvature);
   define("TextureNode", "TextureNodeFloodFill", def_tex_flood_fill);
-  define("TextureNode", "TextureNodeFloodFillRandomColor", def_tex_flood_fill_random_color);
-  define("TextureNode", "TextureNodeFloodFillGradient", def_tex_flood_fill_gradient);
   define("TextureNode", "TextureNodeFilter", def_tex_filter);
   define("TextureNode", "TextureNodeWarp", def_tex_warp);
   define("TextureNode", "TextureNodeDirectionalWarp", def_tex_directional_warp);
   define("TextureNode", "TextureNodeMultiDirectionalWarp", def_tex_multi_directional_warp);
   define("TextureNode", "TextureNodeSlopeBlur", def_tex_slope_blur);
+  define("TextureNode", "TextureNodeNonUniformBlur", def_tex_non_uniform_blur);
   define("TextureNode", "TextureNodeValueScan", def_tex_value_scan);
   define("TextureNode", "TextureNodeValueRange");
+  define("TextureNode", "TextureNodeValueSelect");
   define("TextureNode", "TextureNodeBrightContrast");
   define("TextureNode", "TextureNodeHueSaturation");
   define("TextureNode", "TextureNodeImage", def_tex_image);
@@ -2242,18 +2173,6 @@ static void rna_TextureNodeAutoLevels_method_set(PointerRNA *ptr, int value)
 {
   bNode *node = static_cast<bNode *>(ptr->data);
   node->custom1 = int16_t((node->custom1 & ~0x1) | (value & 0x1));
-}
-
-static bool rna_TextureNodeFloodFillGradient_invert_get(PointerRNA *ptr)
-{
-  const bNode *node = static_cast<const bNode *>(ptr->data);
-  return ((node->custom1 >> 1) & 0x1) != 0;
-}
-
-static void rna_TextureNodeFloodFillGradient_invert_set(PointerRNA *ptr, bool value)
-{
-  bNode *node = static_cast<bNode *>(ptr->data);
-  node->custom1 = int16_t((node->custom1 & ~0x2) | (value ? 0x2 : 0));
 }
 
 static bool rna_TextureNodeNormalToHeight_normalize_get(PointerRNA *ptr)

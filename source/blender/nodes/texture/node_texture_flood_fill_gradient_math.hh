@@ -142,6 +142,67 @@ inline float gradient_from_projection(const float p,
   return g;
 }
 
+/** Whole-grid gradient data: one global labelling plus, per region (dense order), the
+ * effective angle and the min/max of the projection over that region's pixels. Built in
+ * O(N) once per evaluation pass; per-pixel evaluation is then O(1). */
+struct GradientData {
+  texture_flood_fill::FloodFillData fill;
+  std::vector<float> p_min;
+  std::vector<float> p_max;
+};
+
+template<typename SampleAngle, typename SampleSeed>
+GradientData build_gradient_data(const std::vector<uint8_t> &foreground,
+                                 const int width,
+                                 const int height,
+                                 const bool tileable,
+                                 const bool eight_connected,
+                                 SampleAngle &&sample_angle,
+                                 SampleSeed &&sample_seed)
+{
+  GradientData gd;
+  gd.fill = texture_flood_fill::analyze(foreground, width, height, eight_connected, tileable);
+  const int count = gd.fill.region_count();
+  gd.p_min.assign(size_t(count), 0.0f);
+  gd.p_max.assign(size_t(count), 0.0f);
+  std::vector<float> ca(size_t(count), 1.0f), sa(size_t(count), 0.0f);
+  for (int d = 0; d < count; d++) {
+    const auto &info = gd.fill.regions[size_t(d)];
+    const float theta = effective_angle(sample_angle(info.root_x, info.root_y),
+                                        float(info.label),
+                                        sample_seed(info.root_x, info.root_y));
+    ca[size_t(d)] = std::cos(theta);
+    sa[size_t(d)] = std::sin(theta);
+  }
+  std::vector<char> seen(size_t(count), 0);
+  for (int y = 0; y < height; y++) {
+    for (int x = 0; x < width; x++) {
+      const int32_t label = gd.fill.labels[size_t(y) * size_t(width) + size_t(x)];
+      if (label <= 0) {
+        continue;
+      }
+      const texture_flood_fill::RegionInfo *info = gd.fill.find(label);
+      if (info == nullptr) {
+        continue;
+      }
+      const size_t d = size_t(info->dense_index - 1);
+      const float dx = float(local_delta(x, info->root_x, width, tileable));
+      const float dy = float(local_delta(y, info->root_y, height, tileable));
+      const float p = dx * ca[d] + dy * sa[d];
+      if (!seen[d]) {
+        gd.p_min[d] = p;
+        gd.p_max[d] = p;
+        seen[d] = 1;
+      }
+      else {
+        gd.p_min[d] = std::min(gd.p_min[d], p);
+        gd.p_max[d] = std::max(gd.p_max[d], p);
+      }
+    }
+  }
+  return gd;
+}
+
 /** Scalar gradient at pixel `(x, y)`. `sample_mask`, `sample_angle` and `sample_seed` return the
  * respective input values at an in-range pixel coordinate. Background pixels return 0. */
 template<typename SampleMask, typename SampleAngle, typename SampleSeed>

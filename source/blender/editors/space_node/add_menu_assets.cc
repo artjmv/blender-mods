@@ -163,6 +163,8 @@ static Set<StringRef> get_builtin_menus(const int tree_type)
               "Color",
               "Filter",
               "Filter/Blur",
+              "Filter/Bucket Fill",
+              "Filter/Warp",
               "Texture",
               "Texture/Legacy",
               "Generator",

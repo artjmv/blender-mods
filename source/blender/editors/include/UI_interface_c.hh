@@ -583,6 +583,8 @@ enum class ButtonType : int8_t {
   Curve,
   /** Profile editing widget. */
   CurveProfile,
+  /** Levels histogram widget (5 draggable handles over the Levels transfer curve). */
+  LevelsHistogram,
   ListBox,
   ListRow,
   HsvCircle,
@@ -2767,6 +2769,7 @@ void template_curve_mapping_preview(Layout *layout,
  * This section is quite similar to #template_curve_mapping, but with reduced complexity.
  */
 void template_curve_profile(Layout *layout, PointerRNA *ptr, StringRefNull propname);
+void template_levels_histogram(Layout *layout, PointerRNA *ptr);
 /**
  * This template now follows User Preference for type - name is not correct anymore.
  */

@@ -3237,6 +3237,28 @@ class TexTreeLower {
         outs[0] = float_val(vs_r);
         break;
       }
+      case TEX_NODE_VALUE_SELECT: {
+        ShaderOutput *value = as_float_input(in(0));
+        ShaderOutput *position = clamp_float(as_float_input(in(1)), 0.0f, 1.0f);
+        ShaderOutput *width = clamp_float(as_float_input(in(2)), 0.0f, 1.0f);
+        ShaderOutput *contrast = clamp_float(as_float_input(in(3)), 0.0f, 1.0f);
+        ShaderOutput *one = float_const(1.0f);
+        ShaderOutput *zero = float_const(0.0f);
+        ShaderOutput *distance = math_out(
+            NODE_MATH_ABSOLUTE, math_out(NODE_MATH_SUBTRACT, value, position));
+        ShaderOutput *feather = math_out(
+            NODE_MATH_MULTIPLY, width, math_out(NODE_MATH_SUBTRACT, one, contrast));
+        ShaderOutput *outer_radius = math_out(
+            NODE_MATH_MULTIPLY, math_out(NODE_MATH_ADD, width, feather), float_const(0.5f));
+        ShaderOutput *margin = math_out(NODE_MATH_SUBTRACT, outer_radius, distance);
+        ShaderOutput *soft = clamp_float(
+            math_out(NODE_MATH_DIVIDE, margin, feather), 0.0f, 1.0f);
+        ShaderOutput *hard = math_out(
+            NODE_MATH_SUBTRACT, one, math_out(NODE_MATH_LESS_THAN, margin, zero));
+        ShaderOutput *has_feather = math_out(NODE_MATH_GREATER_THAN, feather, zero);
+        outs[0] = float_val(mix_float(has_feather, hard, soft));
+        break;
+      }
       case TEX_NODE_VALUE_RANGE: {
         /* Mirrors `node_texture_value_range.cc` and the GLSL emitted by
          * `node_texture_gpu.cc`: reduce and offset the output window with Range and Position. */
@@ -3366,6 +3388,10 @@ class TexTreeLower {
         fail("Multi Directional Warp (TextureNodeMultiDirectionalWarp) is not supported in Cycles "
              "materials");
         return zero_outs();
+      }
+      case TEX_NODE_NON_UNIFORM_BLUR: {
+        fail("Non Uniform Blur Grayscale is not supported directly in Cycles materials");
+        break;
       }
       case TEX_NODE_SLOPE_BLUR: {
         /* WRP04 Slope Blur takes iterative gradient-aligned samples over a pixel grid; materials

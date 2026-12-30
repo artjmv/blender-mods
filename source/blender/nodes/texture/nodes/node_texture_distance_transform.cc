@@ -12,6 +12,8 @@
  * - Threshold (Float): a pixel is a foreground seed when Mask > Threshold.
  * - Distance (Float): exact Euclidean distance to the closest seed, in pixels or normalized to
  *   the domain maximum.
+ * - Source (Color) / Nearest Source (Color): color at the nearest seed pixel.
+ *   Available in unsigned mask mode. An empty mask produces opaque black.
  *
  * Properties:
  * - units: Pixels or Normalized.
@@ -58,11 +60,13 @@ static bke::bNodeSocketTemplate inputs[] = {
     {SOCK_FLOAT, N_("Mask"), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
     {SOCK_FLOAT, N_("Threshold"), 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, PROP_NONE},
     {SOCK_FLOAT, N_("Max Distance (px)"), 0, 0, 0, 0, 0, 65536, PROP_NONE},
+    {SOCK_RGBA, N_("Source"), 0.0f, 0.0f, 0.0f, 1.0f},
     {-1, ""},
 };
 
 static bke::bNodeSocketTemplate outputs[] = {
     {SOCK_FLOAT, N_("Distance")},
+    {SOCK_RGBA, N_("Nearest Source")},
     {-1, ""},
 };
 
@@ -74,7 +78,8 @@ static int units_of(const bNode *node)
   return texture_distance_transform::unpack_units(node->custom1);
 }
 
-static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
+static void evaluate_impl(
+    float *out, TexParams *p, bNode *node, bNodeStack **in, short thread, bool nearest_source)
 {
   using namespace texture_distance_transform;
 
@@ -115,6 +120,10 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   const std::shared_ptr<const TexEvalGridBuffer> mask_grid =
       tex_eval_grid_get_or_local(p, node, TEX_EVAL_GRID_VALUE, width, height, 1, fill_mask);
   if (!mask_grid) {
+    if (nearest_source) {
+      out[1] = out[2] = 0.0f;
+      out[3] = 1.0f;
+    }
     out[0] = 0.0f;
     return;
   }
@@ -124,6 +133,24 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
     const int gy = texture_blur::grid_resolve(py, height, false);
     return mask_grid->values[size_t(gy) * size_t(width) + size_t(gx)];
   };
+
+  if (nearest_source) {
+    int seed[2] = {-1, -1};
+    exact_distance_transform_pixels(
+        width, height, center_x, center_y, tileable, threshold, true, sample_at, seed);
+    if (seed[0] < 0) {
+      out[0] = out[1] = out[2] = 0.0f;
+      out[3] = 1.0f;
+      return;
+    }
+    float co[3] = {texture_blur::grid_coordinate(seed[0], width),
+                   texture_blur::grid_coordinate(seed[1], height),
+                   p->co[2]};
+    TexParams np = *p;
+    np.co = np.previewco = co;
+    tex_input_rgba(out, in[3], &np, thread);
+    return;
+  }
 
   float pixels;
   if (different_mode) {
@@ -142,6 +169,17 @@ static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, sho
   out[0] = normalize_distance(pixels, width, height, tileable, units);
 }
 
+static void evaluate(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
+{
+  evaluate_impl(out, p, node, in, thread, false);
+}
+
+static void evaluate_nearest_source(
+    float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
+{
+  evaluate_impl(out, p, node, in, thread, true);
+}
+
 static void exec(void *data,
                  int /*thread*/,
                  bNode *node,
@@ -150,6 +188,7 @@ static void exec(void *data,
                  bNodeStack **out)
 {
   tex_output(node, execdata, in, out[0], evaluate, static_cast<TexCallData *>(data));
+  tex_output(node, execdata, in, out[1], evaluate_nearest_source, static_cast<TexCallData *>(data));
 }
 
 static void init(bNodeTree * /*ntree*/, bNode *node)
@@ -162,9 +201,19 @@ static void update(bNodeTree *ntree, bNode *node)
 {
   int index = 0;
   for (bNodeSocket *socket = node->inputs.first(); socket; socket = socket->next) {
-    if (index++ == 2) {
+    if (index == 2) {
       bke::node_set_socket_availability(*ntree, *socket, (node->custom2 & TEX_DT_DIFFERENT) != 0);
     }
+    if (index == 3) {
+      bke::node_set_socket_availability(
+          *ntree, *socket, (node->custom2 & (TEX_DT_SIGNED | TEX_DT_DIFFERENT)) == 0);
+    }
+    index++;
+  }
+  bNodeSocket *distance = node->outputs.first();
+  if (bNodeSocket *nearest = distance ? distance->next : nullptr) {
+    bke::node_set_socket_availability(
+        *ntree, *nearest, (node->custom2 & (TEX_DT_SIGNED | TEX_DT_DIFFERENT)) == 0);
   }
   node->custom1 = int16_t(
       texture_distance_transform::pack_properties(texture_distance_transform::unpack_units(

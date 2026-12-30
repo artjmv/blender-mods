@@ -35,6 +35,7 @@
 
 #include "NOD_socket_declarations.hh"
 
+#include "UI_interface_c.hh"
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 
@@ -116,6 +117,8 @@ static void declare(nodes::NodeDeclarationBuilder &b)
 
 static void draw_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
 {
+  /* Live feedback ramp: output gray for input 0..1 with current parameters. */
+  ui::template_levels_histogram(&layout, ptr);
   layout.prop(ptr, "invert_position", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_NONE);
 }
 

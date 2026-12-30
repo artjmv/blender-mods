@@ -29,13 +29,12 @@ set(SRC
   nodes/node_texture_dirt.cc
   nodes/node_texture_curvature.cc
   nodes/node_texture_flood_fill.cc
-  nodes/node_texture_flood_fill_random_color.cc
-  nodes/node_texture_flood_fill_gradient.cc
   nodes/node_texture_filter.cc
   nodes/node_texture_warp.cc
   nodes/node_texture_directional_warp.cc
   nodes/node_texture_multi_directional_warp.cc
   nodes/node_texture_slope_blur.cc
+  nodes/node_texture_non_uniform_blur.cc
   nodes/node_texture_scatter.cc
   nodes/node_texture_checker.cc
   nodes/node_texture_combine_color.cc
@@ -47,6 +46,7 @@ set(SRC
   nodes/node_texture_color_adjust.cc
   nodes/node_texture_range_mapping.cc
   nodes/node_texture_levels.cc
+  nodes/node_texture_value_select.cc
   nodes/node_texture_auto_levels.cc
   nodes/node_texture_value_scan.cc
   nodes/node_texture_value_range.cc
@@ -128,8 +128,6 @@ set(SRC
   node_texture_distance_transform_math.hh
   node_texture_auto_levels_math.hh
   node_texture_flood_fill_math.hh
-  node_texture_flood_fill_random_color_math.hh
-  node_texture_flood_fill_gradient_math.hh
   node_texture_height_to_normal_math.hh
   node_texture_value_to_ao_math.hh
   node_texture_normal_to_ao_math.hh
@@ -142,6 +140,7 @@ set(SRC
   node_texture_directional_warp_math.hh
   node_texture_multi_directional_warp_math.hh
   node_texture_slope_blur_math.hh
+  node_texture_non_uniform_blur_math.hh
   node_texture_tile_sampler_math.hh
   node_texture_scatter_math.hh
   node_texture_random_transform_math.hh
