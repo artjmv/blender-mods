@@ -5582,6 +5582,177 @@ def build_group(spec):
     return group
 
 
+def add_bucket_coverage(group, foreground, region, background=None, background_gray=None):
+    """Composite the nearest region value at partial pixels using the original mask."""
+    coverage = group.interface.new_socket("Coverage", in_out="INPUT", socket_type="NodeSocketFloat")
+    coverage.description = "Connect the original mask or Bucket Fill Coverage to retain soft edges"
+    coverage.min_value = -1.0
+    coverage.max_value = 1.0
+    coverage.default_value = -1.0
+
+    group_input = next(node for node in group.nodes if node.type == "GROUP_INPUT")
+    output = next(node for node in group.nodes if node.type == "GROUP_OUTPUT")
+    # Put the new path beyond the existing graph while preserving its original layout.
+    start = max(node.location.x for node in group.nodes) + 240
+
+    def node(type_name, name, column, row=0):
+        result = group.nodes.new(type_name)
+        result.name = name
+        result.label = name
+        result.location = (start + 220 * column, 250 - 230 * row)
+        return result
+
+    def connect(source, target):
+        group.links.new(source, target)
+
+    colour = background is not None
+    tileable = group_input.outputs.get("Tileable")
+    if tileable is None:
+        tile = group.interface.new_socket("Tileable", in_out="INPUT", socket_type="NodeSocketBool")
+        tile.description = "Wrap the coverage lookup across the texture boundaries"
+        tileable = group_input.outputs["Tileable"]
+    coverage_value = group_input.outputs["Coverage"]
+    enabled = node("TextureNodeMath", "Coverage is supplied", 0, 2)
+    enabled.operation = "GREATER_THAN"
+    enabled.inputs[1].default_value = -0.5
+    connect(coverage_value, enabled.inputs[0])
+
+    # Nearest Source returns opaque black when there are no seeds. Store alpha
+    # zero in valid seeds so the same lookup carries validity and region colour.
+    packet = node("TextureNodeCombineColor", "Region value and validity", 1)
+    packet.inputs["Alpha"].default_value = 0.0
+    if colour:
+        split = node("TextureNodeSeparateColor", "Region colour channels", 0)
+        connect(region, split.inputs[0])
+        for channel in ("Red", "Green", "Blue"):
+            connect(split.outputs[channel], packet.inputs[channel])
+    else:
+        connect(region, packet.inputs["Red"])
+
+    nearest = node("TextureNodeDistanceTransform", "Region value at the edge", 2)
+    # Distance Transform's tile mode is a node property, so select between
+    # extend and repeat using the same input as the region classification.
+    wrapped = node("TextureNodeDistanceTransform", "Region value at the tile edge", 2, 1)
+    wrapped.tileable = True
+    for lookup in (nearest, wrapped):
+        connect(foreground, lookup.inputs["Mask"])
+        connect(packet.outputs[0], lookup.inputs["Source"])
+    border = node("GeometryNodeSwitch", "Tileable coverage lookup", 3)
+    border.input_type = "RGBA"
+    connect(tileable, border.inputs[0])
+    connect(nearest.outputs["Nearest Source"], border.inputs[1])
+    connect(wrapped.outputs["Nearest Source"], border.inputs[2])
+
+    split = node("TextureNodeSeparateColor", "Nearest value and validity", 4)
+    connect(border.outputs[0], split.inputs[0])
+    weight = node("TextureNodeMath", "Covered fraction of a valid region", 5, 1)
+    # coverage - coverage * alpha, where alpha=1 encodes an empty lookup.
+    weight.operation = "MULTIPLY_ADD"
+    negative = node("TextureNodeMath", "Negative coverage", 4, 1)
+    negative.operation = "MULTIPLY"
+    negative.inputs[1].default_value = -1.0
+    connect(coverage_value, negative.inputs[0])
+    connect(negative.outputs[0], weight.inputs[0])
+    connect(split.outputs["Alpha"], weight.inputs[1])
+    connect(coverage_value, weight.inputs[2])
+
+    def composite(socket_name, data_type, value, base, row):
+        socket = output.inputs[socket_name]
+        original = socket.links[0].from_socket
+        mix = node("TextureNodeMix", f"Apply coverage to {socket_name}", 6, row)
+        mix.data_type = data_type
+        mix.clamp_factor = True
+        inputs = {socket.name: socket for socket in mix.inputs if socket.enabled}
+        connect(weight.outputs[0], inputs["Factor"])
+        if base is not None:
+            connect(base, inputs["A"])
+        connect(value, inputs["B"])
+        switch = node("GeometryNodeSwitch", f"{socket_name} with optional coverage", 7, row)
+        switch.input_type = data_type
+        connect(enabled.outputs[0], switch.inputs[0])
+        connect(original, switch.inputs[1])
+        connect(next(socket for socket in mix.outputs if socket.enabled), switch.inputs[2])
+        connect(switch.outputs[0], socket)
+
+    if colour:
+        rgb = node("TextureNodeCombineColor", "Opaque region colour", 5)
+        rgb.inputs["Alpha"].default_value = 1.0
+        for channel in ("Red", "Green", "Blue"):
+            connect(split.outputs[channel], rgb.inputs[channel])
+        composite("Color", "RGBA", rgb.outputs[0], background, 0)
+    composite("Greyscale" if colour else output.inputs[0].name, "FLOAT",
+              split.outputs["Red"], background_gray, int(colour))
+    output.location.x = start + 8 * 220
+
+
+def enable_bucket_coverage(bucket, gray, variants):
+    bucket.interface.new_socket("Coverage", in_out="OUTPUT", socket_type="NodeSocketFloat").description = (
+        "Original mask coverage. Connect to the Coverage input of the Bucket Fill visual groups."
+    )
+    antialias = bucket.interface.new_socket(
+        "Binary Edge AA", in_out="INPUT", socket_type="NodeSocketBool")
+    antialias.description = "Reconstruct soft visual coverage from a binary mask"
+
+    inputs = bucket.nodes["Group Input"].outputs
+    output = bucket.nodes["Group Output"]
+    x = output.location.x
+    distances = []
+    for tileable in (False, True):
+        distance = bucket.nodes.new("TextureNodeDistanceTransform")
+        distance.label = "Subpixel mask contour"
+        distance.location = (x, -320 if tileable else -80)
+        setattr(distance, "signed", True)
+        distance.subpixel = True
+        distance.tileable = tileable
+        # A fixed midpoint locates the edge of a binary mask, independent of
+        # the threshold chosen to classify Bucket Fill regions.
+        distance.inputs["Threshold"].default_value = 0.5
+        bucket.links.new(inputs["Mask"], distance.inputs["Mask"])
+        distances.append(distance.outputs["Distance"])
+
+    border = bucket.nodes.new("GeometryNodeSwitch")
+    border.input_type = "FLOAT"
+    border.location = (x + 220, -80)
+    bucket.links.new(inputs["Tileable"], border.inputs[0])
+    for socket, target in zip(distances, (1, 2)):
+        bucket.links.new(socket, border.inputs[target])
+
+    coverage = bucket.nodes.new("TextureNodeMath")
+    coverage.label = "Subpixel edge coverage"
+    coverage.operation = "MULTIPLY_ADD"
+    coverage.use_clamp = True
+    coverage.location = (x + 440, -80)
+    coverage.inputs[1].default_value = -(2 ** -0.5)
+    coverage.inputs[2].default_value = 0.5
+    bucket.links.new(border.outputs[0], coverage.inputs[0])
+
+    switch = bucket.nodes.new("GeometryNodeSwitch")
+    switch.input_type = "FLOAT"
+    switch.location = (x + 660, -80)
+    bucket.links.new(inputs["Binary Edge AA"], switch.inputs[0])
+    bucket.links.new(inputs["Mask"], switch.inputs[1])
+    bucket.links.new(coverage.outputs[0], switch.inputs[2])
+    bucket.links.new(switch.outputs[0], output.inputs["Coverage"])
+    output.location.x = x + 880
+
+    random_color = variants["Bucket Fill to Random Color"]
+    nodes = random_color.nodes
+    add_bucket_coverage(random_color, nodes["Foreground (Region > 0)"].outputs[0],
+                        nodes["Hash Color"].outputs[0], nodes["Group Input"].outputs["Background"],
+                        nodes["Background Grey"].outputs[0])
+    gradient = variants["Bucket Fill to Gradient"]
+    nodes = gradient.nodes
+    # A is the flat colour and B is the gradient: full intensity selects B.
+    slope_factor = next(socket for socket in nodes["Slope Mix"].inputs
+                        if socket.enabled and socket.name == "Factor")
+    gradient.links.new(nodes["Slope clamp"].outputs[0], slope_factor)
+    nodes.remove(nodes["1 - Slope"])
+    add_bucket_coverage(gradient, nodes["Foreground (Region > 0)"].outputs[0],
+                        nodes["Slope Mix"].outputs["Result"])
+    add_bucket_coverage(gray, gray.nodes["Position"].outputs["Blue"],
+                        gray.nodes["Luminance"].outputs[0])
+
+
 def main():
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     if argv:
@@ -5604,6 +5775,9 @@ def main():
                                  "bucket_fill_variants.blend")
     with bpy.data.libraries.load(bucket_assets, assets_only=True) as (source, destination):
         destination.node_groups = source.node_groups
+
+    enable_bucket_coverage(built["Bucket Fill"], built["Bucket Fill to Greyscale"],
+                           {group.name: group for group in destination.node_groups})
 
     # Move the new input after its toggle once the existing socket IDs are assigned.
     bevel_interface = built["Bevel"].interface
