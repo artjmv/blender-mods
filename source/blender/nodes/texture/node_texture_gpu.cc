@@ -7823,7 +7823,21 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
           d += "  delta = " + v[2] + " - delta;\n";
         }
         d += "  vec3 nco = co + delta;\n";
-        const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        std::string col;
+        if ((node->custom2 & 2) != 0) {
+          /* No Tiling: outside the base tile (material [0, 1), compute/Viewer
+           * [-1, 1)) return transparent black instead of a repeated copy. */
+          const float lo = material_mode() ? 0.0f : -1.0f;
+          const float hi = material_mode() ? 1.0f : 1.0f;
+          d += "  bool nt_inside = nco.x >= " + glsl_float(lo) + " && nco.x < " +
+               glsl_float(hi) + " && nco.y >= " + glsl_float(lo) + " && nco.y < " +
+               glsl_float(hi) + ";\n";
+          col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+          d += "  if (!nt_inside) { " + col + " = vec4(0.0); }\n";
+        }
+        else {
+          col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        }
         out += begin_fn(0);
         out += d;
         out += "  return " + col + ";\n";
@@ -9513,22 +9527,111 @@ uint64_t g_payload_clock = 0;
 size_t g_pool_budget_bytes = 0;
 size_t g_cache_budget_bytes = 0;
 
-/* Keep at most one costly multipass input. Its revision includes upstream parameters,
- * image content and evaluation domain. A requested output is never substituted here. */
-struct GlobalInputCache {
+/* Intermediate texture cache: costly inputs of Global passes (the pointwise chains feeding
+ * e.g. NonUniformBlur / DistanceTransform), keyed by tree scope, producer node and socket.
+ * An entry is reused only when its revision (upstream parameters, image content and
+ * evaluation domain, see tex_gpu_graph::compute_revisions) and its full ImageContract match.
+ * Total bytes are capped at half of g_cache_budget_bytes with LRU eviction, so the output
+ * cache keeps the other half. A requested output is never substituted here. */
+struct IntermediateCacheEntry {
   gpu::Texture *texture = nullptr;
   tex_gpu_graph::ImageContract contract;
   std::string revision;
-
-  void clear()
-  {
-    if (texture) {
-      GPU_texture_free(texture);
-    }
-    *this = {};
-  }
+  size_t bytes = 0;
+  uint64_t last_used = 0;
 };
-GlobalInputCache g_global_input;
+std::unordered_map<std::string, IntermediateCacheEntry> g_intermediate_cache;
+size_t g_intermediate_cache_bytes = 0;
+uint64_t g_intermediate_clock = 0;
+
+void intermediate_cache_clear()
+{
+  for (auto &item : g_intermediate_cache) {
+    if (item.second.texture) {
+      GPU_texture_free(item.second.texture);
+    }
+  }
+  g_intermediate_cache.clear();
+  g_intermediate_cache_bytes = 0;
+}
+
+void intermediate_cache_clear_entry(const std::string &key)
+{
+  auto it = g_intermediate_cache.find(key);
+  if (it == g_intermediate_cache.end()) {
+    return;
+  }
+  if (it->second.texture) {
+    GPU_texture_free(it->second.texture);
+  }
+  g_intermediate_cache_bytes -= it->second.bytes;
+  g_intermediate_cache.erase(it);
+}
+
+IntermediateCacheEntry *intermediate_cache_lookup(const std::string &key,
+                                                  const std::string &revision,
+                                                  const tex_gpu_graph::ImageContract &contract)
+{
+  auto it = g_intermediate_cache.find(key);
+  if (it == g_intermediate_cache.end() || it->second.revision != revision ||
+      it->second.contract != contract || it->second.texture == nullptr)
+  {
+    return nullptr;
+  }
+  it->second.last_used = ++g_intermediate_clock;
+  return &it->second;
+}
+
+void intermediate_cache_store(const std::string &key,
+                              const std::string &revision,
+                              const tex_gpu_graph::ImageContract &contract,
+                              gpu::Texture *source)
+{
+  if (source == nullptr || g_cache_budget_bytes == 0) {
+    return;
+  }
+  const size_t bytes = size_t(contract.width) * size_t(contract.height) * 16;
+  const size_t budget = g_cache_budget_bytes / 2;
+  if (bytes == 0 || bytes > budget) {
+    return;
+  }
+  intermediate_cache_clear_entry(key);
+  auto *texture = GPU_texture_create_2d("tex_intermediate_cache",
+                                        uint(contract.width),
+                                        uint(contract.height),
+                                        1,
+                                        gpu::TextureFormat::SFLOAT_32_32_32_32,
+                                        GPU_TEXTURE_USAGE_GENERAL,
+                                        nullptr);
+  if (texture == nullptr) {
+    return;
+  }
+  GPU_texture_copy(texture, source);
+  IntermediateCacheEntry entry;
+  entry.texture = texture;
+  entry.contract = contract;
+  entry.revision = revision;
+  entry.bytes = bytes;
+  entry.last_used = ++g_intermediate_clock;
+  g_intermediate_cache[key] = entry;
+  g_intermediate_cache_bytes += bytes;
+  while (g_intermediate_cache_bytes > budget && g_intermediate_cache.size() > 1) {
+    auto victim = g_intermediate_cache.begin();
+    for (auto it = g_intermediate_cache.begin(); it != g_intermediate_cache.end(); ++it) {
+      if (it->first != key && it->second.last_used < victim->second.last_used) {
+        victim = it;
+      }
+    }
+    if (victim->first == key) {
+      break;
+    }
+    if (victim->second.texture) {
+      GPU_texture_free(victim->second.texture);
+    }
+    g_intermediate_cache_bytes -= victim->second.bytes;
+    g_intermediate_cache.erase(victim);
+  }
+}
 
 size_t texture_pool_budget_from_env()
 {
@@ -9929,7 +10032,7 @@ void prune_tree_cache_entries(const bNodeTree &ntree,
 
 void clear_output_cache_runtime()
 {
-  g_global_input.clear();
+  intermediate_cache_clear();
   if (g_output_cache) {
     const tex_gpu_graph::InvalidationResult inv = g_output_cache->clear();
     release_invalidated_payloads(inv.released_payloads);
@@ -10492,36 +10595,103 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
       return false;
     }
 
-    const auto &last = plan.passes.back();
-    const int last_index = int(plan.passes.size()) - 1;
-    int input_id = -1;
-    std::string revision;
-    /* The last pass must be the sole sink. Multiple inputs or targets would require
-     * retaining the entire cut through the graph, not just one texture. */
-    if (last_index >= 2 && last.kind == tex_gpu_graph::OpClass::Global &&
-        last.inputs.size() == 1 && plan.targets.size() == 1 &&
-        plan.images[size_t(plan.targets.front())].producer_pass == last_index)
-    {
-      const auto &image = plan.images[size_t(last.inputs.front().image)];
-      const auto &contract = image.contract;
-      const bNode *producer = plan_nodes[size_t(image.node)];
-      const size_t bytes = size_t(contract.width) * contract.height * 16;
-      if (producer && producer->identifier > 0 && contract.halo == 0 &&
-          contract.channels == tex_gpu_graph::Channels::RGBA &&
-          contract.precision == tex_gpu_graph::Precision::Float32 &&
-          bytes >= 1024 * 1024 && bytes <= g_cache_budget_bytes / 2)
+    /* Intermediate cache planning. Eligible images are inputs of Global passes: the
+     * pointwise chains before them are the costly part to repeat. A pass is restored
+     * from cache when every needed output has a hit; backward propagation then marks
+     * only the passes actually required, so upstream chains of restored images are
+     * not dispatched at all. Textures are still begun/ended for every pass, as the
+     * plan allocator expects the full pass sequence. */
+    const bool intermediate_cache_enabled =
+        std::getenv("TEXTURE_GPU_NO_INTERMEDIATE_CACHE") == nullptr &&
+        g_cache_budget_bytes > 0;
+    const std::string scope_key = tex_gpu_integration::tree_scope_key(ntree);
+    std::unordered_map<int, std::string> eligible_revision;
+    std::unordered_map<int, std::string> eligible_key;
+    if (intermediate_cache_enabled) {
+      std::unordered_set<int> global_input_images;
+      for (const tex_gpu_graph::Pass &candidate : plan.passes) {
+        if (candidate.kind != tex_gpu_graph::OpClass::Global) {
+          continue;
+        }
+        for (const tex_gpu_graph::PassInput &input : candidate.inputs) {
+          global_input_images.insert(input.image);
+        }
+      }
+      for (const int image_id : global_input_images) {
+        if (image_id < 0 || image_id >= int(plan.images.size())) {
+          continue;
+        }
+        const tex_gpu_graph::ImageHandle &image = plan.images[size_t(image_id)];
+        if (image.is_target || image.node < 0 ||
+            image.node >= int(plan_nodes.size()))
+        {
+          continue;
+        }
+        const bNode *producer = plan_nodes[size_t(image.node)];
+        const tex_gpu_graph::ImageContract &contract = image.contract;
+        const size_t bytes = size_t(contract.width) * contract.height * 16;
+        if (producer == nullptr || producer->identifier <= 0 || contract.halo != 0 ||
+            contract.channels != tex_gpu_graph::Channels::RGBA ||
+            contract.precision != tex_gpu_graph::Precision::Float32 ||
+            bytes < 1024 * 1024 || bytes > g_cache_budget_bytes / 2)
+        {
+          continue;
+        }
+        const std::string node_key = scope_key + ":" +
+                                     std::to_string(producer->identifier);
+        const std::string revision = table.revision(node_key, image.socket);
+        if (revision.empty()) {
+          continue;
+        }
+        eligible_revision[image_id] = revision;
+        eligible_key[image_id] = node_key + ":" + std::to_string(image.socket);
+      }
+    }
+    std::vector<char> image_hit(plan.images.size(), 0);
+    std::vector<char> image_needed(plan.images.size(), 0);
+    std::vector<char> pass_needed(plan.passes.size(), 0);
+    std::vector<char> pass_restore(plan.passes.size(), 0);
+    for (const int target : plan.targets) {
+      if (target >= 0 && target < int(image_needed.size())) {
+        image_needed[size_t(target)] = 1;
+      }
+    }
+    for (const auto &item : eligible_revision) {
+      if (intermediate_cache_lookup(eligible_key[item.first],
+                                    item.second,
+                                    plan.images[size_t(item.first)].contract) != nullptr)
       {
-        const std::string key = tex_gpu_integration::tree_scope_key(ntree) + ":" +
-                                std::to_string(producer->identifier);
-        revision = table.revision(key, image.socket);
-        if (!revision.empty()) {
-          input_id = image.id;
+        image_hit[size_t(item.first)] = 1;
+      }
+    }
+    for (int pass_index = int(plan.passes.size()) - 1; pass_index >= 0; pass_index--) {
+      const tex_gpu_graph::Pass &candidate = plan.passes[size_t(pass_index)];
+      bool any_needed = false;
+      bool all_needed_hit = true;
+      for (const int image_id : candidate.outputs) {
+        if (image_id >= 0 && image_id < int(image_needed.size()) &&
+            image_needed[size_t(image_id)])
+        {
+          any_needed = true;
+          if (!image_hit[size_t(image_id)]) {
+            all_needed_hit = false;
+          }
+        }
+      }
+      if (!any_needed) {
+        continue;
+      }
+      pass_needed[size_t(pass_index)] = 1;
+      if (all_needed_hit) {
+        pass_restore[size_t(pass_index)] = 1;
+        continue;
+      }
+      for (const tex_gpu_graph::PassInput &input : candidate.inputs) {
+        if (input.image >= 0 && input.image < int(image_needed.size())) {
+          image_needed[size_t(input.image)] = 1;
         }
       }
     }
-    const bool reuse_input = input_id >= 0 && g_global_input.texture &&
-                             g_global_input.revision == revision &&
-                             g_global_input.contract == plan.images[size_t(input_id)].contract;
     const double t_eval_start = now_seconds();
     bool success = true;
     TexProfilerSession *prof = tex_profiler_get_thread_session();
@@ -10540,7 +10710,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         break;
       }
       const tex_gpu_graph::Pass &pass = plan.passes[size_t(pass_index)];
-      if (pass.outputs.empty() || (reuse_input && pass_index + 1 < int(plan.passes.size()))) {
+      if (pass.outputs.empty() || !pass_needed[size_t(pass_index)]) {
         if (!allocator.end_pass(pass_index, &pool_status)) {
           allocator.abort();
           r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
@@ -10549,35 +10719,60 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         continue;
       }
-      if (input_id >= 0 && pass_index == last_index) {
-        const auto *lease = allocator.image_texture(input_id);
-        if (!lease) {
-          allocator.abort();
-          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-          r_error = "Missing global pass input";
-          return false;
-        }
-        auto *input = static_cast<gpu::Texture *>(lease->backend_handle);
-        GlobalInputCache &cached = g_global_input;
-        if (reuse_input) {
-          GPU_texture_copy(input, cached.texture);
-        }
-        else {
-          cached.clear();
-          cached.contract = plan.images[size_t(input_id)].contract;
-          cached.texture = GPU_texture_create_2d("tex_global_input",
-                                                  uint(cached.contract.width),
-                                                  uint(cached.contract.height),
-                                                  1,
-                                                  gpu::TextureFormat::SFLOAT_32_32_32_32,
-                                                  GPU_TEXTURE_USAGE_GENERAL,
-                                                  nullptr);
-          if (cached.texture) {
-            GPU_texture_copy(cached.texture, input);
-            cached.revision = revision;
+      if (pass_restore[size_t(pass_index)]) {
+        for (const int image_id : pass.outputs) {
+          if (!image_needed[size_t(image_id)]) {
+            continue;
           }
+          const auto *lease = allocator.image_texture(image_id);
+          IntermediateCacheEntry *entry = intermediate_cache_lookup(
+              eligible_key[image_id],
+              eligible_revision[image_id],
+              plan.images[size_t(image_id)].contract);
+          if (!lease || entry == nullptr) {
+            allocator.abort();
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Missing cached intermediate texture";
+            return false;
+          }
+          GPU_texture_copy(static_cast<gpu::Texture *>(lease->backend_handle),
+                           entry->texture);
         }
         GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
+        if (!allocator.end_pass(pass_index, &pool_status)) {
+          allocator.abort();
+          r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+          r_error = pool_status.message;
+          return false;
+        }
+        continue;
+      }
+      if (pass.kind == tex_gpu_graph::OpClass::Global) {
+        /* Populate the intermediate cache with this pass inputs before dispatching,
+         * while their leases are still live. Hits were restored at their producer
+         * pass, so their leases already hold the cached pixels. */
+        bool stored_any = false;
+        for (const tex_gpu_graph::PassInput &input : pass.inputs) {
+          const auto found = eligible_revision.find(input.image);
+          if (found == eligible_revision.end() || image_hit[size_t(input.image)]) {
+            continue;
+          }
+          const auto *lease = allocator.image_texture(input.image);
+          if (!lease) {
+            allocator.abort();
+            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+            r_error = "Missing global pass input";
+            return false;
+          }
+          intermediate_cache_store(eligible_key[input.image],
+                                   found->second,
+                                   plan.images[size_t(input.image)].contract,
+                                   static_cast<gpu::Texture *>(lease->backend_handle));
+          stored_any = true;
+        }
+        if (stored_any) {
+          GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
+        }
       }
       if (std::getenv("TEXTURE_GPU_DEBUG_PLAN") != nullptr) {
         for (const int image_id : pass.outputs) {

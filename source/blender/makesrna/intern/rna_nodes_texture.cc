@@ -72,6 +72,10 @@ static void def_tex_translate(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p4.sdna("custom2", 1);
   p4.label("Place Pivot").description("Place the source pivot at Offset relative to the origin");
   p4.update(NC_NODE | NA_EDITED, "rna_Node_update");
+  auto p6 = srna.add_bool("no_tiling", PROP_NONE);;
+  p6.sdna("custom2", 2);
+  p6.label("No Tiling").description("Return transparent black outside the base tile instead of repeating the source");
+  p6.update(NC_NODE | NA_EDITED, "rna_Node_update");
   for (int axis = 0; axis < 2; axis++) {
     auto p5 = srna.add_float(axis ? "reference_height" : "reference_width", PROP_NONE);;
     p5.sdna(axis ? "custom4" : "custom3");

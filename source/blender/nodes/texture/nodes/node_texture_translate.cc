@@ -57,6 +57,14 @@ static void colorfn(float *out, TexParams *p, bNode *node, bNodeStack **in, shor
   }
   add_v3_v3v3(new_co, p->co, offset);
 
+  if ((node->custom2 & 2) != 0 &&
+      (new_co[0] < -1.0f || new_co[0] >= 1.0f || new_co[1] < -1.0f || new_co[1] >= 1.0f)) {
+    /* No Tiling (CPU/Viewer domain [-1, 1)): outside the base tile there is no
+     * repeated copy of the source, so the sample is transparent black. */
+    zero_v4(out);
+    return;
+  }
+
   tex_input_rgba(out, in[0], &np, thread);
 }
 static void exec(void *data,

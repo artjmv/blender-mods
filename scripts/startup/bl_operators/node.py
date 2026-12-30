@@ -1672,6 +1672,7 @@ class NODE_OT_texture_transform_reset(Operator):
             if not node.inputs[1].is_linked:
                 node.offset_units = 'COORDINATES'
                 node.reference_width = node.reference_height = 1024.0
+            node.no_tiling = False
             if not node.inputs[2].is_linked:
                 node.use_pivot = False
         return {'FINISHED'}

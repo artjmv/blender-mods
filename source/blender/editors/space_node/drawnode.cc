@@ -965,6 +965,7 @@ static void node_texture_buts_transform(ui::Layout &layout, bContext * /*C*/, Po
       size.prop(ptr, "reference_height", DEFAULT_FLAGS, IFACE_("Height"), ICON_NONE);
     }
     layout.prop(ptr, "use_pivot", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+    layout.prop(ptr, "no_tiling", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
   }
   ui::Layout &row = layout.row(true);
   row.context_ptr_set("texture_transform_node", ptr);
