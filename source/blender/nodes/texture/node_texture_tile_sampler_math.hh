@@ -35,6 +35,16 @@ struct TileSamplerParams {
   float order_random = 0.0f;
   /** Repeat the cell grid and cell random stream across the [-1, 1) period. */
   bool tileable = false;
+  /** Conservative geometric pre-reject, applied before placement when enabled.
+   * Valid only when placement can be bounded: the placed tile's coverage is
+   * contained in a circle of radius
+   * `1.415 * cell.scale * geo_scale_mult + 2 * geo_move` (in local units)
+   * around the unplaced offset point. `geo_scale_mult` bounds the placed
+   * scale multiplier (stretch is 1) and `geo_move` bounds the placed center
+   * displacement length. Any rotation is covered by the bounding circle. */
+  bool geo_precheck = false;
+  float geo_scale_mult = 1.0f;
+  float geo_move = 0.0f;
 };
 
 /** Per-cell transform and random channels, independent of the sample point. */
@@ -253,6 +263,14 @@ TileSamplerResult ts_evaluate(const float coord_x,
     const float cell_x = base_cell_x + float(ox);
     const float cell_y = base_cell_y + float(oy);
     TileSamplerCell cell = ts_cell(cell_x, cell_y, prm, raw.tileable);
+    if (raw.geo_precheck) {
+      const float px = (ux - 2.0f * float(ox)) - cell.off[0];
+      const float py = (uy - 2.0f * float(oy)) - cell.off[1];
+      const float bound = 1.415f * cell.scale * raw.geo_scale_mult + 2.0f * raw.geo_move;
+      if (px * px + py * py > bound * bound) {
+        continue;
+      }
+    }
     if (!place(cell, prm, cell_x, cell_y)) {
       continue;
     }

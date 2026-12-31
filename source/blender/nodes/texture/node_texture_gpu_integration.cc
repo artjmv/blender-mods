@@ -90,6 +90,7 @@ int socket_index_in(const ListBaseT<bNodeSocket> &sockets, const bNodeSocket *ta
 struct FlatCtx {
   const bNodeTree *tree = nullptr;
   TexProfilerGroup profiler_group;
+  std::string profiler_path;
   /** Group/nested instance id (0 for nodes in the root tree). */
   int instance = 0;
   /** Group instance node in the parent tree; null at the root and inside nested textures. */
@@ -211,7 +212,15 @@ class FlatGraphBuilder {
       }
       FlatCtx child;
       child.tree = ngroup;
-      child.instance = next_instance_++;
+      /* All outputs of one group call share its flat nodes. This lets the planner
+       * keep one cross-pass image per producer socket until its last consumer.
+       * Separate calls of the same group tree may have different input bindings. */
+      const auto [instance, inserted] = group_instances_.try_emplace(
+          std::make_pair(ctx.instance, &node), next_instance_);
+      if (inserted) {
+        next_instance_++;
+      }
+      child.instance = instance->second;
       child.group_node = &node;
       child.parent = &ctx;
       child.nested = ctx.nested;
@@ -225,6 +234,7 @@ class FlatGraphBuilder {
           owner = owner->parent;
         }
         const std::string key = "group:" + tree_scope_key(*owner->tree) + instance_path;
+        child.profiler_path = owner->profiler_path + instance_path;
         child.profiler_group = {key, node.name};
         tex_profiler_node_set_info(profiler, key.c_str(), node.name, "TextureNodeGroup");
         tex_profiler_node_end(profiler, key.c_str(), prepare_ms, prepare_ms, true, false);
@@ -281,6 +291,9 @@ class FlatGraphBuilder {
     const int flat = static_cast<int>(graph_.nodes.size());
     FlatNode fn;
     fn.node = &node;
+    if (tex_profiler_get_thread_session()) {
+      fn.profiler_key = "node" + ctx.profiler_path + ":" + std::to_string(node.identifier);
+    }
     for (const FlatCtx *owner = &ctx; owner; owner = owner->parent) {
       if (!owner->profiler_group.key.empty()) {
         fn.profiler_groups.push_back(owner->profiler_group);
@@ -330,6 +343,7 @@ class FlatGraphBuilder {
       nested_ctx.tree = nnt;
       nested_ctx.instance = next_instance_++;
       nested_ctx.nested = true;
+      nested_ctx.profiler_path = ctx.profiler_path + ":nested:" + std::to_string(node.identifier);
       nested_chain_.push_back(nested);
       FlatNested resolved;
       resolved.channel = int(TextureChannel(out_node->custom2));
@@ -343,14 +357,33 @@ class FlatGraphBuilder {
       graph_.nested[flat] = resolved;
     }
 
+    /* Resolve the selector before visiting the branches. Keep socket indices stable for
+     * code generation and cache dependencies. Float switches interpolate between endpoints. */
+    const char *inactive = nullptr;
     for (const bNodeSocket &sock : node.inputs) {
-      if (sock.flag & SOCK_UNAVAIL) {
+      if ((sock.flag & SOCK_UNAVAIL) || (inactive && STREQ(sock.identifier, inactive))) {
         graph_.inputs[flat].push_back(make_constant(&sock));
         continue;
       }
       FlatBinding binding = resolve_in(ctx, sock, depth + 1);
       if (!graph_.ok) {
         return flat;
+      }
+      if (node.type_legacy == TEX_NODE_MODERN_SWITCH && STREQ(sock.identifier, "Factor") &&
+          binding.kind == FlatBinding::Kind::Constant && binding.const_socket &&
+          binding.const_socket->default_value)
+      {
+        const bNodeSocket &selector = *binding.const_socket;
+        if (selector.type == SOCK_BOOLEAN) {
+          inactive = selector.default_value_typed<bNodeSocketValueBoolean>()->value ? "False" :
+                                                                                     "True";
+        }
+        else if (selector.type == SOCK_FLOAT) {
+          const float value = selector.default_value_typed<bNodeSocketValueFloat>()->value;
+          if (value == 0.0f || value == 1.0f) {
+            inactive = value == 1.0f ? "False" : "True";
+          }
+        }
       }
       graph_.inputs[flat].push_back(binding);
     }
@@ -383,6 +416,7 @@ class FlatGraphBuilder {
   FlatGraph &graph_;
   const Tex *root_tex_ = nullptr;
   int next_instance_ = 1;
+  std::map<std::pair<int, const bNode *>, int> group_instances_;
   std::vector<const Tex *> nested_chain_;
   std::map<std::pair<int, const bNode *>, int> state_;
   std::map<std::pair<int, const bNode *>, int> index_;
@@ -945,7 +979,8 @@ bool build_plan_request(const bNodeTree &ntree,
                         PlanRequest *r_request,
                         std::vector<const bNode *> *r_nodes,
                         std::string *r_error,
-                        std::vector<std::string> *r_node_keys)
+                        std::vector<std::string> *r_node_keys,
+                        std::vector<std::string> *r_profiler_keys)
 {
   if (r_request == nullptr) {
     if (r_error) {
@@ -964,6 +999,10 @@ bool build_plan_request(const bNodeTree &ntree,
   PlanRequest request;
   request.tileable = tileable;
   request.nodes.reserve(graph.plan_nodes.size());
+  if (r_profiler_keys) {
+    r_profiler_keys->clear();
+    r_profiler_keys->reserve(graph.plan_nodes.size());
+  }
   if (r_node_keys != nullptr) {
     r_node_keys->clear();
     r_node_keys->reserve(graph.plan_nodes.size());
@@ -973,6 +1012,9 @@ bool build_plan_request(const bNodeTree &ntree,
     const FlatNode &fn = graph.nodes[flat];
     tex_gpu_graph::NodeDesc desc;
     desc.key = graph.keys[flat];
+    if (r_profiler_keys) {
+      r_profiler_keys->push_back(fn.profiler_key);
+    }
     desc.type_id = fn.node->type_legacy;
     if (fn.node->idname != nullptr && STREQ(fn.node->idname, "NodeImplicitConversion")) {
       desc.class_override.cls = tex_gpu_graph::OpClass::Pointwise;

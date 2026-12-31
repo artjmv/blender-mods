@@ -2192,6 +2192,63 @@ void ramp_blend(int type, float r_col[4], const float fac, const float col[4])
         r_col[2] = r_col[2] + fac * (2.0f * (col[2]) - 1.0f);
       }
       break;
+    case MA_RAMP_LINEAR_BURN:
+      for (int i = 0; i < 3; i++) {
+        const float blended = std::clamp(r_col[i] + col[i] - 1.0f, 0.0f, 1.0f);
+        r_col[i] = facm * r_col[i] + fac * blended;
+      }
+      break;
+    case MA_RAMP_VIVID_LIGHT: {
+      for (int i = 0; i < 3; i++) {
+        float blended;
+        if (col[i] <= 0.5f) {
+          const float b = 2.0f * col[i];
+          blended = (b >= 1.0f) ? 0.0f : std::clamp(1.0f - (1.0f - r_col[i]) / b, 0.0f, 1.0f);
+        }
+        else {
+          const float b = 2.0f * (col[i] - 0.5f);
+          blended = (b >= 1.0f) ? 1.0f : std::clamp(r_col[i] / (1.0f - b), 0.0f, 1.0f);
+        }
+        r_col[i] = facm * r_col[i] + fac * blended;
+      }
+      break;
+    }
+    case MA_RAMP_PIN_LIGHT:
+      for (int i = 0; i < 3; i++) {
+        const float blended = (col[i] <= 0.5f) ? min_ff(r_col[i], 2.0f * col[i]) :
+                                                 max_ff(r_col[i], 2.0f * (col[i] - 0.5f));
+        r_col[i] = facm * r_col[i] + fac * blended;
+      }
+      break;
+    case MA_RAMP_HARD_MIX:
+      for (int i = 0; i < 3; i++) {
+        float vivid;
+        if (col[i] <= 0.5f) {
+          const float b = 2.0f * col[i];
+          vivid = (b >= 1.0f) ? 0.0f : std::clamp(1.0f - (1.0f - r_col[i]) / b, 0.0f, 1.0f);
+        }
+        else {
+          const float b = 2.0f * (col[i] - 0.5f);
+          vivid = (b >= 1.0f) ? 1.0f : std::clamp(r_col[i] / (1.0f - b), 0.0f, 1.0f);
+        }
+        const float blended = (vivid < 0.5f) ? 0.0f : 1.0f;
+        r_col[i] = facm * r_col[i] + fac * blended;
+      }
+      break;
+    case MA_RAMP_HARD_LIGHT:
+      for (int i = 0; i < 3; i++) {
+        const float blended = (col[i] <= 0.5f) ?
+                                  r_col[i] * (2.0f * col[i]) :
+                                  1.0f - (1.0f - r_col[i]) * (1.0f - 2.0f * (col[i] - 0.5f));
+        r_col[i] = facm * r_col[i] + fac * blended;
+      }
+      break;
+    case MA_RAMP_ADD_SUB:
+      for (int i = 0; i < 3; i++) {
+        const float blended = std::clamp(r_col[i] + col[i] - 0.5f, 0.0f, 1.0f);
+        r_col[i] = facm * r_col[i] + fac * blended;
+      }
+      break;
   }
 }
 

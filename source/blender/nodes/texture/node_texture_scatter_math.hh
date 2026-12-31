@@ -28,6 +28,16 @@ inline bool map_cell(texture_tile_sampler::TileSamplerCell &cell,
   const float y = repeat ? tg_wrap_int(cell.center[1] + 1, 2) - 1 : cell.center[1];
   const float hx = repeat ? tg_wrap_int(cx, grid.amount_x) : std::clamp(cx, -kMaxCellIndex, kMaxCellIndex);
   const float hy = repeat ? tg_wrap_int(cy, grid.amount_y) : std::clamp(cy, -kMaxCellIndex, kMaxCellIndex);
+  /* Density upper-bound reject first: the distribution factor
+   * (1 + distribution * (magnitude - 1)) lies in [0, 1], so the effective
+   * threshold never exceeds the raw density. Cells rejected here skip the
+   * vector fields entirely; the fields are pure point evaluations, so the
+   * surviving values and the accept/reject outcome are unchanged. */
+  const float density = std::clamp(field(9, x, y) * field(10, x, y), 0.0f, 1.0f);
+  const float density_rand = tg_rand(hx, hy, grid.seed, 7.0f);
+  if (density_rand >= density) {
+    return false;
+  }
   float v[2] = {};
   const float strength = field(18, x, y);
   const float rotation = field(19, x, y);
@@ -37,8 +47,7 @@ inline bool map_cell(texture_tile_sampler::TileSamplerCell &cell,
     vector_at(x, y, v);
   }
   const float magnitude = std::min(1.0f, std::sqrt(v[0] * v[0] + v[1] * v[1]));
-  const float density = std::clamp(field(9, x, y) * field(10, x, y), 0.0f, 1.0f);
-  if (tg_rand(hx, hy, grid.seed, 7.0f) >= density * (1.0f + distribution * (magnitude - 1.0f))) {
+  if (density_rand >= density * (1.0f + distribution * (magnitude - 1.0f))) {
     return false;
   }
   cell.rotation += field(14, x, y) * kTwoPi;

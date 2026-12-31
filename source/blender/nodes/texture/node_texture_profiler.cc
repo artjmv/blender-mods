@@ -67,6 +67,10 @@ struct Session {
   double start_ms = 0.0;
   double total_ms = 0.0;
   double cpu_ms = 0.0;
+  double gpu_ms = 0.0;
+  double compile_ms = 0.0;
+  double transfer_ms = 0.0;
+  double overhead_ms = 0.0;
   int status = TEX_PROF_STATUS_RUNNING;
   int backend = TEX_PROF_BACKEND_UNKNOWN;
   int64_t jobs = 0;
@@ -147,7 +151,37 @@ void snapshot_row(const Session &session, TexProfilerSessionRow &row)
   BLI_strncpy(row.tree, session.tree.c_str(), sizeof(row.tree));
   row.generation = session.generation;
   row.total_ms = session.total_ms;
-  row.cpu_ms = session.cpu_ms;
+  /* Realistic partition derived from node self times by backend: a GPU node's time
+   * is gpu_ms, never cpu_ms. Group rows (inclusive only, self = 0) and job rows are
+   * excluded so fused/group costs are counted exactly once. Unknown-backend self
+   * time stays unattributed and lands in overhead_ms. */
+  {
+    double cpu = 0.0, gpu = 0.0, compile = 0.0, transfer = 0.0;
+    for (const auto &item : session.nodes) {
+      const NodeStat &stat = item.second;
+      if (stat.type == "TextureNodeGroup" || stat.key.rfind("job:", 0) == 0) {
+        continue;
+      }
+      if (stat.backend == TEX_PROF_BACKEND_CPU ||
+          stat.backend == TEX_PROF_BACKEND_CPU_FALLBACK) {
+        cpu += stat.self_ms;
+      }
+      else if (stat.backend == TEX_PROF_BACKEND_GPU) {
+        gpu += stat.self_ms;
+      }
+      compile += stat.shader_compile_ms;
+      transfer += stat.transfer_ms;
+    }
+    /* Legacy sessions whose nodes carry no attributed time keep their stored cpu_ms. */
+    row.cpu_ms = (cpu == 0.0 && gpu == 0.0 && session.cpu_ms > 0.0) ? session.cpu_ms : cpu;
+    row.gpu_ms = gpu;
+    row.compile_ms = compile;
+    row.transfer_ms = transfer;
+    row.overhead_ms = session.total_ms - row.cpu_ms - row.gpu_ms;
+    if (row.overhead_ms < 0.0) {
+      row.overhead_ms = 0.0;
+    }
+  }
   row.nodes = int64_t(session.nodes.size());
   row.samples = 0;
   for (const auto &item : session.nodes) {
@@ -527,20 +561,60 @@ void tex_profiler_session_end(TexProfilerSession *api,
     std::lock_guard lock(session->mutex);
     session->status = status;
     session->total_ms = total_ms > 0.0 ? total_ms : (now_ms() - session->start_ms);
-    double cumulative_node_ms = 0.0;
+    /* Partition by backend (see snapshot_row): cpu_ms counts only CPU/fallback node
+     * self time, gpu_ms only GPU node self time. The previous behaviour summed every
+     * node's self time into cpu_ms, labelling GPU work as CPU. The explicit cpu_ms
+     * argument (all current callers pass 0) is kept only as a legacy fallback when
+     * no node time was attributed. */
+    double node_cpu_ms = 0.0, node_gpu_ms = 0.0;
+    bool has_cpu_time = false, has_gpu_time = false, has_fallback_time = false;
     for (const std::string &key : session->order) {
       const NodeStat &stat = session->nodes.at(key);
-      if (stat.backend != TEX_PROF_BACKEND_UNKNOWN) {
-        session->backend = stat.backend;
+      if (stat.type == "TextureNodeGroup" || stat.key.rfind("job:", 0) == 0) {
+        continue;
       }
-      cumulative_node_ms += stat.self_ms;
+      if (stat.backend == TEX_PROF_BACKEND_CPU) {
+        node_cpu_ms += stat.self_ms;
+        has_cpu_time = has_cpu_time || stat.self_ms > 0.0;
+      }
+      else if (stat.backend == TEX_PROF_BACKEND_CPU_FALLBACK) {
+        node_cpu_ms += stat.self_ms;
+        has_fallback_time = has_fallback_time || stat.self_ms > 0.0;
+      }
+      else if (stat.backend == TEX_PROF_BACKEND_GPU) {
+        node_gpu_ms += stat.self_ms;
+        has_gpu_time = has_gpu_time || stat.self_ms > 0.0;
+      }
     }
-    /* cpu_ms must never exceed the real session total: node self times are a
-     * partition (or a subset, for shared/0 ms fused nodes) of the elapsed time,
-     * and wrapper/job rows carry 0 self_ms, so clamp defensively. */
-    session->cpu_ms = cpu_ms > 0.0 ? cpu_ms : cumulative_node_ms;
+    session->cpu_ms = node_cpu_ms;
+    session->gpu_ms = node_gpu_ms;
+    if (session->cpu_ms == 0.0 && session->gpu_ms == 0.0 && cpu_ms > 0.0) {
+      session->cpu_ms = cpu_ms;
+    }
+    /* Clamp defensively: overlapping/parallel self times can exceed wall time. */
     if (session->cpu_ms > session->total_ms) {
       session->cpu_ms = session->total_ms;
+    }
+    if (session->gpu_ms > session->total_ms) {
+      session->gpu_ms = session->total_ms;
+    }
+    if (has_gpu_time && (has_cpu_time || has_fallback_time)) {
+      session->backend = TEX_PROF_BACKEND_MIXED;
+    }
+    else if (has_gpu_time) {
+      session->backend = TEX_PROF_BACKEND_GPU;
+    }
+    else if (has_cpu_time || has_fallback_time) {
+      session->backend = has_fallback_time && !has_cpu_time ? TEX_PROF_BACKEND_CPU_FALLBACK :
+                                                             TEX_PROF_BACKEND_CPU;
+    }
+    else {
+      for (const std::string &key : session->order) {
+        const NodeStat &stat = session->nodes.at(key);
+        if (stat.backend != TEX_PROF_BACKEND_UNKNOWN) {
+          session->backend = stat.backend;
+        }
+      }
     }
     if (note) {
       session->note = note;
@@ -1329,7 +1403,8 @@ bool tex_profiler_export_json(const char *path, char *r_error, size_t error_size
   escape_json(out, snapshot.selected.target);
   out += fmt::format("\", \"request_id\": {}, \"resolution_x\": {}, \"resolution_y\": {}, "
                      "\"backend_requested\": {}, \"total_ms\": {:.3f}, \"cpu_ms\": {:.3f}, "
-                     "\"backend\": {}, \"status\": {}, \"jobs\": {}, "
+                     "\"gpu_ms\": {:.3f}, \"compile_ms\": {:.3f}, \"transfer_ms\": {:.3f}, "
+                     "\"overhead_ms\": {:.3f}, \"backend\": {}, \"status\": {}, \"jobs\": {}, "
                      "\"cache_hit_rate\": {:.3f}}},\n",
                      snapshot.selected.request_id,
                      snapshot.selected.resolution_x,
@@ -1337,6 +1412,10 @@ bool tex_profiler_export_json(const char *path, char *r_error, size_t error_size
                      snapshot.selected.backend_requested,
                      snapshot.selected.total_ms,
                      snapshot.selected.cpu_ms,
+                     snapshot.selected.gpu_ms,
+                     snapshot.selected.compile_ms,
+                     snapshot.selected.transfer_ms,
+                     snapshot.selected.overhead_ms,
                      snapshot.selected.backend,
                      snapshot.selected.status,
                      snapshot.selected.jobs,
@@ -1354,13 +1433,20 @@ bool tex_profiler_export_json(const char *path, char *r_error, size_t error_size
     out += "\", \"target\": \"";
     escape_json(out, row.target);
     out += fmt::format("\", \"request_id\": {}, \"resolution_x\": {}, \"resolution_y\": {}, "
-                       "\"backend_requested\": {}, \"total_ms\": {:.3f}, "
-                       "\"nodes\": {}, \"samples\": {}, \"backend\": {}, \"status\": {}}}",
+                       "\"backend_requested\": {}, \"total_ms\": {:.3f}, \"cpu_ms\": {:.3f}, "
+                       "\"gpu_ms\": {:.3f}, \"overhead_ms\": {:.3f}, \"compile_ms\": {:.3f}, "
+                       "\"transfer_ms\": {:.3f}, \"nodes\": {}, \"samples\": {}, \"backend\": {}, "
+                       "\"status\": {}}}",
                        row.request_id,
                        row.resolution_x,
                        row.resolution_y,
                        row.backend_requested,
                        row.total_ms,
+                       row.cpu_ms,
+                       row.gpu_ms,
+                       row.overhead_ms,
+                       row.compile_ms,
+                       row.transfer_ms,
                        row.nodes,
                        row.samples,
                        row.backend,

@@ -63,6 +63,8 @@ static const char *profiler_backend_label(int backend)
       return "CPU";
     case TEX_PROF_BACKEND_CPU_FALLBACK:
       return "CPU fallback";
+    case TEX_PROF_BACKEND_MIXED:
+      return "GPU+CPU";
     default:
       return "Unknown";
   }
@@ -150,7 +152,15 @@ static void texture_profiler_panel_draw(const bContext *C, Panel *panel)
   if (sel.tree[0] != '\0') {
     layout.label(fmt::format("Tree: {}", sel.tree), ICON_NONE);
   }
-  layout.label(fmt::format("Total {:.2f} ms · CPU {:.2f} ms", sel.total_ms, sel.cpu_ms),
+  layout.label(fmt::format("Total {:.2f} ms · GPU {:.2f} ms · CPU {:.2f} ms · Overhead {:.2f} ms",
+                           sel.total_ms,
+                           sel.gpu_ms,
+                           sel.cpu_ms,
+                           sel.overhead_ms),
+               ICON_NONE);
+  layout.label(fmt::format("Compile {:.2f} ms · Transfer {:.2f} ms",
+                           sel.compile_ms,
+                           sel.transfer_ms),
                ICON_NONE);
   layout.label(fmt::format("{} · {} · {} nodes · {} samples",
                            profiler_backend_label(sel.backend),

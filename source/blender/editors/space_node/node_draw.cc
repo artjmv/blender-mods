@@ -1339,6 +1339,17 @@ static void node_update_basis_from_socket_lists(TreeDrawContext &tree_draw_ctx,
 /**
  * Based on settings and sockets in node, set drawing rect info.
  */
+static bool show_texture_thumbnail(const SpaceNode &snode, const bNodeTree &tree, const bNode &node)
+{
+  return tree.type == NTREE_TEXTURE && (snode.overlay.flag & SN_OVERLAY_SHOW_OVERLAYS) &&
+         (snode.overlay.flag & SN_OVERLAY_SHOW_PREVIEWS) && texture_node_has_thumbnail(node);
+}
+
+static float thumbnail_column_width()
+{
+  return 7.5f * NODE_DY;
+}
+
 static void node_update_basis(const bContext &C,
                               TreeDrawContext &tree_draw_ctx,
                               bNodeTree &ntree,
@@ -1364,6 +1375,15 @@ static void node_update_basis(const bContext &C,
   node.runtime->draw_bounds.xmax = loc.x + NODE_WIDTH(node);
   node.runtime->draw_bounds.ymax = loc.y;
   node.runtime->draw_bounds.ymin = min_ff(dy, loc.y - 2 * NODE_DY);
+
+  if (ntree.type == NTREE_TEXTURE && show_texture_thumbnail(*CTX_wm_space_node(&C), ntree, node)) {
+    const float column = thumbnail_column_width();
+    node.runtime->draw_bounds.xmax += column;
+    node.runtime->draw_bounds.ymin = min_ff(node.runtime->draw_bounds.ymin, loc.y - NODE_DY - column);
+    for (bNodeSocket &socket : node.outputs) {
+      socket.runtime->location.x = node.runtime->draw_bounds.xmax;
+    }
+  }
 
   /* Set the block bounds to clip mouse events from underlying nodes.
    * Add a margin for sockets on each side. */
@@ -2693,11 +2713,23 @@ static Vector<NodeExtraInfoRow> node_get_extra_info(const bContext &C,
       }
     }
     else {
-      char key[32];
-      BLI_snprintf(key, sizeof(key), "node:%d", node.identifier);
-      found = tex_profiler_node_lookup(key, tree_name, &stats);
+      std::string key = "node";
+      bNodeTree *parent = nullptr;
+      for (const bNodeTreePath &item : snode.treepath) {
+        if (parent) {
+          const bNode *group = bke::node_find_node_by_name(*parent, item.node_name);
+          if (!group) {
+            return rows;
+          }
+          key += ":" + std::to_string(group->identifier);
+        }
+        parent = item.nodetree;
+      }
+      key += ":" + std::to_string(node.identifier);
+      const char *root_name = snode.nodetree ? snode.nodetree->id.name : tree_name;
+      found = tex_profiler_node_lookup(key.c_str(), root_name, &stats);
       if (found) {
-        ratio = tex_profiler_node_cost_ratio(key, tree_name);
+        ratio = tex_profiler_node_cost_ratio(key.c_str(), root_name);
       }
     }
     if (!found) {
@@ -3162,8 +3194,8 @@ static void node_draw_basis(const bContext &C,
     return;
   }
 
-  if (ntree.type == NTREE_TEXTURE && node.type_legacy == TEX_NODE_VIEWER) {
-    /* Requested only for Viewers that are actually inside the visible view. */
+  const bool thumbnail = show_texture_thumbnail(snode, ntree, node);
+  if (thumbnail || (ntree.type == NTREE_TEXTURE && node.type_legacy == TEX_NODE_VIEWER)) {
     ed::space_node::texture_viewer_preview_request(C, snode, ntree, node);
   }
 
@@ -3524,6 +3556,16 @@ static void node_draw_basis(const bContext &C,
                tree_draw_ctx.depsgraph,
                &block);
   block_draw(&C, &block);
+  if (thumbnail) {
+    const float inset = NODE_DY * 0.5f;
+    const float column = thumbnail_column_width();
+    const float top = rct.ymax - NODE_DY;
+    const rcti rect = {int(rct.xmax - column + inset),
+                       int(rct.xmax - inset),
+                       int(top - column + inset),
+                       int(top - inset)};
+    texture_viewer_previews_draw(C, rect, int(ntree.id.session_uid), node.identifier);
+  }
 }
 
 static void node_draw_collapsed(const bContext &C,

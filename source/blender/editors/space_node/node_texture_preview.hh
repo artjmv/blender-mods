@@ -28,6 +28,7 @@ struct TextureViewerPreviewEntry {
   ImBuf *ibuf = nullptr;
   int tree_uid = 0;
   uint64_t key = 0;
+  uint64_t failed_key = 0;
   uint64_t pending_key = 0;
   uint64_t pending_token = 0;
   int request_width = 0;
@@ -43,12 +44,11 @@ struct TextureViewerPreviews {
   int reference_height = 512;
   int active_viewer_id = 0;
   uint64_t next_request_token = 1;
-  bool changed = false;
-  bool cancel_stale_job = false;
 
   ~TextureViewerPreviews();
 };
 
+bool texture_node_has_thumbnail(const bNode &node);
 void texture_viewer_previews_begin_draw(SpaceNode &snode, bNodeTree &ntree);
 void texture_viewer_reference_resolution(const SpaceNode &snode,
                                          bNodeTree &ntree,

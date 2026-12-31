@@ -576,6 +576,7 @@ static void image_viewer_canceled(void *customdata)
   Image *ima = texture_viewer_image_lookup(job->bmain, job->ima, job->image_session_uid);
   if (ima != nullptr && ima->runtime->texture_viewer_pending_key == job->key) {
     ima->runtime->texture_viewer_pending_key = 0;
+    WM_main_add_notifier(NC_NODE | ND_TEXTURE_VIEWER_PREVIEW, nullptr);
   }
 }
 
@@ -623,6 +624,20 @@ static void texture_viewer_schedule_job(const bContext *C,
   job->tex_copy = tex_copy;
   job->snapshot_copies = std::move(snapshot_copies);
   ima->runtime->texture_viewer_pending_key = key;
+  /* Let the interactive target take the GPU before the next thumbnail. Completed
+   * thumbnails are retained by the preview job's cancellation callback. */
+  if (bScreen *screen = CTX_wm_screen(C)) {
+    for (ScrArea &area : screen->areabase) {
+      if (area.spacetype == SPACE_NODE) {
+        SpaceNode *space = reinterpret_cast<SpaceNode *>(area.spacedata.first());
+        if (space->edittree && space->edittree->type == NTREE_TEXTURE &&
+            ed::space_node::texture_from_space_node(*space, space->edittree) == tex)
+        {
+          WM_jobs_stop_type(wm, space, WM_JOB_TYPE_TEXTURE_NODE_PREVIEW);
+        }
+      }
+    }
+  }
   wmJob *wm_job = WM_jobs_get(wm,
                               CTX_wm_window(C),
                               ima,

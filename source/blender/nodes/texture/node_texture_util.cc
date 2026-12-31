@@ -243,8 +243,7 @@ static void tex_call_delegate(TexDelegate *dg, float *out, TexParams *params, sh
   if (dg->node->runtime->need_exec) {
     TexProfilerSession *prof_session = tex_profiler_get_thread_session();
     if (prof_session != nullptr) {
-      char key[48];
-      BLI_snprintf(key, sizeof(key), "node:%d", dg->node->identifier);
+      const char *key = dg->profiler_key.c_str();
       tex_profiler_auto_node_begin(key, dg->node->name, dg->node->idname);
       tex_profiler_node_add_evaluation(prof_session, key, 1, false);
       tex_profiler_node_add_samples(prof_session,
@@ -434,6 +433,13 @@ void tex_output(bNode *node,
   }
 
   dg->profiler_groups = tex_profiler_cpu_groups;
+  if (tex_profiler_get_thread_session()) {
+    dg->profiler_key = "node";
+    for (const auto &group : dg->profiler_groups) {
+      dg->profiler_key += group.key.substr(group.key.rfind(':'));
+    }
+    dg->profiler_key += ":" + std::to_string(node->identifier);
+  }
   dg->cdata = cdata;
   dg->fn = texfn;
   dg->node = node;

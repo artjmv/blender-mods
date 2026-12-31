@@ -80,6 +80,7 @@ struct FlatBinding {
 /** Node of the flattened graph. A group node tree used by two group nodes yields two
  * FlatNode entries with different `instance` values and different resolved inputs. */
 struct FlatNode {
+  std::string profiler_key;
   std::vector<TexProfilerGroup> profiler_groups;
   const bNode *node = nullptr;
   /** Unique group/nested-texture instance id; 0 for nodes in the root tree. */
@@ -151,7 +152,8 @@ bool build_plan_request(const bNodeTree &ntree,
                         PlanRequest *r_request,
                         std::vector<const bNode *> *r_nodes = nullptr,
                         std::string *r_error = nullptr,
-                        std::vector<std::string> *r_node_keys = nullptr);
+                        std::vector<std::string> *r_node_keys = nullptr,
+                        std::vector<std::string> *r_profiler_keys = nullptr);
 
 /** Convenience: build and plan in one call. `plan.ok == false` carries diagnostics in
  * `plan.problems` and `r_error` if requested. */

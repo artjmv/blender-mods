@@ -258,12 +258,23 @@ float distance_sample(const float distance, const int width, const int height, S
   const float limit_sq = ad * ad + kDistanceEpsilonSq;
   float value = sample(0, 0);
   for (int dy = -ny; dy <= ny; dy++) {
-    for (int dx = -nx; dx <= nx; dx++) {
+    const float oy = float(dy) / ext_h;
+    /* BF-P7: per-row tap range, corrected with the original inclusion predicate so the
+     * visited tap set and order match the square-loop reference exactly. */
+    const float rem = limit_sq - oy * oy;
+    int dxr = rem <= 0.0f ? 0 : int(std::floor(std::sqrt(rem) * ext_w + kBoundaryEpsilon));
+    dxr = std::min(dxr, nx);
+    const auto included = [&](const int dx) {
       const float ox = float(dx) / ext_w;
-      const float oy = float(dy) / ext_h;
-      if (ox * ox + oy * oy > limit_sq) {
-        continue;
-      }
+      return ox * ox + oy * oy <= limit_sq;
+    };
+    while (dxr < nx && included(dxr + 1)) {
+      dxr++;
+    }
+    while (dxr >= 0 && !included(dxr)) {
+      dxr--;
+    }
+    for (int dx = -dxr; dx <= dxr; dx++) {
       const float v = sample(dx, dy);
       value = dilate ? std::max(value, v) : std::min(value, v);
     }

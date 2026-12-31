@@ -163,7 +163,21 @@ static void label(const bNodeTree * /*ntree*/, const bNode *node, MutableCStr ou
   const NodeShaderMix &storage = node_storage(*node);
   if (effective_data_type(storage) == SOCK_RGBA) {
     const char *name;
+    const char *extra_name = nullptr;
+    switch (storage.blend_type) {
+      case MA_RAMP_LINEAR_BURN: extra_name = "Linear Burn"; break;
+      case MA_RAMP_VIVID_LIGHT: extra_name = "Vivid Light"; break;
+      case MA_RAMP_PIN_LIGHT: extra_name = "Pin Light"; break;
+      case MA_RAMP_HARD_MIX: extra_name = "Hard Mix"; break;
+      case MA_RAMP_HARD_LIGHT: extra_name = "Hard Light"; break;
+      case MA_RAMP_ADD_SUB: extra_name = "Add Sub"; break;
+      default: break;
+    }
     bool enum_label = RNA_enum_name(rna_enum_ramp_blend_items, storage.blend_type, &name);
+    if (extra_name != nullptr) {
+      name = extra_name;
+      enum_label = true;
+    }
     if (!enum_label) {
       name = CTX_N_(BLT_I18NCONTEXT_COLOR, "Unknown");
     }

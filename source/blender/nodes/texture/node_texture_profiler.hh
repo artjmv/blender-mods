@@ -31,6 +31,7 @@ enum TexProfilerBackend {
   TEX_PROF_BACKEND_CPU = 1,
   TEX_PROF_BACKEND_GPU = 2,
   TEX_PROF_BACKEND_CPU_FALLBACK = 3,
+  TEX_PROF_BACKEND_MIXED = 4,
 };
 
 /** Execution status of a recorded node or job. */
@@ -86,7 +87,19 @@ typedef struct TexProfilerSessionRow {
   char consumer[64];
   char tree[96];
   double total_ms;
+  /** Wall time attributed to CPU-backend node self times only. */
   double cpu_ms;
+  /** Wall time attributed to GPU-backend node self times only. */
+  double gpu_ms;
+  /** Sum of per-node shader compile times (breakdown; overlaps gpu_ms when compile
+   * happens inside a timed GPU pass window). */
+  double compile_ms;
+  /** Sum of per-node transfer/readback times (breakdown, outside pass windows). */
+  double transfer_ms;
+  /** total_ms - cpu_ms - gpu_ms, clamped to >= 0: planning, allocation, cache and
+   * other unattributed host time. ^{cpu,gpu} come from node self times, so a fused
+   * pass counted once appears once. */
+  double overhead_ms;
   int64_t nodes;
   int64_t samples;
   int backend;

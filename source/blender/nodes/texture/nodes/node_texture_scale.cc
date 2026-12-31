@@ -42,6 +42,11 @@ static void colorfn(float *out, TexParams *p, bNode *node, bNodeStack **in, shor
   mul_v3_v3(new_co, scale);
   add_v3_v3(new_co, pivot);
 
+  if (node && (node->custom2 & 2) != 0 &&
+      (new_co[0] < -1.0f || new_co[0] >= 1.0f || new_co[1] < -1.0f || new_co[1] >= 1.0f)) {
+    zero_v4(out);
+    return;
+  }
   if (node && node->custom2 == 1) {
     /* Repeat X/Y: wrap into the base tile [-1, 1) (CPU/Viewer domain), period 2. */
     new_co[0] = texture_polygon::wrap_axis(new_co[0]);

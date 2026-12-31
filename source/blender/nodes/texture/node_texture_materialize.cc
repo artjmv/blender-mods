@@ -856,8 +856,10 @@ bool tex_material_materialize_output(const Tex &texture,
       }
     }
 
-    if (!evaluated && backend_setting == TEX_EVAL_BACKEND_GPU) {
-      /* Manual GPU requests still fall back to CPU when unsupported; log why. */
+    if (stop && *stop) {
+      /* An interrupted GPU request must not restart the obsolete graph on CPU. */
+      IMB_freeImBuf(ibuf);
+      return fail_cleanup("Texture evaluation cancelled");
     }
     if (!evaluated) {
       const char *fallback_name = "unknown";
@@ -880,11 +882,6 @@ bool tex_material_materialize_output(const Tex &texture,
       CLOG_DEBUG(LOG_TEXTURE_EVAL,
                 "Texture '%s' target '%s' %dx%d AUTO selected GPU",
                 texture.id.name, target_node->name, width, height);
-    }
-    if (evaluated && stop != nullptr && *stop) {
-      /* Discard a GPU dispatch whose consumer already moved on. */
-      IMB_freeImBuf(ibuf);
-      return fail_cleanup("Texture evaluation cancelled");
     }
     if (evaluated && target_type == SOCK_VECTOR) {
       /* GPU pass targets store vector values in color convention (v * 0.5 + 0.5) because they

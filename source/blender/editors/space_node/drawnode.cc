@@ -967,6 +967,12 @@ static void node_texture_buts_transform(ui::Layout &layout, bContext * /*C*/, Po
     layout.prop(ptr, "use_pivot", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
     layout.prop(ptr, "no_tiling", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
   }
+  else if (ELEM(node->type_legacy, TEX_NODE_AT, TEX_NODE_SCALE, TEX_NODE_ROTATE)) {
+    layout.prop(ptr, "no_tiling", DEFAULT_FLAGS, std::nullopt, ICON_NONE);
+  }
+  if (node->type_legacy == TEX_NODE_AT) {
+    return;
+  }
   ui::Layout &row = layout.row(true);
   row.context_ptr_set("texture_transform_node", ptr);
   row.op("NODE_OT_texture_transform_reset", IFACE_("Reset"), ICON_LOOP_BACK);
@@ -1036,6 +1042,7 @@ static void node_texture_set_butfunc(bke::bNodeType *ntype)
       case TEX_NODE_TRANSLATE:
       case TEX_NODE_SCALE:
       case TEX_NODE_ROTATE:
+      case TEX_NODE_AT:
         ntype->draw_buttons = node_texture_buts_transform;
         break;
 

@@ -36,6 +36,14 @@ static void def_tex_transform_vector(rna::StructBuilder srna, const bool scale)
   p1.update(NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+static void def_tex_no_tiling(BlenderRNA * /*brna*/, rna::StructBuilder srna)
+{
+  auto p = srna.add_bool("no_tiling", PROP_NONE);;
+  p.sdna("custom2", 1);
+  p.label("No Tiling").description("Return transparent black outside the base tile instead of repeating the source");
+  p.update(NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
 static void def_tex_scale(BlenderRNA * /*brna*/, rna::StructBuilder srna)
 {
   static const EnumPropertyItem sampling_items[] = {
@@ -48,6 +56,10 @@ static void def_tex_scale(BlenderRNA * /*brna*/, rna::StructBuilder srna)
   p0.default_value(0);
   p0.label("Sampling").description("How the scaled coordinate samples the Color input");
   p0.update(NC_NODE | NA_EDITED, "rna_Node_update");
+  auto pnt = srna.add_bool("no_tiling", PROP_NONE);;
+  pnt.sdna("custom2", 2);
+  pnt.label("No Tiling").description("Return transparent black outside the base tile instead of repeating the source");
+  pnt.update(NC_NODE | NA_EDITED, "rna_Node_update");
   auto p2 = srna.add_bool("lock_proportions", PROP_NONE);;
   p2.sdna("custom1", 1);
   p2.label("Lock Proportions").description("Scale all axes by the same ratio when editing");
@@ -1799,9 +1811,42 @@ static void def_tex_mix(BlenderRNA * /*brna*/, rna::StructBuilder srna)
       .label("Factor Mode")
       .update(NC_NODE | NA_EDITED, "rna_Node_socket_update");
 
+  static const EnumPropertyItem blend_items[] = {
+      {MA_RAMP_BLEND, "MIX", 0, "Mix", ""},
+      RNA_ENUM_ITEM_SEPR,
+      {MA_RAMP_DARK, "DARKEN", 0, "Darken", ""},
+      {MA_RAMP_MULT, "MULTIPLY", 0, "Multiply", ""},
+      {MA_RAMP_BURN, "BURN", 0, "Color Burn", ""},
+      {MA_RAMP_LINEAR_BURN, "LINEAR_BURN", 0, "Linear Burn", ""},
+      RNA_ENUM_ITEM_SEPR,
+      {MA_RAMP_LIGHT, "LIGHTEN", 0, "Lighten", ""},
+      {MA_RAMP_SCREEN, "SCREEN", 0, "Screen", ""},
+      {MA_RAMP_DODGE, "DODGE", 0, "Color Dodge", ""},
+      {MA_RAMP_ADD, "ADD", 0, "Add", ""},
+      {MA_RAMP_ADD_SUB, "ADD_SUB", 0, "Add Sub", ""},
+      RNA_ENUM_ITEM_SEPR,
+      {MA_RAMP_OVERLAY, "OVERLAY", 0, "Overlay", ""},
+      {MA_RAMP_SOFT, "SOFT_LIGHT", 0, "Soft Light", ""},
+      {MA_RAMP_LINEAR, "LINEAR_LIGHT", 0, "Linear Light", ""},
+      {MA_RAMP_VIVID_LIGHT, "VIVID_LIGHT", 0, "Vivid Light", ""},
+      {MA_RAMP_HARD_LIGHT, "HARD_LIGHT", 0, "Hard Light", ""},
+      {MA_RAMP_PIN_LIGHT, "PIN_LIGHT", 0, "Pin Light", ""},
+      {MA_RAMP_HARD_MIX, "HARD_MIX", 0, "Hard Mix", ""},
+      RNA_ENUM_ITEM_SEPR,
+      {MA_RAMP_DIFF, "DIFFERENCE", 0, "Difference", ""},
+      {MA_RAMP_EXCLUSION, "EXCLUSION", 0, "Exclusion", ""},
+      {MA_RAMP_SUB, "SUBTRACT", 0, "Subtract", ""},
+      {MA_RAMP_DIV, "DIVIDE", 0, "Divide", ""},
+      RNA_ENUM_ITEM_SEPR,
+      {MA_RAMP_HUE, "HUE", 0, "Hue", ""},
+      {MA_RAMP_SAT, "SATURATION", 0, "Saturation", ""},
+      {MA_RAMP_COLOR, "COLOR", 0, "Color", ""},
+      {MA_RAMP_VAL, "VALUE", 0, "Value", ""},
+  };
+
   srna.add_enum("blend_type")
       .sdna("blend_type")
-      .items(rna_enum_ramp_blend_items)
+      .items(blend_items)
       .label("Blending Mode")
       .update(NC_NODE | NA_EDITED, "rna_Node_update");
 
@@ -1832,7 +1877,7 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
 
   /* clang-format off */
 
-  define("TextureNode", "TextureNodeAt");
+  define("TextureNode", "TextureNodeAt", def_tex_no_tiling);
   define("TextureNode", "TextureNodeBricks", def_tex_bricks);
   define("TextureNode", "TextureNodeChecker");
   define("TextureNode", "TextureNodeCombineColor", def_tex_combsep_color);
@@ -1892,7 +1937,7 @@ void RNA_def_nodes_texture(BlenderRNA *brna)
   define("TextureNode", "TextureNodeParameter", def_texture_parameter);
   define("TextureNode", "TextureNodeOutput", def_tex_output);
   define("TextureNode", "TextureNodeRGBToBW");
-  define("TextureNode", "TextureNodeRotate");
+  define("TextureNode", "TextureNodeRotate", def_tex_no_tiling);
   define("TextureNode", "TextureNodeScale", def_tex_scale);
   define("TextureNode", "TextureNodeSeparateColor", def_tex_combsep_color);
   define("TextureNode", "TextureNodeTexBlend");

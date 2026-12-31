@@ -18,6 +18,7 @@
 #include "node_texture_gpu.hh"
 #include "node_texture_profiler.hh"
 #include "node_texture_gpu_integration.hh"
+#include "node_texture_util.hh"
 
 #include "node_texture_gpu_periodic_magic.hh"
 #include "node_texture_gpu_periodic_marble_wood.hh"
@@ -374,6 +375,18 @@ float bl_burn_ch(float cr, float colr, float fac, float facm)
   return tmp;
 }
 
+float bl_vivid_ch(float cr, float cb)
+{
+  if (cb <= 0.5) {
+    float b = 2.0 * cb;
+    if (b >= 1.0) { return 0.0; }
+    return clamp(1.0 - (1.0 - cr) / b, 0.0, 1.0);
+  }
+  float b = 2.0 * (cb - 0.5);
+  if (b >= 1.0) { return 1.0; }
+  return clamp(cr / (1.0 - b), 0.0, 1.0);
+}
+
 vec4 bl_ramp_blend(int type, vec4 c, float fac, vec4 col)
 {
   float facm = 1.0 - fac;
@@ -463,6 +476,38 @@ vec4 bl_ramp_blend(int type, vec4 c, float fac, vec4 col)
   }
   else if (type == 18) {
     c.rgb = max(facm * c.rgb + fac * (c.rgb + col.rgb - 2.0 * c.rgb * col.rgb), vec3(0.0));
+  }
+  else if (type == 19) {
+    c.rgb = facm * c.rgb + fac * clamp(c.rgb + col.rgb - 1.0, 0.0, 1.0);
+  }
+  else if (type == 20) {
+    vec3 vivid;
+    vivid.r = bl_vivid_ch(c.r, col.r);
+    vivid.g = bl_vivid_ch(c.g, col.g);
+    vivid.b = bl_vivid_ch(c.b, col.b);
+    c.rgb = facm * c.rgb + fac * vivid;
+  }
+  else if (type == 21) {
+    vec3 blended = mix(max(c.rgb, 2.0 * (col.rgb - 0.5)),
+                       min(c.rgb, 2.0 * col.rgb),
+                       lessThanEqual(col.rgb, vec3(0.5)));
+    c.rgb = facm * c.rgb + fac * blended;
+  }
+  else if (type == 22) {
+    vec3 vivid;
+    vivid.r = bl_vivid_ch(c.r, col.r);
+    vivid.g = bl_vivid_ch(c.g, col.g);
+    vivid.b = bl_vivid_ch(c.b, col.b);
+    c.rgb = facm * c.rgb + fac * step(0.5, vivid);
+  }
+  else if (type == 23) {
+    vec3 blended = mix(1.0 - (1.0 - c.rgb) * (1.0 - 2.0 * (col.rgb - 0.5)),
+                       c.rgb * (2.0 * col.rgb),
+                       lessThanEqual(col.rgb, vec3(0.5)));
+    c.rgb = facm * c.rgb + fac * blended;
+  }
+  else if (type == 24) {
+    c.rgb = facm * c.rgb + fac * clamp(c.rgb + col.rgb - 0.5, 0.0, 1.0);
   }
   return c;
 }
@@ -1257,6 +1302,7 @@ static bool gpu_node_is_modern_procedural(const bNode *node)
 }
 
 struct CNode {
+  std::string profiler_key;
   std::vector<TexProfilerGroup> profiler_groups;
   const bNode *node = nullptr;
   Vector<CInput> inputs;
@@ -2175,6 +2221,7 @@ class ProgramBuilder {
     const int idx = int(nodes.size());
     nodes.append(CNode{});
     nodes[idx].node = node;
+    nodes[idx].profiler_key = flat_.nodes[size_t(flat)].profiler_key;
     nodes[idx].profiler_groups = flat_.nodes[size_t(flat)].profiler_groups;
     states_[size_t(code)] = 1;
     compiled_index_.emplace(code, idx);
@@ -2747,6 +2794,144 @@ class CodeGenerator {
     return out;
   }
 
+  /** BF-P5 stage 1 fast path: one invocation per row computes the
+   * exact horizontal squared distances in O(W) total instead of rescanning the row from every
+   * pixel. Unsigned mode fills each gap between consecutive foreground seeds choosing the
+   * nearer side (left on ties, matching the reference scan order); signed mode processes runs
+   * of equal class, where the nearest opposite seed is an adjacent run border. The per-class
+   * seed stored in signed mode is therefore the true nearest opposite seed (the reference
+   * scan kept a single shared slot). Tileable mode treats the row as a circle. Dispatched
+   * with one thread per row (gid.x == row); see the DT pass in exec(). */
+  std::string generate_distance_transform_stage1_fast()
+  {
+    const CNode &cn = prog_.nodes[0];
+    const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    const int signed_mode = (cn.node->custom2 & TEX_DT_SIGNED) ? 1 : 0;
+    std::string out;
+    if (!prog_.pass_inputs.is_empty()) {
+      out += tex_gpu_graph::glsl_library();
+    }
+    const CInput mask_in = cn.inputs.size() > 0 ? cn.inputs[0] : CInput{};
+    const CInput tvr_in = cn.inputs.size() > 1 ? cn.inputs[1] : CInput{};
+    out += emit_distance_transform_scalar_helper(mask_in, "dt_mask_at");
+    out += emit_distance_transform_scalar_helper(tvr_in, "dt_threshold_at");
+    out += "bool dt_is_seed(ivec2 px) { return dt_mask_at(px) > dt_threshold_at(px); }\n";
+    out += "void main()\n{\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  int y = int(gl_GlobalInvocationID.x);\n";
+    out += "  if (y >= dims.y || dims.x <= 0) { return; }\n";
+    out += "  int W = dims.x;\n";
+    if (!signed_mode) {
+      if (tileable) {
+        out += "  int prev = -1; int first = -1;\n";
+        out += "  for (int x = 0; x < W; x++) {\n";
+        out += "    if (dt_is_seed(ivec2(x, y))) {\n";
+        out += "      if (first < 0) { first = x; }\n";
+        out += "      if (prev >= 0) {\n";
+        out += "        for (int px = prev + 1; px < x; px++) { int dl = px - prev; "
+               "int dr = x - px;\n";
+        out += "          if (dl <= dr) { imageStore(img_output0, ivec2(px, y), "
+               "vec4(float(dl * dl), float(prev), 0.0, 0.0)); }\n";
+        out += "          else { imageStore(img_output0, ivec2(px, y), vec4(float(dr * dr), "
+               "float(x), 0.0, 0.0)); } }\n";
+        out += "      }\n";
+        out += "      imageStore(img_output0, ivec2(x, y), vec4(0.0, float(x), 0.0, 0.0));\n";
+        out += "      prev = x;\n";
+        out += "    }\n";
+        out += "  }\n";
+        out += "  if (prev < 0) {\n";
+        out += "    for (int px = 0; px < W; px++) { imageStore(img_output0, ivec2(px, y), "
+               "vec4(-1.0, float(px), 0.0, 0.0)); }\n";
+        out += "  } else {\n";
+        out += "    for (int pu = prev + 1; pu < first + W; pu++) { int px = pu < W ? pu : pu - W; "
+               "int dl = pu - prev; int dr = first + W - pu;\n";
+        out += "      if (dl <= dr) { imageStore(img_output0, ivec2(px, y), "
+               "vec4(float(dl * dl), float(prev), 0.0, 0.0)); }\n";
+        out += "      else { imageStore(img_output0, ivec2(px, y), vec4(float(dr * dr), "
+               "float(first), 0.0, 0.0)); } }\n";
+        out += "  }\n";
+      }
+      else {
+        out += "  int prev = -1;\n";
+        out += "  for (int x = 0; x < W; x++) {\n";
+        out += "    if (dt_is_seed(ivec2(x, y))) {\n";
+        out += "      if (prev < 0) {\n";
+        out += "        for (int px = 0; px < x; px++) { int d = x - px; "
+               "imageStore(img_output0, ivec2(px, y), vec4(float(d * d), float(x), 0.0, 0.0)); }\n";
+        out += "      } else {\n";
+        out += "        for (int px = prev + 1; px < x; px++) { int dl = px - prev; "
+               "int dr = x - px;\n";
+        out += "          if (dl <= dr) { imageStore(img_output0, ivec2(px, y), "
+               "vec4(float(dl * dl), float(prev), 0.0, 0.0)); }\n";
+        out += "          else { imageStore(img_output0, ivec2(px, y), vec4(float(dr * dr), "
+               "float(x), 0.0, 0.0)); } }\n";
+        out += "      }\n";
+        out += "      imageStore(img_output0, ivec2(x, y), vec4(0.0, float(x), 0.0, 0.0));\n";
+        out += "      prev = x;\n";
+        out += "    }\n";
+        out += "  }\n";
+        out += "  if (prev < 0) {\n";
+        out += "    for (int px = 0; px < W; px++) { imageStore(img_output0, ivec2(px, y), "
+               "vec4(-1.0, float(px), 0.0, 0.0)); }\n";
+        out += "  } else {\n";
+        out += "    for (int px = prev + 1; px < W; px++) { int d = px - prev; "
+               "imageStore(img_output0, ivec2(px, y), vec4(float(d * d), float(prev), 0.0, 0.0)); }\n";
+        out += "  }\n";
+      }
+    }
+    else {
+      /* Signed: runs of equal class. Tileable starts at a class boundary so runs never wrap;
+       * coordinates run unwrapped in [start, start+W). */
+      out += "  bool class0 = dt_is_seed(ivec2(0, y));\n";
+      out += "  int start = 0; bool is_uniform = true;\n";
+      if (tileable) {
+        out += "  for (int x = 1; x < W; x++) { if (dt_is_seed(ivec2(x, y)) != class0) "
+               "{ start = x; is_uniform = false; break; } }\n";
+      }
+      else {
+        out += "  is_uniform = false;\n";
+      }
+      out += "  if (is_uniform) {\n";
+      out += "    for (int px = 0; px < W; px++) { imageStore(img_output0, ivec2(px, y), "
+             "class0 ? vec4(0.0, -1.0, 1.0, float(px)) : vec4(-1.0, 0.0, 0.0, float(px))); }\n";
+      out += "  } else {\n";
+      out += "    int end = start + W;\n";
+      out += "    int a = start;\n";
+      out += "    bool run_fg = dt_is_seed(ivec2(start % W, y));\n";
+      out += "    for (int pu = start + 1; pu <= end; pu++) {\n";
+      out += "      bool cur_fg = pu < end ? dt_is_seed(ivec2(pu % W, y)) : !run_fg;\n";
+      out += "      if (pu == end || cur_fg != run_fg) {\n";
+      out += "        int left_opp = a - 1; int right_opp = pu;\n";
+      out += "        for (int q = a; q < pu; q++) { int px = q % W;\n";
+      if (tileable) {
+        out += "          int dl = q - left_opp; int dr = right_opp - q;\n";
+        out += "          float gopp; int oppx;\n";
+        out += "          if (dl <= dr) { gopp = float(dl * dl); oppx = left_opp % W; } else { gopp = "
+               "float(dr * dr); oppx = right_opp % W; }\n";
+      }
+      else {
+        out += "          bool has_l = left_opp >= 0; bool has_r = right_opp < W;\n";
+        out += "          int dl = has_l ? q - left_opp : 0x7fffffff; int dr = has_r ? right_opp - q : "
+               "0x7fffffff;\n";
+        out += "          float gopp; int oppx;\n";
+        out += "          if (!has_l && !has_r) { gopp = -1.0; oppx = px; }\n";
+        out += "          else if (dl <= dr) { gopp = float(dl * dl); oppx = left_opp; } else { gopp = "
+               "float(dr * dr); oppx = right_opp; }\n";
+      }
+      out += "          if (run_fg) { imageStore(img_output0, ivec2(px, y), vec4(0.0, gopp, 1.0, "
+             "float(oppx))); }\n";
+      out += "          else { imageStore(img_output0, ivec2(px, y), vec4(gopp, 0.0, 0.0, "
+             "float(oppx))); }\n";
+      out += "        }\n";
+      out += "        a = pu; run_fg = cur_fg;\n";
+      out += "      }\n";
+      out += "    }\n";
+      out += "  }\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
   /** Distance Transform (DST01) stage 1: exact horizontal squared distance to the nearest
    * foreground seed per pixel, stored in img_output0. In signed mode it stores both squared
    * horizontal distances in img_output0 (x: nearest foreground, y: nearest background, negative
@@ -3010,6 +3195,140 @@ float dt_refine_contour(ivec2 pixel, ivec2 seed, ivec2 dims, bool wrap, float be
     return out;
   }
 
+  /** BF-P5 stage 2 fast path (Distance output only): one invocation per column computes the
+   * exact vertical minimum of `g + dy^2` for every row with the divide-and-conquer optimisation
+   * (the quadratic cost is Monge, so the smallest argmin is monotone in y). The candidate values
+   * are the same float sums the per-pixel scan evaluates, so the minimum --- and therefore the
+   * stored distance --- is identical. Tileable mode runs the same divide-and-conquer on the
+   * tripled column (candidates [0, 3H), queries [H, 2H)): each row class has a representative
+   * within H/2 of every query and the closest one carries the toroidal dy, so the unconstrained
+   * tripled minimum equals the toroidal minimum. (Windowed monotonicity does NOT hold on the
+   * torus --- verified with counterexamples --- hence the tripling; a doubled column misses
+   * the wrap-around representative for rows near the far edge.) Dispatched with one thread
+   * per column (gid.x == x). */
+  std::string generate_distance_transform_stage2_fast_column(
+      const std::vector<PassOutputSpec> &outputs)
+  {
+    const CNode &cn = prog_.nodes[0];
+    const int signed_mode = (cn.node->custom2 & TEX_DT_SIGNED) ? 1 : 0;
+    const int tileable = (cn.node->custom2 & TEX_TILE_ON) ? 1 : 0;
+    const int units = cn.node->custom1 & 0x3;
+    std::string out;
+    out += "void main()\n{\n";
+    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
+    out += "  int x = int(gl_GlobalInvocationID.x);\n";
+    out += "  if (x >= dims.x) { return; }\n";
+    out += "  int W = dims.x; int H = dims.y;\n";
+    if (tileable) {
+      out += "  float fw = float(max(W, 1)); float fh = float(max(H, 1));\n";
+      out += "  float limit = 0.5 * sqrt(fw * fw + fh * fh);\n";
+    }
+    else {
+      out += "  float dxl = float(max(W - 1, 0)); float dyl = float(max(H - 1, 0));\n";
+      out += "  float limit = sqrt(dxl * dxl + dyl * dyl);\n";
+    }
+    /* Signed mode needs one sweep per class: the candidate array switches with the query
+     * class (s.x for background queries, s.y for foreground), so argmin monotonicity only
+     * holds within each sweep. Each sweep stores only pixels of its own class. */
+    for (int sweep = 0; sweep < (signed_mode ? 2 : 1); sweep++) {
+      const std::string comp = (signed_mode && sweep == 1) ? "s.y" : "s.x";
+      const std::string store_cond = !signed_mode ? std::string() : (sweep == 1 ? "fg" : "!fg");
+      out += "  {\n";
+      out += "  int st_y0[64]; int st_y1[64]; int st_r0[64]; int st_r1[64]; int sp = 0;\n";
+      if (tileable) {
+        out += "  st_y0[0] = H; st_y1[0] = 2 * H - 1; st_r0[0] = 0; st_r1[0] = 3 * H - 1; sp = 1;\n";
+      }
+      else {
+        out += "  st_y0[0] = 0; st_y1[0] = H - 1; st_r0[0] = 0; st_r1[0] = H - 1; sp = 1;\n";
+      }
+      /* Column minimum of the candidate array: lower bound gmin + dy^2 for every candidate,
+       * used to prune the outward scan below. Float addition is monotone, so pruning with
+       * `fl(gmin + dy^2) > best` never discards a candidate that could tie or beat best. */
+      out += "  float gmin = 1e30;\n";
+      out += tileable ? "  for (int r = 0; r < 3 * H; r++) {\n"
+                      : "  for (int r = 0; r < H; r++) {\n";
+      out += tileable
+                 ? "    vec4 s = texelFetch(img_pass0, ivec2(x, r < H ? r : (r < 2 * H ? r - H : r - 2 * H)), 0);\n"
+                 : "    vec4 s = texelFetch(img_pass0, ivec2(x, r), 0);\n";
+      out += "    float g0 = " + comp + "; if (g0 >= 0.0 && g0 < gmin) { gmin = g0; }\n";
+      out += "  }\n";
+      out += "  while (sp > 0) {\n";
+      out += "    sp--; int y0 = st_y0[sp]; int y1 = st_y1[sp]; int rlo = st_r0[sp]; "
+             "int rhi = st_r1[sp];\n";
+      out += "    if (y0 > y1) { continue; }\n";
+      out += "    int mid = (y0 + y1) / 2;\n";
+      if (signed_mode) {
+        out += tileable ? "    bool fg = texelFetch(img_pass0, ivec2(x, mid - H), 0).z > 0.5;\n"
+                        : "    bool fg = texelFetch(img_pass0, ivec2(x, mid), 0).z > 0.5;\n";
+      }
+      out += "    float best = 1e30; int br = rlo;\n";
+      /* Outward scan from mid: near candidates are evaluated first so `best` drops fast and
+       * the gmin lower-bound prune (per side, dy only grows) cuts the fetch count. Dense
+       * columns (tiny distances) therefore cost ~O(best) like the reference early-break scan,
+       * while sparse columns keep the divide-and-conquer bound. Ties still resolve to the
+       * smallest argmin (explicit r < br check), which the recursion bounds rely on. */
+      /* The D&C range may exclude mid itself (bounds from neighbours), so the outward scan
+       * starts at clamp(mid, rlo, rhi); the lower-bound prune may only break a side once the
+       * scan moves away from mid (dy then grows monotonically), otherwise it just skips. */
+      out += "    int cen = clamp(mid, rlo, rhi);\n";
+      out += "    int rmaxd = max(cen - rlo, rhi - cen);\n";
+      out += "    bool side_lo = true; bool side_hi = true;\n";
+      out += "    for (int d = 0; d <= rmaxd && (side_lo || side_hi); d++) {\n";
+      out += "      for (int sd = 0; sd < 2; sd++) {\n";
+      out += "        if (sd == 0 && !side_lo) { continue; }\n";
+      out += "        if (sd == 1 && (d == 0 || !side_hi)) { continue; }\n";
+      out += "        int r = (sd == 0) ? cen - d : cen + d;\n";
+      out += "        if (r < rlo || r > rhi) { if (sd == 0) { side_lo = false; } else { side_hi = false; } continue; }\n";
+      out += "        int dy = abs(mid - r); float lb = gmin + float(dy * dy);\n";
+      out += "        if (lb > best) { if ((sd == 0 && r <= mid) || (sd == 1 && r >= mid)) { if (sd == 0) { side_lo = false; } else { side_hi = false; } } continue; }\n";
+      out += tileable
+                 ? "        vec4 s = texelFetch(img_pass0, ivec2(x, r < H ? r : (r < 2 * H ? r - H : r - 2 * H)), 0);\n"
+                 : "        vec4 s = texelFetch(img_pass0, ivec2(x, r), 0);\n";
+      out += "        float g = " + comp + ";\n";
+      out += "        if (g >= 0.0) { float v = g + float(dy * dy); if (v < best || (v == best && r < br)) { best = v; br = r; } }\n";
+      out += "      }\n";
+      out += "    }\n";
+      out += "    float dist = (best < 1e29) ? sqrt(best) : limit;\n";
+      if (units == 1) {
+        out += "    dist = (limit > 1e-6) ? (dist / limit) : 0.0;\n";
+      }
+      if (signed_mode) {
+        out += "    float dt_dist = fg ? -dist : dist;\n";
+      }
+      else {
+        out += "    float dt_dist = dist;\n";
+      }
+      for (size_t k = 0; k < outputs.size(); k++) {
+        const PassOutputSpec &spec = outputs[k];
+        std::string expr = "dt_dist";
+        if (spec.is_target) {
+          if (spec.source_type != spec.target_channel) {
+            expr = convert_expr(expr, spec.source_type, spec.target_channel);
+          }
+          expr = convert_expr(expr, spec.target_channel, VType::Color);
+        }
+        else {
+          expr = convert_expr(expr, spec.source_type, VType::Color);
+        }
+        const std::string store_line =
+            "imageStore(img_output" + std::to_string(k) + ", ivec2(x, " +
+            (tileable ? std::string("mid - H") : std::string("mid")) + "), " + expr + ");";
+        if (store_cond.empty()) {
+          out += "    " + store_line + "\n";
+        }
+        else {
+          out += "    if (" + store_cond + ") { " + store_line + " }\n";
+        }
+      }
+      out += "    st_y0[sp] = mid + 1; st_y1[sp] = y1; st_r0[sp] = br; st_r1[sp] = rhi; sp++;\n";
+      out += "    st_y0[sp] = y0; st_y1[sp] = mid - 1; st_r0[sp] = rlo; st_r1[sp] = br; sp++;\n";
+      out += "  }\n";
+      out += "  }\n";
+    }
+    out += "}\n";
+    return out;
+  }
+
   /** Flood Fill (REG01): scalar helper for pass inputs / constants sampled at pixel `px`. */
   std::string emit_flood_fill_scalar_helper(const CInput &in,
                                             const std::string &name,
@@ -3083,12 +3402,18 @@ float dt_refine_contour(ivec2 pixel, ivec2 seed, ivec2 dims, bool wrap, float be
     out += "  float thr = ff_threshold_at(gid);\n";
     out += "  float label = 0.0;\n";
     out += "  if (ff_mask_at(gid) > thr) { label = float(gid.y * dims.x + gid.x + 1); }\n";
+    /* BF-P2: the r32f image (SFLOAT_32) keeps only component X of the vec4
+     * store (desktop GLSL imageStore always takes vec4); the label is the
+     * only channel ever used. Exactness: a float32 represents every integer
+     * up to 2^24 exactly, and labels are root+1 <= width*height, so the
+     * packing is exact for images up to 4096x4096 (2^24 px) -- the same
+     * limit the former RGBA32F channel had. R32UI would not improve the
+     * limit within float semantics and has no bandwidth advantage (4 B/px). */
     out += "  imageStore(img_output0, gid, vec4(label, 0.0, 0.0, 0.0));\n";
     out += "}\n";
     return out;
   }
 
-  /** Flood Fill (REG01) stage A: local min-label propagation over the chosen connectivity. */
   /* Effective constant of a Bucket Fill Core input after group flattening. */
   float ff_effective(const CNode &cn, const int input_index, const float fallback) const
   {
@@ -3099,87 +3424,6 @@ float dt_refine_contour(ivec2 pixel, ivec2 seed, ivec2 dims, bool wrap, float be
       }
     }
     return fallback;
-  }
-
-  std::string generate_flood_fill_hook()
-  {
-    const CNode &cn = prog_.nodes[0];
-    const int eight = ff_effective(cn, 2, 4.0f) > 6.0f ? 1 : 0;
-    const int tileable = ff_effective(cn, 3, 0.0f) > 0.5f ? 1 : 0;
-    static const int kOffsets4[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-    static const int kOffsets8[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
-    std::string out;
-    out += "void main()\n{\n";
-    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
-    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
-    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
-    out += "  int W = dims.x;\n";
-    out += "  int H = dims.y;\n";
-    out += "  float own = texelFetch(img_pass0, gid, 0).x;\n";
-    out += "  float m = own;\n";
-    out += "  if (own > 0.0) {\n";
-    int off_idx = 0;
-    auto emit_offset = [&](const int dx, const int dy) {
-      const std::string sfx = std::to_string(off_idx++);
-      out += "    {\n";
-      out += "      int nx" + sfx + " = gid.x + (" + std::to_string(dx) + ");\n";
-      out += "      int ny" + sfx + " = gid.y + (" + std::to_string(dy) + ");\n";
-      if (tileable) {
-        out += "      if (nx" + sfx + " < 0) { nx" + sfx + " += W; } else if (nx" + sfx +
-               " >= W) { nx" + sfx + " -= W; }\n";
-        out += "      if (ny" + sfx + " < 0) { ny" + sfx + " += H; } else if (ny" + sfx +
-               " >= H) { ny" + sfx + " -= H; }\n";
-      }
-      out += "      if (nx" + sfx + " >= 0 && nx" + sfx + " < W && ny" + sfx + " >= 0 && ny" + sfx +
-             " < H) {\n";
-      out += "        float v" + sfx + " = texelFetch(img_pass0, ivec2(nx" + sfx + ", ny" + sfx +
-             "), 0).x;\n";
-      out += "        if (v" + sfx + " > 0.0 && v" + sfx + " < m) { m = v" + sfx + "; }\n";
-      out += "      }\n";
-      out += "    }\n";
-    };
-    for (int i = 0; i < 4; i++) {
-      emit_offset(kOffsets4[i][0], kOffsets4[i][1]);
-    }
-    if (eight) {
-      for (int i = 0; i < 4; i++) {
-        emit_offset(kOffsets8[i][0], kOffsets8[i][1]);
-      }
-    }
-    out += "  }\n";
-    out += "  imageStore(img_output0, gid, vec4(m, 0.0, 0.0, 0.0));\n";
-    out += "}\n";
-    return out;
-  }
-
-  /** Flood Fill (REG01) stage B: pointer jumping `L'[v] = L[M[v]]` and a per-pixel
-   * "changed" flag written into img_output1 for the convergence check. */
-  std::string generate_flood_fill_jump()
-  {
-    std::string out;
-    out += "void main()\n{\n";
-    out += "  ivec2 gid = ivec2(gl_GlobalInvocationID.xy);\n";
-    out += "  ivec2 dims = ivec2(int(params[0] + 0.5), int(params[1] + 0.5));\n";
-    out += "  if (gid.x >= dims.x || gid.y >= dims.y) { return; }\n";
-    out += "  int W = dims.x;\n";
-    out += "  int H = dims.y;\n";
-    out += "  float old_l = texelFetch(img_pass1, gid, 0).x;\n";
-    out += "  float new_l = old_l;\n";
-    out += "  if (old_l > 0.0) {\n";
-    out += "    float m = texelFetch(img_pass0, gid, 0).x;\n";
-    out += "    if (m > 0.0) {\n";
-    out += "      int id = int(m + 0.5) - 1;\n";
-    out += "      if (id < 0) { id = 0; }\n";
-    out += "      int px = id % W;\n";
-    out += "      int py = id / W;\n";
-    out += "      if (py >= H) { py = H - 1; px = W - 1; }\n";
-    out += "      new_l = texelFetch(img_pass0, ivec2(px, py), 0).x;\n";
-    out += "    }\n";
-    out += "  }\n";
-    out += "  imageStore(img_output0, gid, vec4(new_l, 0.0, 0.0, 0.0));\n";
-    out += "  imageStore(img_output1, gid, vec4(new_l != old_l ? 1.0 : 0.0, 0.0, 0.0, 0.0));\n";
-    out += "}\n";
-    return out;
   }
 
   /** Flood Fill (REG01) final stage: copy the converged label texture into every pass output
@@ -5285,16 +5529,53 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
     body += "  int de_ny = int(floor(de_ry + 1e-4));\n";
     body += "  float de_center = " + sample_at("0", "0") + ";\n";
 
+    /* BF-P7 exact saturation bound: when the Mask taps come from a fused Clamp node with
+     * constant Min/Max, every tap lies in [de_bound_lo, de_bound_hi], so a Step/Distance
+     * reduction that reaches the bound cannot change (min/max is idempotent at the bound).
+     * The bound is only used to stop early; the tap set and order are unchanged. */
+    bool de_have_bound = false;
+    float de_bound_lo = 0.0f;
+    float de_bound_hi = 0.0f;
+    if (fused_src && cin.src_node >= 0 && cin.src_node < int(prog_.nodes.size())) {
+      const CNode &src_cn = prog_.nodes[size_t(cin.src_node)];
+      if (src_cn.node != nullptr && src_cn.node->type_legacy == TEX_NODE_CLAMP &&
+          src_cn.inputs.size() >= 3 && src_cn.inputs[1].is_const &&
+          src_cn.inputs[2].is_const && src_cn.inputs[1].slot >= 0 &&
+          src_cn.inputs[1].slot < int(prog_.params.size()) &&
+          src_cn.inputs[2].slot >= 0 && src_cn.inputs[2].slot < int(prog_.params.size())) {
+        float lo = prog_.params[size_t(src_cn.inputs[1].slot)];
+        float hi = prog_.params[size_t(src_cn.inputs[2].slot)];
+        if (src_cn.node->custom1 == NODE_CLAMP_RANGE) {
+          const float bound_tmp = lo;
+          lo = std::min(lo, hi);
+          hi = std::max(bound_tmp, hi);
+        }
+        if (std::isfinite(lo) && std::isfinite(hi) && lo <= hi) {
+          de_have_bound = true;
+          de_bound_lo = lo;
+          de_bound_hi = hi;
+        }
+      }
+    }
+    const std::string de_sat = de_have_bound ?
+                                   "(de_dilate ? (de_value >= " + glsl_float(de_bound_hi) +
+                                       ") : (de_value <= " + glsl_float(de_bound_lo) + "))" :
+                                   "false";
+
     if (method == int(texture_dilate_erode::Method::Step)) {
       body += "  if (de_nx <= 0 && de_ny <= 0) { return " +
               convert_expr("de_center", VType::Float, cn.outputs[0]) + "; }\n";
       body += "  bool de_dilate = de_dist > 0.0;\n";
       body += "  float de_value = de_center;\n";
+      body += "  if (!(" + de_sat + ")) {\n";
       body += "  for (int y = -de_ny; y <= de_ny; y++) {\n";
       body += "    for (int x = -de_nx; x <= de_nx; x++) {\n";
       body += "      float v = " + sample_at("x", "y") + ";\n";
       body += "      de_value = de_dilate ? max(de_value, v) : min(de_value, v);\n";
-      body += "    }\n  }\n";
+      body += "      if (" + de_sat + ") { break; }\n";
+      body += "    }\n";
+      body += "    if (" + de_sat + ") { break; }\n";
+      body += "  }\n  }\n";
       body += "  return " + convert_expr("de_value", VType::Float, cn.outputs[0]) + ";\n";
     }
     else if (method == int(texture_dilate_erode::Method::Distance)) {
@@ -5303,13 +5584,26 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
       body += "  bool de_dilate = de_dist > 0.0;\n";
       body += "  float de_value = de_center;\n";
       body += "  float de_lim2 = de_ad * de_ad + 1e-7;\n";
+      /* BF-P7: per-row tap range. The estimate from sqrt is corrected with the original
+       * dot(o,o) > de_lim2 predicate, so the included tap set (and visit order) is exactly
+       * the reference one; only the divisions/dots of excluded taps are skipped. */
+      body += "  if (!(" + de_sat + ")) {\n";
       body += "  for (int y = -de_ny; y <= de_ny; y++) {\n";
-      body += "    for (int x = -de_nx; x <= de_nx; x++) {\n";
-      body += "      vec2 de_o = vec2(float(x) / dims.x, float(y) / dims.y);\n";
-      body += "      if (dot(de_o, de_o) > de_lim2) { continue; }\n";
+      body += "    float de_oy = float(y) / dims.y;\n";
+      body += "    float de_rem = de_lim2 - de_oy * de_oy;\n";
+      body += "    int de_dxr = de_rem <= 0.0 ? 0 : int(floor(sqrt(de_rem) * dims.x + 1e-4));\n";
+      body += "    if (de_dxr > de_nx) { de_dxr = de_nx; }\n";
+      body += "    while (de_dxr < de_nx) { vec2 de_o = vec2(float(de_dxr + 1) / dims.x, de_oy);"
+              " if (dot(de_o, de_o) <= de_lim2) { de_dxr++; } else { break; } }\n";
+      body += "    while (de_dxr >= 0) { vec2 de_o = vec2(float(de_dxr) / dims.x, de_oy);"
+              " if (dot(de_o, de_o) <= de_lim2) { break; } de_dxr--; }\n";
+      body += "    for (int x = -de_dxr; x <= de_dxr; x++) {\n";
       body += "      float v = " + sample_at("x", "y") + ";\n";
       body += "      de_value = de_dilate ? max(de_value, v) : min(de_value, v);\n";
-      body += "    }\n  }\n";
+      body += "      if (" + de_sat + ") { break; }\n";
+      body += "    }\n";
+      body += "    if (" + de_sat + ") { break; }\n";
+      body += "  }\n  }\n";
       body += "  return " + convert_expr("de_value", VType::Float, cn.outputs[0]) + ";\n";
     }
     else if (method == int(texture_dilate_erode::Method::Threshold)) {
@@ -7892,7 +8186,16 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
           d += "  nco.xy = vec2(" + glsl_float(lo) + ") + mod(nco.xy - vec2(" +
                glsl_float(lo) + "), vec2(" + glsl_float(period) + "));\n";
         }
-        const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        std::string col;
+        if ((node->custom2 & 2) != 0) {
+          const float lo = material_mode() ? 0.0f : -1.0f;
+          d += "  bool nt_inside = nco.x >= " + glsl_float(lo) + " && nco.x < " + glsl_float(1.0f) + " && nco.y >= " + glsl_float(lo) + " && nco.y < " + glsl_float(1.0f) + ";\n";
+          col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+          d += "  if (!nt_inside) { " + col + " = vec4(0.0); }\n";
+        }
+        else {
+          col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        }
         out += begin_fn(0);
         out += d;
         out += "  return " + col + ";\n";
@@ -7944,7 +8247,16 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         d += "  vec3 para = ax * (dot(centered, ax) * (1.0 - c_a));\n";
         d += "  vec3 cp = cross(ax, centered) * s_a;\n";
         d += "  vec3 nco = para + perp + cp + " + v[3] + ";\n";
-        const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        std::string col;
+        if ((node->custom2 & 1) != 0) {
+          const float lo = material_mode() ? 0.0f : -1.0f;
+          d += "  bool nt_inside = nco.x >= " + glsl_float(lo) + " && nco.x < " + glsl_float(1.0f) + " && nco.y >= " + glsl_float(lo) + " && nco.y < " + glsl_float(1.0f) + ";\n";
+          col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+          d += "  if (!nt_inside) { " + col + " = vec4(0.0); }\n";
+        }
+        else {
+          col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        }
         out += begin_fn(0);
         out += d;
         out += "  return " + col + ";\n";
@@ -7956,7 +8268,16 @@ float bl_ts_de_feather_h(sampler2D tex, ivec2 center, ivec2 nominal, int halo, i
         std::vector<std::string> v;
         emit_inputs(cn, "co", d, v, 0);
         d += "  vec3 nco = " + v[1] + ";\n";
-        const std::string col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        std::string col;
+        if ((node->custom2 & 1) != 0) {
+          const float lo = material_mode() ? 0.0f : -1.0f;
+          d += "  bool nt_inside = nco.x >= " + glsl_float(lo) + " && nco.x < " + glsl_float(1.0f) + " && nco.y >= " + glsl_float(lo) + " && nco.y < " + glsl_float(1.0f) + ";\n";
+          col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+          d += "  if (!nt_inside) { " + col + " = vec4(0.0); }\n";
+        }
+        else {
+          col = read_input(cn.inputs[0], VType::Color, "nco", "i0", d);
+        }
         out += begin_fn(0);
         out += d;
         out += "  return " + col + ";\n";
@@ -9584,6 +9905,7 @@ struct ShaderCacheEntry {
   std::vector<int> pass_sampler_bindings;
   int last_use = 0;
   bool failed = false;
+  bool first_target_r32f = false; /* BF-P2: img_output0 declared r32f, not rgba32f. */
 };
 
 std::recursive_mutex g_eval_mutex;
@@ -10233,12 +10555,14 @@ ShaderCacheEntry *acquire_shader(const std::string &glsl,
                                  int &r_fallback,
                                  std::string &r_error,
                                  const bool rw_extents_ssbo = false,
-                                 const bool float_stats_ssbo = false)
+                                 const bool float_stats_ssbo = false,
+                                 const bool first_target_r32f = false)
 {
   const uint64_t key = fnv1a_hash(glsl);
   auto it = g_shader_cache.find(key);
   if (it != g_shader_cache.end() && it->second.glsl == glsl && !it->second.failed &&
       it->second.shader != nullptr && it->second.target_count == target_count &&
+      it->second.first_target_r32f == first_target_r32f &&
       it->second.image_count == image_count && it->second.pass_input_count == pass_input_count)
   {
     it->second.last_use = ++g_cache_tick;
@@ -10284,7 +10608,8 @@ ShaderCacheEntry *acquire_shader(const std::string &glsl,
   }
   for (int t = 0; t < target_count && t < 64; t++) {
     info.image(t,
-               gpu::TextureFormat::SFLOAT_32_32_32_32,
+               (t == 0 && first_target_r32f) ? gpu::TextureFormat::SFLOAT_32
+                                             : gpu::TextureFormat::SFLOAT_32_32_32_32,
                gpu::shader::Qualifier::write,
                gpu::shader::ImageReadWriteType::image2D,
                kOutputNames[t].c_str());
@@ -10352,6 +10677,7 @@ ShaderCacheEntry *acquire_shader(const std::string &glsl,
   for (int i = 0; i < pass_input_count && i < 64; i++) {
     new_entry.pass_sampler_bindings[i] = GPU_shader_get_sampler_binding(shader, kPassNames[i].c_str());
   }
+  new_entry.first_target_r32f = first_target_r32f;
   new_entry.last_use = ++g_cache_tick;
 
   if (g_shader_cache.size() >= TEX_GPU_CACHE_MAX_ENTRIES) {
@@ -10470,8 +10796,7 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
   TexProfilerSession *prof = tex_profiler_get_thread_session();
   const int prof_node_count = int(builder.nodes.size());
   if (prof != nullptr && prof_node_count == 1 && builder.nodes[0].node != nullptr) {
-    char key[48];
-    prof_node_key(builder.nodes[0].node, key, sizeof(key));
+    const char *key = builder.nodes[0].profiler_key.c_str();
     tex_profiler_node_begin(prof, key, builder.nodes[0].node->name, builder.nodes[0].node->idname);
   }
   const double t_eval_start = now_seconds();
@@ -10532,13 +10857,15 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
     const double t_transfer_start = now_seconds();
     for (int t = 0; t < targets.size(); t++) {
       gpu::Texture *texture = static_cast<gpu::Texture *>(leases[size_t(t)].backend_handle);
-      float *data = static_cast<float *>(GPU_texture_read(texture, GPU_DATA_FLOAT, 0));
-      if (data == nullptr) {
+      /* BF-P9: read directly into the consumer buffer. The allocating
+       * overload added a full npix*16B host allocation plus a memcpy per
+       * target (64 MiB temp + copy at 2048^2) on top of the transfer. */
+      if (GPU_texture_read_size_get(texture, GPU_DATA_FLOAT, 0) !=
+          pixel_count * 4 * sizeof(float)) {
         success = false;
         break;
       }
-      memcpy(r_rects[t], data, pixel_count * 4 * sizeof(float));
-      MEM_delete(data);
+      GPU_texture_read(texture, GPU_DATA_FLOAT, 0, r_rects[t]);
     }
     stats.transfer_ms += now_seconds() - t_transfer_start;
   }
@@ -10587,8 +10914,7 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
       r_error = "GPU evaluation failed";
     }
     if (prof != nullptr && prof_node_count == 1 && builder.nodes[0].node != nullptr) {
-      char key[48];
-      prof_node_key(builder.nodes[0].node, key, sizeof(key));
+      const char *key = builder.nodes[0].profiler_key.c_str();
       tex_profiler_node_end(prof, key, 0.0, 0.0, false, true);
     }
     return false;
@@ -10600,16 +10926,14 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
       if (cn.node == nullptr) {
         continue;
       }
-      char key[48];
-      prof_node_key(cn.node, key, sizeof(key));
+      const char *key = cn.profiler_key.c_str();
       tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
       tex_profiler_node_set_backend(prof, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
       tex_profiler_node_add_shader(prof, key, shader_hit, per_compile);
       tex_profiler_node_set_resolution(prof, key, options.width, options.height);
     }
     if (prof_node_count == 1 && builder.nodes[0].node != nullptr) {
-      char key[48];
-      prof_node_key(builder.nodes[0].node, key, sizeof(key));
+      const char *key = builder.nodes[0].profiler_key.c_str();
       const double ms = tex_profiler_node_end(prof, key, 0.0, 0.0, true, false);
       for (const auto &group : builder.nodes[0].profiler_groups) {
         tex_profiler_add_group_time(prof, group, ms, TEX_PROF_BACKEND_GPU, false);
@@ -10623,8 +10947,7 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
         if (cn.node == nullptr) {
           continue;
         }
-        char key[48];
-        prof_node_key(cn.node, key, sizeof(key));
+        const char *key = cn.profiler_key.c_str();
         tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
         tex_profiler_node_end(prof, key, share, 0.0, false, true);
         for (const auto &group : cn.profiler_groups) {
@@ -10639,6 +10962,8 @@ bool dispatch_fast_pointwise(bNodeTree &ntree,
 bool dispatch_multipass_plan(bNodeTree &ntree,
                              const tex_gpu_graph::Plan &plan,
                              const std::vector<const bNode *> &plan_nodes,
+                             const std::vector<std::string> &profiler_keys,
+                             const std::vector<std::string> &node_keys,
                              const Span<TexEvalTarget> targets,
                              const TexEvalOptions &options,
                              float *const *r_rects,
@@ -10682,29 +11007,41 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
       return false;
     }
 
-    /* Intermediate cache planning. Eligible images are inputs of Global passes: the
-     * pointwise chains before them are the costly part to repeat. A pass is restored
-     * from cache when every needed output has a hit; backward propagation then marks
-     * only the passes actually required, so upstream chains of restored images are
-     * not dispatched at all. Textures are still begun/ended for every pass, as the
-     * plan allocator expects the full pass sequence. */
+    /* Intermediate cache planning (BF-P8). An image is eligible when at least one side
+     * of the producer->consumer edge is a materialized (non-Pointwise) pass: either the
+     * producer pass is Global/Neighborhood (its result is expensive and an edit
+     * downstream, e.g. Levels or a final Mix, must not force its recomputation), or a
+     * consumer is Global/Neighborhood (the pointwise chain feeding it is the costly
+     * part to repeat). Pure Pointwise->Pointwise edges stay uncached. Keys use the
+     * flat-graph node keys (with the group-instance suffix), never a bare identifier:
+     * inner-node identifiers repeat across group instances and can collide with root
+     * identifiers, which would alias a foreign revision. A pass is restored from cache
+     * when every needed output has a hit; backward propagation then marks only the
+     * passes actually required, so upstream chains of restored images are not
+     * dispatched at all. Textures are still begun/ended for every pass, as the plan
+     * allocator expects the full pass sequence. */
     const bool intermediate_cache_enabled =
         std::getenv("TEXTURE_GPU_NO_INTERMEDIATE_CACHE") == nullptr &&
-        g_cache_budget_bytes > 0;
-    const std::string scope_key = tex_gpu_integration::tree_scope_key(ntree);
+        g_cache_budget_bytes > 0 && node_keys.size() == plan_nodes.size();
     std::unordered_map<int, std::string> eligible_revision;
     std::unordered_map<int, std::string> eligible_key;
+    std::unordered_set<int> stored_this_eval;
     if (intermediate_cache_enabled) {
-      std::unordered_set<int> global_input_images;
+      std::unordered_set<int> consumed_images;
+      std::unordered_map<int, tex_gpu_graph::OpClass> producer_pass_kind;
+      std::unordered_map<int, bool> consumer_is_materialized;
       for (const tex_gpu_graph::Pass &candidate : plan.passes) {
-        if (candidate.kind != tex_gpu_graph::OpClass::Global) {
-          continue;
+        for (const int output : candidate.outputs) {
+          producer_pass_kind[output] = candidate.kind;
         }
         for (const tex_gpu_graph::PassInput &input : candidate.inputs) {
-          global_input_images.insert(input.image);
+          consumed_images.insert(input.image);
+          if (candidate.kind != tex_gpu_graph::OpClass::Pointwise) {
+            consumer_is_materialized[input.image] = true;
+          }
         }
       }
-      for (const int image_id : global_input_images) {
+      for (const int image_id : consumed_images) {
         if (image_id < 0 || image_id >= int(plan.images.size())) {
           continue;
         }
@@ -10714,18 +11051,25 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         {
           continue;
         }
-        const bNode *producer = plan_nodes[size_t(image.node)];
+        const auto prod_kind = producer_pass_kind.find(image_id);
+        const bool producer_materialized = prod_kind != producer_pass_kind.end() &&
+                                           prod_kind->second != tex_gpu_graph::OpClass::Pointwise;
+        const bool consumer_materialized = consumer_is_materialized.contains(image_id);
+        if (!producer_materialized && !consumer_materialized) {
+          continue;
+        }
         const tex_gpu_graph::ImageContract &contract = image.contract;
         const size_t bytes = size_t(contract.width) * contract.height * 16;
-        if (producer == nullptr || producer->identifier <= 0 || contract.halo != 0 ||
-            contract.channels != tex_gpu_graph::Channels::RGBA ||
+        if (contract.halo != 0 || contract.channels != tex_gpu_graph::Channels::RGBA ||
             contract.precision != tex_gpu_graph::Precision::Float32 ||
             bytes < 1024 * 1024 || bytes > g_cache_budget_bytes / 2)
         {
           continue;
         }
-        const std::string node_key = scope_key + ":" +
-                                     std::to_string(producer->identifier);
+        const std::string &node_key = node_keys[size_t(image.node)];
+        if (node_key.empty()) {
+          continue;
+        }
         const std::string revision = table.revision(node_key, image.socket);
         if (revision.empty()) {
           continue;
@@ -10782,7 +11126,27 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
     const double t_eval_start = now_seconds();
     bool success = true;
     TexProfilerSession *prof = tex_profiler_get_thread_session();
+    const bool *stop = tex_eval_get_cancel_source();
+    /* BF-P4: Flood Fill analysis shared between equivalent instances within
+     * this single evaluation only. Key = resolution + connectivity +
+     * tileable + the exact binarized foreground bytes (full memcmp on the
+     * stored mask, no hash-only shortcut), so different thresholds or
+     * masks can never alias. Bounded FIFO (<=4, <=4096^2): labels/regions
+     * live only for the duration of this evaluation. */
+    struct FFSharedEntry {
+      int w = 0, h = 0;
+      bool eight = false, tile = false;
+      std::vector<uint8_t> fg;
+      texture_flood_fill::FloodFillData analysis;
+    };
+    std::vector<FFSharedEntry> ff_shared;
     for (int pass_index = 0; pass_index < int(plan.passes.size()) && success; pass_index++) {
+      /* A newer Viewer request can supersede this graph while it owns the GPU context. */
+      if (stop && *stop) {
+        allocator.abort();
+        r_error = "Texture evaluation cancelled";
+        return false;
+      }
       const double prof_pass_start = now_seconds();
       if (!allocator.begin_pass(pass_index, &pool_status)) {
         r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
@@ -10824,6 +11188,15 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           }
           GPU_texture_copy(static_cast<gpu::Texture *>(lease->backend_handle),
                            entry->texture);
+          if (prof && !profiler_keys.empty()) {
+            const int producer_node = plan.images[size_t(image_id)].node;
+            if (producer_node >= 0 && producer_node < int(profiler_keys.size())) {
+              tex_profiler_node_add_cache(prof,
+                                          profiler_keys[size_t(producer_node)].c_str(),
+                                          1,
+                                          0);
+            }
+          }
         }
         GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
         if (!allocator.end_pass(pass_index, &pool_status)) {
@@ -10834,28 +11207,42 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         continue;
       }
-      if (pass.kind == tex_gpu_graph::OpClass::Global) {
+      {
         /* Populate the intermediate cache with this pass inputs before dispatching,
          * while their leases are still live. Hits were restored at their producer
-         * pass, so their leases already hold the cached pixels. */
+         * pass, so their leases already hold the cached pixels. Any consumer kind is
+         * eligible here; eligibility was already filtered during planning. Each image
+         * is stored once per evaluation. */
         bool stored_any = false;
         for (const tex_gpu_graph::PassInput &input : pass.inputs) {
           const auto found = eligible_revision.find(input.image);
-          if (found == eligible_revision.end() || image_hit[size_t(input.image)]) {
+          if (found == eligible_revision.end() || image_hit[size_t(input.image)] ||
+              stored_this_eval.contains(input.image))
+          {
             continue;
           }
           const auto *lease = allocator.image_texture(input.image);
           if (!lease) {
             allocator.abort();
             r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-            r_error = "Missing global pass input";
+            r_error = "Missing pass input for intermediate cache";
             return false;
           }
           intermediate_cache_store(eligible_key[input.image],
                                    found->second,
                                    plan.images[size_t(input.image)].contract,
                                    static_cast<gpu::Texture *>(lease->backend_handle));
+          stored_this_eval.insert(input.image);
           stored_any = true;
+          if (prof && !profiler_keys.empty()) {
+            const int producer_node = plan.images[size_t(input.image)].node;
+            if (producer_node >= 0 && producer_node < int(profiler_keys.size())) {
+              tex_profiler_node_add_cache(prof,
+                                          profiler_keys[size_t(producer_node)].c_str(),
+                                          0,
+                                          1);
+            }
+          }
         }
         if (stored_any) {
           GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH);
@@ -10886,6 +11273,8 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
 
       auto profile_completed_pass = [&]() {
         if (prof != nullptr && !builder.nodes.is_empty()) {
+          /* Pass window (allocation, host build/compile and dispatch up to the
+           * dispatch branches' own GPU_finish before end_pass). */
           const double pass_ms = now_seconds() - prof_pass_start;
           /* Attribute a pass only to its producer node(s) (#Pass::nodes). Pointwise
            * nodes fused upstream into a Global/Neighborhood pass have no individual
@@ -10895,15 +11284,17 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
            * instead of being split evenly. A single-node pass owns its full time. */
           const bool is_pointwise = pass.kind == tex_gpu_graph::OpClass::Pointwise;
           const bool single_attributable = builder.nodes.size() == 1 || !is_pointwise;
-          std::vector<const bNode *> producers;
+          std::vector<std::string> producers;
           if (!is_pointwise) {
             for (const int idx : pass.nodes) {
               if (idx >= 0 && idx < int(plan_nodes.size()) && plan_nodes[size_t(idx)] != nullptr) {
-                producers.push_back(plan_nodes[size_t(idx)]);
+                producers.push_back(profiler_keys[size_t(idx)]);
               }
             }
           }
-          const double producer_share = (!producers.empty() && single_attributable) ?
+          const double producer_share = (producers.empty() && builder.nodes.size() == 1) ?
+                                            pass_ms :
+                                        (!producers.empty() && single_attributable) ?
                                             pass_ms / double(producers.size()) :
                                             0.0;
           std::vector<std::string> credited_group_keys;
@@ -10911,8 +11302,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
             if (cn.node == nullptr) {
               continue;
             }
-            char key[48];
-            prof_node_key(cn.node, key, sizeof(key));
+            const char *key = cn.profiler_key.c_str();
             tex_profiler_node_set_info(prof, key, cn.node->name, cn.node->idname);
             tex_profiler_node_set_backend(prof, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
             tex_profiler_node_set_resolution(prof, key, options.width, options.height);
@@ -10922,9 +11312,13 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
             tex_profiler_node_add_samples(
                 prof, key, int64_t(options.width) * options.height, options.width, options.height);
             const bool is_producer =
-                std::find(producers.begin(), producers.end(), cn.node) != producers.end();
-            const double self_ms = is_producer ? producer_share :
-                                              (single_attributable ? pass_ms : 0.0);
+                std::find(producers.begin(), producers.end(), cn.profiler_key) != producers.end();
+            /* Only producers carry pass time, split between them. Previously every
+             * fused non-producer also received the full pass_ms, counting the same
+             * wall time once per fused node (inflating node rankings and session
+             * totals). Non-producers are fused/shared: 0 ms, as for pointwise. */
+            const double self_ms = (is_producer || builder.nodes.size() == 1) ? producer_share :
+                                                                              0.0;
             const bool shared = self_ms == 0.0;
             tex_profiler_node_end(prof, key, self_ms, 0.0, false, shared);
             if (self_ms > 0.0) {
@@ -11480,10 +11874,18 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         const bool refine = (dt_flags & (TEX_DT_SIGNED | TEX_DT_SUBPIXEL)) ==
                             (TEX_DT_SIGNED | TEX_DT_SUBPIXEL);
         const bool stage2_reads_inputs = nearest || refine;
+        /* BF-P5 exact fast paths (same candidate values/tie-breaks as the reference scans):
+         * stage 1 row-segmented when the threshold is constant; stage 2 divide-and-conquer
+         * per column when non-tileable and only the Distance output is consumed. */
+        const bool dt_fast1 = true;
+        const bool dt_fast2 = !nearest && !refine;
         CodeGenerator gen1(builder);
-        const std::string glsl1 = gen1.generate_distance_transform_stage1();
+        const std::string glsl1 = dt_fast1 ? gen1.generate_distance_transform_stage1_fast()
+                                           : gen1.generate_distance_transform_stage1();
         CodeGenerator gen2(builder);
-        const std::string glsl2 = gen2.generate_distance_transform_stage2(outputs);
+        const std::string glsl2 = dt_fast2
+                                      ? gen2.generate_distance_transform_stage2_fast_column(outputs)
+                                      : gen2.generate_distance_transform_stage2(outputs);
         stats.nodes_evaluated += int(builder.nodes.size());
         bool hit1 = false;
         bool hit2 = false;
@@ -11543,6 +11945,10 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         const uint groups_x = (uint(dt_w) + 7) / 8;
         const uint groups_y = (uint(dt_h) + 7) / 8;
+        const uint groups1_x = dt_fast1 ? (uint(dt_h) + 7) / 8 : groups_x;
+        const uint groups1_y = dt_fast1 ? 1 : groups_y;
+        const uint groups2_x = dt_fast2 ? groups_x : groups_x;
+        const uint groups2_y = dt_fast2 ? 1 : groups_y;
         if (dt_ok) {
           GPU_shader_bind(entry1->shader);
           GPU_storagebuf_bind(ssbo, entry1->ssbo_binding);
@@ -11558,7 +11964,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                              entry1->pass_sampler_bindings[int(i)]);
           }
           if (dt_ok) {
-            GPU_compute_dispatch(entry1->shader, groups_x, groups_y, 1);
+            GPU_compute_dispatch(entry1->shader, groups1_x, groups1_y, 1);
           }
           GPU_shader_unbind();
           GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
@@ -11592,7 +11998,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                                    entry2->image_bindings[int(k)]);
           }
           if (dt_ok) {
-            GPU_compute_dispatch(entry2->shader, groups_x, groups_y, 1);
+            GPU_compute_dispatch(entry2->shader, groups2_x, groups2_y, 1);
           }
           GPU_shader_unbind();
           GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
@@ -12072,16 +12478,19 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                                plan_nodes[size_t(pass.nodes[0])]->type_legacy ==
                                     TEX_NODE_FLOOD_FILL;
       if (ff_any_pass) {
-        /* Flood Fill (REG01) and Flood Fill to Random Color (REG02): init + iterative label
-         * propagation with pointer jumping until the convergence flag clears, then a final
-         * stage copies the labels (REG01) or maps them to deterministic colors (REG02) for
-         * every pass output (target channel conversion included). */
+        /* Flood Fill (REG01) / Bucket Fill Core (BF-P0): GPU init writes the initial
+         * per-pixel labels (foreground = linear index + 1); the shared CPU
+         * texture_flood_fill::analyze() then computes the canonical connected
+         * components, labels and per-region stats in O(N alpha) — identical
+         * results to the former iterative GPU propagation, without its
+         * O(diameter) rounds and per-round flag readbacks. The canonical
+         * labels (and stats SSBO when needed) are uploaded back and the final
+         * stage emits every pass output. BF-P1: the former iterative
+         * hook/jump generators (and their per-round RGBA32F flags texture
+         * readback) are deleted: no iterative GPU route remains, so there
+         * is no per-round convergence download at any resolution. */
         CodeGenerator gen_init(builder);
         const std::string glsl_init = gen_init.generate_flood_fill_init();
-        CodeGenerator gen_hook(builder);
-        const std::string glsl_hook = gen_hook.generate_flood_fill_hook();
-        CodeGenerator gen_jump(builder);
-        const std::string glsl_jump = gen_jump.generate_flood_fill_jump();
         CodeGenerator gen_out(builder);
         const std::string glsl_out = gen_out.generate_flood_fill_output(outputs);
         if (const char *dump_dir = std::getenv("TEXTURE_GPU_DUMP_GLSL")) {
@@ -12089,16 +12498,6 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           SNPRINTF(path, "%spass_%d_ff_init.glsl", dump_dir, pass_index);
           if (FILE *dump_file = fopen(path, "wb")) {
             fwrite(glsl_init.data(), 1, glsl_init.size(), dump_file);
-            fclose(dump_file);
-          }
-          SNPRINTF(path, "%spass_%d_ff_hook.glsl", dump_dir, pass_index);
-          if (FILE *dump_file = fopen(path, "wb")) {
-            fwrite(glsl_hook.data(), 1, glsl_hook.size(), dump_file);
-            fclose(dump_file);
-          }
-          SNPRINTF(path, "%spass_%d_ff_jump.glsl", dump_dir, pass_index);
-          if (FILE *dump_file = fopen(path, "wb")) {
-            fwrite(glsl_jump.data(), 1, glsl_jump.size(), dump_file);
             fclose(dump_file);
           }
           SNPRINTF(path, "%spass_%d_ff_out.glsl", dump_dir, pass_index);
@@ -12109,8 +12508,6 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         }
         stats.nodes_evaluated += int(builder.nodes.size());
         bool hit_init = false;
-        bool hit_hook = false;
-        bool hit_jump = false;
         bool hit_out = false;
         ShaderCacheEntry *entry_init = acquire_shader(glsl_init,
                                                       1,
@@ -12119,22 +12516,11 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                                                       stats,
                                                       hit_init,
                                                       r_fallback,
-                                                      r_error);
+                                                      r_error,
+                                                      false,
+                                                      false,
+                                                      true);
         if (entry_init == nullptr) {
-          allocator.abort();
-          success = false;
-          break;
-        }
-        ShaderCacheEntry *entry_hook = acquire_shader(
-            glsl_hook, 1, 0, 1, stats, hit_hook, r_fallback, r_error);
-        if (entry_hook == nullptr) {
-          allocator.abort();
-          success = false;
-          break;
-        }
-        ShaderCacheEntry *entry_jump = acquire_shader(
-            glsl_jump, 2, 0, 2, stats, hit_jump, r_fallback, r_error);
-        if (entry_jump == nullptr) {
           allocator.abort();
           success = false;
           break;
@@ -12161,7 +12547,7 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
           success = false;
           break;
         }
-        if (!hit_init || !hit_hook || !hit_jump || !hit_out) {
+        if (!hit_init || !hit_out) {
           compiled_any = true;
         }
         std::vector<float> buffer;
@@ -12177,30 +12563,21 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
         const int ff_h = std::max(options.height, 1);
         const uint groups_x = (uint(ff_w) + 7) / 8;
         const uint groups_y = (uint(ff_h) + 7) / 8;
-        gpu::Texture *labels[3] = {nullptr, nullptr, nullptr};
-        gpu::Texture *flags = nullptr;
+        gpu::Texture *labels[1] = {nullptr};
         gpu::StorageBuf *ext_ssbo = nullptr;
         gpu::StorageBuf *stats_ssbo = nullptr;
         if (ff_ok) {
-          for (int i = 0; i < 3; i++) {
-            labels[i] = GPU_texture_create_2d("tex_ff_labels",
-                                              uint(ff_w),
-                                              uint(ff_h),
-                                              1,
-                                              gpu::TextureFormat::SFLOAT_32_32_32_32,
-                                              GPU_TEXTURE_USAGE_GENERAL,
-                                              nullptr);
-          }
-          flags = GPU_texture_create_2d("tex_ff_flags",
-                                        uint(ff_w),
-                                        uint(ff_h),
-                                        1,
-                                        gpu::TextureFormat::SFLOAT_32_32_32_32,
-                                        GPU_TEXTURE_USAGE_GENERAL,
-                                        nullptr);
-          if (labels[0] == nullptr || labels[1] == nullptr || labels[2] == nullptr ||
-              flags == nullptr)
-          {
+          /* BF-P2: single-channel scratch (was RGBA32F, 4x bytes): only
+           * channel X of the labels is ever written/read. Final pass
+           * outputs keep the RGBA32F pool contract unchanged. */
+          labels[0] = GPU_texture_create_2d("tex_ff_labels",
+                                            uint(ff_w),
+                                            uint(ff_h),
+                                            1,
+                                            gpu::TextureFormat::SFLOAT_32,
+                                            GPU_TEXTURE_USAGE_GENERAL,
+                                            nullptr);
+          if (labels[0] == nullptr) {
             r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
             r_error = "Flood Fill scratch texture allocation failed";
             ff_ok = false;
@@ -12235,73 +12612,36 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
             ff_barrier();
           }
         }
-        int cur = 0;
-        int mid = 1;
-        int nxt = 2;
         gpu::Texture *final_tex = labels[0];
-        const int max_rounds = std::max(2, ff_w * ff_h + 1);
-        for (int round = 0; round < max_rounds && ff_ok; round++) {
-          GPU_shader_bind(entry_hook->shader);
-          GPU_storagebuf_bind(ssbo, entry_hook->ssbo_binding);
-          GPU_texture_image_bind(labels[mid], entry_hook->image_bindings[0]);
-          GPU_texture_bind(labels[cur], entry_hook->pass_sampler_bindings[0]);
-          GPU_compute_dispatch(entry_hook->shader, groups_x, groups_y, 1);
-          GPU_shader_unbind();
-          ff_barrier();
-
-          GPU_shader_bind(entry_jump->shader);
-          GPU_storagebuf_bind(ssbo, entry_jump->ssbo_binding);
-          GPU_texture_image_bind(labels[nxt], entry_jump->image_bindings[0]);
-          GPU_texture_image_bind(flags, entry_jump->image_bindings[1]);
-          GPU_texture_bind(labels[mid], entry_jump->pass_sampler_bindings[0]);
-          GPU_texture_bind(labels[cur], entry_jump->pass_sampler_bindings[1]);
-          GPU_compute_dispatch(entry_jump->shader, groups_x, groups_y, 1);
-          GPU_shader_unbind();
-          ff_barrier();
-
-          final_tex = labels[nxt];
-          float *flag_data = static_cast<float *>(GPU_texture_read(flags, GPU_DATA_FLOAT, 0));
-          if (flag_data == nullptr) {
-            r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-            r_error = "Flood Fill convergence readback failed";
-            ff_ok = false;
-            break;
-          }
-          bool changed = false;
-          const size_t flag_count = size_t(ff_w) * size_t(ff_h);
-          for (size_t i = 0; i < flag_count; i++) {
-            if (flag_data[i * 4] > 0.5f) {
-              changed = true;
-              break;
-            }
-          }
-          MEM_delete(flag_data);
-          if (!changed) {
-            break;
-          }
-          std::swap(cur, nxt);
+        if (ff_ok && stop && *stop) {
+          r_error = "Texture evaluation cancelled";
+          ff_ok = false;
         }
-        if (ff_ok && ff_core_stats) {
-          /* Host reduction: read converged labels, run the shared CPU analysis (canonical
-           * tileable intervals / dense order identical to CPU path), upload per-root stats
-           * (stride 8 floats bitcast to uint in the ff_extents slot layout) + region count. */
+        if (ff_ok) {
+          /* BF-P0: download the initial GPU labels, classify foreground
+           * (> 0.5, exactly the init shader's foreground test), and run the
+           * shared CPU analysis once. Its canonical labels (root + 1) and
+           * RegionInfo stats are bit-identical to the converged GPU
+           * propagation + host reduction this replaces, for every output:
+           * sockets 0/4/6 read the labels directly, the rest read the
+           * stats SSBO built below. Upload labels back into labels[0]. */
           float *label_data = static_cast<float *>(GPU_texture_read(
-              final_tex, GPU_DATA_FLOAT, 0));
+              labels[0], GPU_DATA_FLOAT, 0));
           if (label_data == nullptr) {
             r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-            r_error = "Flood Fill stats readback failed";
+            r_error = "Flood Fill initial labels readback failed";
             ff_ok = false;
           }
           else {
             const size_t npix = size_t(ff_w) * size_t(ff_h);
             std::vector<uint8_t> fg(npix, 0);
             for (size_t i = 0; i < npix; i++) {
-              fg[i] = label_data[i * 4] > 0.5f ? 1 : 0;
+              fg[i] = label_data[i] > 0.5f ? 1 : 0; /* BF-P2: R32F stride 1. */
             }
             MEM_delete(label_data);
             const bNode *ff_node = plan_nodes[size_t(pass.nodes[0])];
-            /* Effective Connectivity/Tileable of this instance (group inputs already
-             * resolved to constants by the flattened graph). */
+            /* Effective Connectivity/Tileable (group inputs resolved to
+             * constants by the flattened graph). */
             bool ff_eight = false;
             bool ff_tile = false;
             for (const CNode &bcn : builder.nodes) {
@@ -12317,32 +12657,91 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
                 break;
               }
             }
-            texture_flood_fill::FloodFillData analysis = texture_flood_fill::analyze(
-                fg, ff_w, ff_h, ff_eight, ff_tile);
-            std::vector<float> stats_data((npix + 1) * 8, 0.0f);
-            auto putf = [&stats_data](size_t slot, float v) { stats_data[slot] = v; };
-            for (const texture_flood_fill::RegionInfo &info : analysis.regions) {
-              const size_t root = size_t(info.label - 1);
-              if (root >= npix) continue;
-              const size_t sb = root * 8;
-              putf(sb + 0, float(info.min_x));
-              putf(sb + 1, float(info.min_y));
-              putf(sb + 2, float(info.size_x));
-              putf(sb + 3, float(info.size_y));
-              putf(sb + 4, float(info.centroid_x));
-              putf(sb + 5, float(info.centroid_y));
-              putf(sb + 6, float(info.area));
-              putf(sb + 7, float(info.dense_index));
+            texture_flood_fill::FloodFillData ff_owned;
+            const texture_flood_fill::FloodFillData *analysis_ptr = nullptr;
+            bool ff_hit = false;
+            for (const FFSharedEntry &entry : ff_shared) {
+              if (entry.w == ff_w && entry.h == ff_h && entry.eight == ff_eight &&
+                  entry.tile == ff_tile && entry.fg.size() == fg.size() &&
+                  (fg.empty() ||
+                   std::memcmp(entry.fg.data(), fg.data(), fg.size()) == 0)) {
+                analysis_ptr = &entry.analysis;
+                ff_hit = true;
+                break;
+              }
             }
-            putf(npix * 8, float(analysis.region_count()));
-            stats_ssbo = GPU_storagebuf_create_ex(stats_data.size() * sizeof(float),
-                                                  stats_data.data(),
-                                                  GPU_USAGE_STATIC,
-                                                  "tex_ff_core_stats");
-            if (stats_ssbo == nullptr) {
-              r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
-              r_error = "Flood Fill stats buffer allocation failed";
+            if (prof != nullptr) {
+              for (const CNode &bcn : builder.nodes) {
+                if (bcn.node == ff_node && !bcn.profiler_key.empty()) {
+                  tex_profiler_node_add_cache(prof, bcn.profiler_key.c_str(), ff_hit ? 1 : 0, ff_hit ? 0 : 1);
+                  tex_profiler_session_add_cache(prof, 1, ff_hit ? 1 : 0, ff_hit ? 1 : 0, ff_hit ? double(npix * sizeof(float)) : 0.0);
+                  break;
+                }
+              }
+            }
+            if (!ff_hit) {
+              texture_flood_fill::FloodFillData computed = texture_flood_fill::analyze(
+                  fg, ff_w, ff_h, ff_eight, ff_tile);
+              if (npix <= size_t(4096) * size_t(4096)) {
+                while (ff_shared.size() >= 4) {
+                  ff_shared.erase(ff_shared.begin());
+                }
+                FFSharedEntry entry;
+                entry.w = ff_w;
+                entry.h = ff_h;
+                entry.eight = ff_eight;
+                entry.tile = ff_tile;
+                entry.fg = fg;
+                entry.analysis = std::move(computed);
+                ff_shared.push_back(std::move(entry));
+                analysis_ptr = &ff_shared.back().analysis;
+              }
+              else {
+                ff_owned = std::move(computed);
+                analysis_ptr = &ff_owned;
+              }
+            }
+            const texture_flood_fill::FloodFillData &analysis = *analysis_ptr;
+            fg.clear();
+            fg.shrink_to_fit();
+            if (stop && *stop) {
+              r_error = "Texture evaluation cancelled";
               ff_ok = false;
+            }
+            else {
+              std::vector<float> label_upload(npix, 0.0f); /* BF-P2: R32F stride 1. */
+              for (size_t i = 0; i < npix; i++) {
+                label_upload[i] = float(analysis.labels[i]);
+              }
+              GPU_texture_update(labels[0], GPU_DATA_FLOAT, label_upload.data());
+              ff_barrier();
+              if (ff_core_stats) {
+                std::vector<float> stats_data((npix + 1) * 8, 0.0f);
+                auto putf = [&stats_data](size_t slot, float v) { stats_data[slot] = v; };
+                for (const texture_flood_fill::RegionInfo &info : analysis.regions) {
+                  const size_t root = size_t(info.label - 1);
+                  if (root >= npix) continue;
+                  const size_t sb = root * 8;
+                  putf(sb + 0, float(info.min_x));
+                  putf(sb + 1, float(info.min_y));
+                  putf(sb + 2, float(info.size_x));
+                  putf(sb + 3, float(info.size_y));
+                  putf(sb + 4, float(info.centroid_x));
+                  putf(sb + 5, float(info.centroid_y));
+                  putf(sb + 6, float(info.area));
+                  putf(sb + 7, float(info.dense_index));
+                }
+                putf(npix * 8, float(analysis.region_count()));
+                stats_ssbo = GPU_storagebuf_create_ex(stats_data.size() * sizeof(float),
+                                                      stats_data.data(),
+                                                      GPU_USAGE_STATIC,
+                                                      "tex_ff_core_stats");
+                if (stats_ssbo == nullptr) {
+                  r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
+                  r_error = "Flood Fill stats buffer allocation failed";
+                  ff_ok = false;
+                }
+              }
             }
           }
         }
@@ -12371,15 +12770,11 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
             ff_barrier();
           }
         }
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 1; i++) {
           if (labels[i] != nullptr) {
             GPU_texture_unbind(labels[i]);
             GPU_texture_free(labels[i]);
           }
-        }
-        if (flags != nullptr) {
-          GPU_texture_unbind(flags);
-          GPU_texture_free(flags);
         }
         if (stats_ssbo != nullptr) {
           GPU_storagebuf_unbind(stats_ssbo);
@@ -12543,12 +12938,12 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
 
     if (prof != nullptr && success) {
       const double per_compile = !plan_nodes.empty() ? stats.compile_ms / double(plan_nodes.size()) : 0.0;
-      for (const bNode *node : plan_nodes) {
-        if (node == nullptr) {
+      for (size_t i = 0; i < plan_nodes.size(); i++) {
+        const bNode *node = plan_nodes[i];
+        if (!node) {
           continue;
         }
-        char key[48];
-        prof_node_key(node, key, sizeof(key));
+        const char *key = profiler_keys[i].c_str();
         tex_profiler_node_set_info(prof, key, node->name, node->idname);
         tex_profiler_node_add_shader(prof, key, !compiled_any, per_compile);
         tex_profiler_node_set_backend(prof, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
@@ -12581,16 +12976,16 @@ bool dispatch_multipass_plan(bNodeTree &ntree,
       }
       const tex_gpu_graph::ImageContract &contract = plan.images[size_t(plan.targets[size_t(j)])].contract;
       const size_t pixel_count = size_t(contract.width) * size_t(contract.height);
-      float *data = static_cast<float *>(
-          GPU_texture_read(static_cast<gpu::Texture *>(tex->backend_handle), GPU_DATA_FLOAT, 0));
-      if (data == nullptr) {
+      gpu::Texture *target_texture = static_cast<gpu::Texture *>(tex->backend_handle);
+      /* BF-P9: direct readback into r_rects (see dispatch_fast_pointwise). */
+      if (GPU_texture_read_size_get(target_texture, GPU_DATA_FLOAT, 0) !=
+          pixel_count * 4 * sizeof(float)) {
         r_fallback = TEX_EVAL_FALLBACK_EXEC_ERROR;
         r_error = "GPU target readback failed";
         allocator.abort();
         return false;
       }
-      memcpy(r_rects[j], data, pixel_count * 4 * sizeof(float));
-      MEM_delete(data);
+      GPU_texture_read(target_texture, GPU_DATA_FLOAT, 0, r_rects[j]);
       data_ptrs[size_t(j)] = r_rects[j];
       stats.vram_mb += float(double(contract.width) * double(contract.height) * 16.0 /
                             (1024.0 * 1024.0));
@@ -12780,6 +13175,7 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
     *r_stats = stats;
   }
   TexProfilerGpuGuard prof_guard(ntree);
+  std::vector<std::string> profiler_keys;
   std::vector<const bNode *> prof_plan_nodes;
   auto fail = [&](const int reason, const char *msg) {
     stats.fallback_reason = reason;
@@ -12787,12 +13183,12 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
     prof_guard.status = TEX_PROF_STATUS_ERROR;
     prof_guard.note = msg;
     if (prof_guard.session != nullptr) {
-      for (const bNode *node : prof_plan_nodes) {
-        if (node == nullptr) {
+      for (size_t i = 0; i < prof_plan_nodes.size(); i++) {
+        const bNode *node = prof_plan_nodes[i];
+        if (!node) {
           continue;
         }
-        char key[48];
-        prof_node_key(node, key, sizeof(key));
+        const char *key = profiler_keys[i].c_str();
         tex_profiler_node_set_info(prof_guard.session, key, node->name, node->idname);
         tex_profiler_node_set_backend(
             prof_guard.session, key, TEX_PROF_BACKEND_CPU_FALLBACK, reason, msg);
@@ -12835,18 +13231,19 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                                               &request,
                                               &plan_nodes,
                                               &build_error,
-                                              &node_keys))
+                                              &node_keys,
+                                              prof_guard.session ? &profiler_keys : nullptr))
   {
     return fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, build_error.c_str());
   }
   prof_plan_nodes = plan_nodes;
   if (prof_guard.session != nullptr) {
-    for (const bNode *node : prof_plan_nodes) {
-      if (node == nullptr) {
+    for (size_t i = 0; i < prof_plan_nodes.size(); i++) {
+      const bNode *node = prof_plan_nodes[i];
+      if (!node) {
         continue;
       }
-      char key[48];
-      prof_node_key(node, key, sizeof(key));
+      const char *key = profiler_keys[i].c_str();
       tex_profiler_node_set_info(prof_guard.session, key, node->name, node->idname);
       tex_profiler_node_set_backend(prof_guard.session, key, TEX_PROF_BACKEND_GPU, 0, nullptr);
       tex_profiler_node_set_resolution(prof_guard.session, key, options.width, options.height);
@@ -12953,11 +13350,10 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
       {
         const double t_start = now_seconds();
         const size_t pixel_count = size_t(options.width) * size_t(options.height);
-        float *data = static_cast<float *>(
-            GPU_texture_read(pit->second.texture, GPU_DATA_FLOAT, 0));
-        if (data != nullptr) {
-          memcpy(r_rects[i], data, pixel_count * 4 * sizeof(float));
-          MEM_delete(data);
+        /* BF-P9: direct readback into r_rects (no temp alloc + memcpy). */
+        if (GPU_texture_read_size_get(pit->second.texture, GPU_DATA_FLOAT, 0) ==
+            pixel_count * 4 * sizeof(float)) {
+          GPU_texture_read(pit->second.texture, GPU_DATA_FLOAT, 0, r_rects[i]);
           pit->second.last_used = ++g_payload_clock;
           hit_transfer_ms += now_seconds() - t_start;
           hit = true;
@@ -13016,6 +13412,7 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
 
   tex_gpu_graph::PlanRequest sub_request;
   std::vector<const bNode *> sub_nodes;
+  std::vector<std::string> sub_profiler_keys;
   std::vector<std::string> sub_keys;
   if (!tex_gpu_integration::build_plan_request(*ntree,
                                               Span<TexEvalTarget>(sub_targets_specs),
@@ -13024,7 +13421,8 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
                                               &sub_request,
                                               &sub_nodes,
                                               &build_error,
-                                              &sub_keys))
+                                              &sub_keys,
+                                              prof_guard.session ? &sub_profiler_keys : nullptr))
   {
     return fail(TEX_EVAL_FALLBACK_UNSUPPORTED_NODE, build_error.c_str());
   }
@@ -13151,6 +13549,8 @@ bool tex_gpu_evaluate(bNodeTree *ntree,
       ok = dispatch_multipass_plan(*ntree,
                                    sub_plan,
                                    sub_nodes,
+                                   sub_profiler_keys,
+                                   sub_keys,
                                    Span<TexEvalTarget>(sub_targets_specs),
                                    options,
                                    sub_rects.data(),

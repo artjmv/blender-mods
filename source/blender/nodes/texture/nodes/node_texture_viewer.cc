@@ -289,6 +289,28 @@ static uint64_t ntreeTexStateImpl(const bNodeTree *ntree, const bool include_ref
   return hash;
 }
 
+/* Pure groups are covered by the recursive socket/storage hash. External data
+ * (including images inside a group) still needs the tree refresh counter. */
+static bool preview_uses_external_data(const bNode &node,
+                                       std::unordered_set<const bNodeTree *> &visited)
+{
+  if (!node.id) {
+    return false;
+  }
+  if (GS(node.id->name) != ID_NT) {
+    return true;
+  }
+  const bNodeTree *group = id_cast<const bNodeTree *>(node.id);
+  if (visited.insert(group).second) {
+    for (const bNode &child : group->nodes) {
+      if (preview_uses_external_data(child, visited)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 uint64_t ntreeTexBranchState(const bNodeTree *tree, int identifier, bool preview)
 {
   std::unordered_multimap<const bNode *, const bNode *> sources;
@@ -306,6 +328,7 @@ uint64_t ntreeTexBranchState(const bNodeTree *tree, int identifier, bool preview
       sources.emplace(link.tonode, link.fromnode);
     }
   }
+  std::unordered_set<const bNodeTree *> checked_groups;
   std::unordered_set<const bNode *> branch;
   while (!pending.empty()) {
     const bNode *node = pending.back();
@@ -314,7 +337,7 @@ uint64_t ntreeTexBranchState(const bNodeTree *tree, int identifier, bool preview
       continue;
     }
     /* Keep refresh counters for external dependencies such as images and nested trees. */
-    if (preview && node->id) {
+    if (preview && preview_uses_external_data(*node, checked_groups)) {
       return ntreeTexStateImpl(tree, true);
     }
     auto range = sources.equal_range(node);

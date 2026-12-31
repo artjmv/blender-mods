@@ -49,7 +49,7 @@ static void rotate(float new_co[3], float a, const float ax[3], const float co[3
   new_co[2] = para[2] + perp[2] + cp[2];
 }
 
-static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in, short thread)
+static void colorfn(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
 {
   float new_co[3], a, ax[3];
 
@@ -61,6 +61,11 @@ static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in,
   sub_v3_v3v3(local, p->co, pivot);
   rotate(new_co, a, ax, local);
   add_v3_v3(new_co, pivot);
+  if (node && (node->custom2 & 1) != 0 &&
+      (new_co[0] < -1.0f || new_co[0] >= 1.0f || new_co[1] < -1.0f || new_co[1] >= 1.0f)) {
+    zero_v4(out);
+    return;
+  }
 
   {
     TexParams np = *p;

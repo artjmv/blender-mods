@@ -234,6 +234,15 @@ static ScatterResult evaluate(TexParams *p,
     const int needed = int(std::clamp(
         std::floor((reach + 1.0f) * 0.5f), 0.0f, float(texture_tile_sampler::kMaxOverlap)));
     grid.overlap = std::max(grid.overlap, needed);
+    /* Under these uniform conditions placement is geometrically bounded: the
+     * vector is inactive (stretch 1, no strength shift), Scale Map is the
+     * constant multiplier below, and the displacement constants bound the
+     * center shift length. Rotation Map may still rotate the tile, which the
+     * bounding circle in ts_evaluate covers. Cells outside the circle cannot
+     * hit and skip placement (density/mask fields) entirely. */
+    grid.geo_precheck = true;
+    grid.geo_scale_mult = std::max(0.0f, in[13]->vec[0]);
+    grid.geo_move = std::abs(in[15]->vec[0] * in[16]->vec[0]);
   }
   auto place = [&](auto &cell, const auto &params, float cx, float cy) {
     float co[3] = {0, 0, p->co[2]};

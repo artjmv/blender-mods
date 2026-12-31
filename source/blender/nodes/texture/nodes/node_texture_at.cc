@@ -6,6 +6,7 @@
  * \ingroup texnodes
  */
 
+#include "BLI_math_vector_c.hh"
 #include "node_texture_util.hh"
 
 namespace blender {
@@ -20,13 +21,19 @@ static bke::bNodeSocketTemplate outputs[] = {
     {-1, ""},
 };
 
-static void colorfn(float *out, TexParams *p, bNode * /*node*/, bNodeStack **in, short thread)
+static void colorfn(float *out, TexParams *p, bNode *node, bNodeStack **in, short thread)
 {
   TexParams np = *p;
   float new_co[3];
   np.co = new_co;
 
   tex_input_vec(new_co, in[1], p, thread);
+  if (node && (node->custom2 & 1) != 0 &&
+      (new_co[0] < -1.0f || new_co[0] >= 1.0f || new_co[1] < -1.0f || new_co[1] >= 1.0f)) {
+    /* No Tiling: coordinates outside the base tile sample transparent black. */
+    zero_v4(out);
+    return;
+  }
   tex_input_rgba(out, in[0], &np, thread);
 }
 

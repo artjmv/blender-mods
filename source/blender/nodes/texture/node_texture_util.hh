@@ -214,6 +214,7 @@ std::shared_ptr<const TexEvalGridBuffer> tex_eval_grid_materialize_rgba(const Te
 extern thread_local std::vector<TexProfilerGroup> tex_profiler_cpu_groups;
 
 struct TexDelegate {
+  std::string profiler_key;
   std::vector<TexProfilerGroup> profiler_groups;
   TexCallData *cdata;
   TexFn fn;
